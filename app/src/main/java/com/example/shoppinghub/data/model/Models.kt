@@ -21,6 +21,12 @@ enum class OrderStatus(val label: String) {
     SHIPPING("运输中"),
     DELIVERED("已签收"),
     AFTER_SALE("售后中"),
+    REFUNDED("已退款"),
+    CANCELED("已取消");
+
+    /** 订单是否已进入终结态，终结态订单不再计入进行中数量且增量同步遇到即可停止回溯 */
+    val isTerminal: Boolean
+        get() = this == DELIVERED || this == REFUNDED || this == CANCELED
 }
 
 data class OrderItem(

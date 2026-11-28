@@ -16,6 +16,8 @@ data class PddPageOrder(
     val trackingNo: String = "",
     val imageUrl: String = "",
     val shippingAddress: String = "",
+    val variant: String = "",
+    val quantity: Int = 1,
 ) {
     fun toWebOrderBlock(zoneId: ZoneId = ZoneOffset.UTC): String? {
         val normalizedId = orderId.trim()
@@ -40,10 +42,13 @@ data class PddPageOrder(
                 else -> ""
             }
         }
+        val normalizedVariant = variant.replace(Regex("\\s+"), " ").trim().take(60)
         return buildList {
             add("订单号: $normalizedId")
             add("下单时间: $date")
             add(normalizedTitle)
+            if (normalizedVariant.isNotEmpty()) add("规格: $normalizedVariant")
+            if (quantity > 1) add("数量: $quantity")
             add("实付款: ¥$amountText")
             add(normalizedStatus)
             trackingNo.trim().takeIf(String::isNotEmpty)?.let { add("快递单号: $it") }
@@ -53,17 +58,8 @@ data class PddPageOrder(
         }.joinToString("\n")
     }
 
-    private fun normalizeStatus(value: String): String? {
-        val status = value.replace(Regex("\\s+"), "")
-        return when {
-            status.contains("待付款") -> "待付款"
-            status.contains("待发货") -> "待发货"
-            listOf("待收货", "已发货", "运输中", "派送中").any(status::contains) -> "运输中"
-            listOf("退款", "售后").any(status::contains) -> "售后中"
-            listOf("已签收", "交易成功", "交易完成", "已完成", "待评价", "已评价").any(status::contains) -> "已签收"
-            else -> null
-        }
-    }
+    private fun normalizeStatus(value: String): String? =
+        WebOrderPageParser.normalizeStatusText(value)
 
     private companion object {
         const val MAX_TITLE_LENGTH = 100

@@ -66,6 +66,8 @@ internal object WebSyncPayloadDecoder {
                     trackingNo = order.optString("trackingNo"),
                     imageUrl = order.optString("imageUrl"),
                     shippingAddress = order.optString("shippingAddress"),
+                    variant = order.optString("variant"),
+                    quantity = order.optInt("quantity", 1),
                 ).toWebOrderBlock(zoneId)
             }.getOrNull()
         }

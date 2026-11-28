@@ -31,9 +31,28 @@ data class DashboardMetrics(
     val activeInProgressCount: Int = 0,
     val fulfillmentRate: Float = 0f,
     val realPlatformBreakdowns: List<PlatformBreakdown> = emptyList(),
+    val refundedCount: Int = 0,
+    val canceledCount: Int = 0,
 )
 
 object OrderAnalytics {
+    /** 按时间范围（天，0 表示不限）与最大数量（0 表示不限）裁剪用于展示的订单列表 */
+    fun applyDisplayWindow(
+        orders: List<Order>,
+        maxAgeDays: Int,
+        maxCount: Int,
+        now: Instant = Instant.now(),
+    ): List<Order> {
+        val sorted = orders.sortedByDescending(Order::createdAt)
+        val timeFiltered = if (maxAgeDays > 0) {
+            val cutoff = now.minus(maxAgeDays.toLong(), ChronoUnit.DAYS)
+            sorted.filter { !it.createdAt.isBefore(cutoff) }
+        } else {
+            sorted
+        }
+        return if (maxCount > 0) timeFiltered.take(maxCount) else timeFiltered
+    }
+
     fun filterAndSort(
         orders: List<Order>,
         query: String = "",
@@ -78,6 +97,8 @@ object OrderAnalytics {
         var shippingCount = 0
         var deliveredCount = 0
         var afterSaleCount = 0
+        var refundedCount = 0
+        var canceledCount = 0
         var realTotalAmountFen = 0L
 
         val countsByPlatform = EnumMap<ShoppingPlatform, Int>(ShoppingPlatform::class.java)
@@ -87,22 +108,29 @@ object OrderAnalytics {
         val pendingPickupOrders = mutableListOf<Order>()
 
         orders.forEach { order ->
-            totalAmountFen += order.totalAmountFen
-            if (order.createdAt >= cutoff30) {
-                recent30DaysAmountFen += order.totalAmountFen
-                recent30DaysCount++
-            }
-            if (order.createdAt >= cutoff7) {
-                recent7DaysAmountFen += order.totalAmountFen
+            val countAmount = order.status != OrderStatus.CANCELED
+            if (countAmount) {
+                totalAmountFen += order.totalAmountFen
+                if (order.createdAt >= cutoff30) {
+                    recent30DaysAmountFen += order.totalAmountFen
+                    recent30DaysCount++
+                }
+                if (order.createdAt >= cutoff7) {
+                    recent7DaysAmountFen += order.totalAmountFen
+                }
             }
             if (order.isDemo) {
                 demoCount++
             } else {
                 realCount++
-                realTotalAmountFen += order.totalAmountFen
+                if (countAmount) {
+                    realTotalAmountFen += order.totalAmountFen
+                }
                 realCountsByPlatform[order.platform] = (realCountsByPlatform[order.platform] ?: 0) + 1
-                realAmountsByPlatform[order.platform] =
-                    (realAmountsByPlatform[order.platform] ?: 0L) + order.totalAmountFen
+                if (countAmount) {
+                    realAmountsByPlatform[order.platform] =
+                        (realAmountsByPlatform[order.platform] ?: 0L) + order.totalAmountFen
+                }
             }
             when (order.status) {
                 OrderStatus.TO_PAY -> toPayCount++
@@ -110,10 +138,14 @@ object OrderAnalytics {
                 OrderStatus.SHIPPING -> shippingCount++
                 OrderStatus.DELIVERED -> deliveredCount++
                 OrderStatus.AFTER_SALE -> afterSaleCount++
+                OrderStatus.REFUNDED -> refundedCount++
+                OrderStatus.CANCELED -> canceledCount++
             }
             countsByPlatform[order.platform] = (countsByPlatform[order.platform] ?: 0) + 1
-            amountsByPlatform[order.platform] = (amountsByPlatform[order.platform] ?: 0L) + order.totalAmountFen
-            if (order.status != OrderStatus.DELIVERED && !order.shipment?.pickupCode.isNullOrBlank()) {
+            if (countAmount) {
+                amountsByPlatform[order.platform] = (amountsByPlatform[order.platform] ?: 0L) + order.totalAmountFen
+            }
+            if (!order.status.isTerminal && !order.shipment?.pickupCode.isNullOrBlank()) {
                 pendingPickupOrders += order
             }
         }
@@ -123,7 +155,8 @@ object OrderAnalytics {
         pendingPickupOrders.sortByDescending(Order::createdAt)
 
         val totalCount = orders.size
-        val averageOrderAmountFen = if (totalCount > 0) totalAmountFen / totalCount else 0L
+        val validSpendCount = (totalCount - canceledCount).coerceAtLeast(0)
+        val averageOrderAmountFen = if (validSpendCount > 0) totalAmountFen / validSpendCount else 0L
         val activeInProgressCount = toPayCount + toShipCount + shippingCount + afterSaleCount
         val fulfillmentRate = if (totalCount > 0) deliveredCount.toFloat() / totalCount.toFloat() else 0f
 
@@ -147,6 +180,8 @@ object OrderAnalytics {
             activeInProgressCount = activeInProgressCount,
             fulfillmentRate = fulfillmentRate,
             realPlatformBreakdowns = realBreakdowns,
+            refundedCount = refundedCount,
+            canceledCount = canceledCount,
         )
     }
 

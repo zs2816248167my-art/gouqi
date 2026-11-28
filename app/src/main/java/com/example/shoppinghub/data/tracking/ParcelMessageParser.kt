@@ -121,6 +121,7 @@ object ParcelMessageParser {
     }
 
     private fun detectStatus(text: String, pickupCode: String?): OrderStatus = when {
+        listOf("已退款", "退款成功").any { text.contains(it) } -> OrderStatus.REFUNDED
         listOf("退款", "售后").any { text.contains(it) } -> OrderStatus.AFTER_SALE
         listOf("已签收", "已取件", "已代收", "签收成功").any { text.contains(it) } -> OrderStatus.DELIVERED
         pickupCode != null || listOf("待取件", "派送中", "正在派送", "已发货", "已揽收", "到达", "已入库", "包裹")

@@ -25,6 +25,7 @@ object AppColors {
     val Rose = Color(0xFFE11D48)
     val Blue = Color(0xFF2563EB)
     val Violet = Color(0xFF7C3AED)
+    val Teal = Color(0xFF0D9488)
     val PickupBg = Color(0xFFFFFBEB)
     val PickupBorder = Color(0xFFFDE68A)
 }
@@ -64,6 +65,8 @@ fun statusColor(status: OrderStatus): Color = when (status) {
     OrderStatus.TO_PAY -> AppColors.Rose
     OrderStatus.TO_SHIP -> AppColors.Amber
     OrderStatus.AFTER_SALE -> AppColors.Violet
+    OrderStatus.REFUNDED -> AppColors.Teal
+    OrderStatus.CANCELED -> AppColors.MutedInk
 }
 
 @Composable
