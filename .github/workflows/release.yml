@@ -19,16 +19,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract version from app/build.gradle.kts
+      - name: Extract version and applicationId from app/build.gradle.kts
         id: version
         run: |
           VERSION_NAME=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)
-          if [ -z "$VERSION_NAME" ]; then
-            echo "Failed to extract versionName from app/build.gradle.kts" >&2
+          APP_ID=$(sed -n 's/.*applicationId = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)
+          if [ -z "$VERSION_NAME" ] || [ -z "$APP_ID" ]; then
+            echo "Failed to extract versionName or applicationId from app/build.gradle.kts" >&2
             exit 1
           fi
           TAG="v${VERSION_NAME}"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "app_id=${APP_ID}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Check if GitHub Release already exists
@@ -82,6 +84,9 @@ jobs:
             echo "ANDROID_STORE_PASSWORD=${STORE_PASSWORD}" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_ALIAS=${KEY_ALIAS}" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_PASSWORD=${KEY_PASSWORD}" >> "$GITHUB_ENV"
+            SIGNING_MODE="固定正式签名（GitHub Secrets）"
+            EFFECTIVE_PASS="$STORE_PASSWORD"
+            EFFECTIVE_ALIAS="$KEY_ALIAS"
           else
             GEN_PASS=$(openssl rand -hex 16)
             echo "::add-mask::${GEN_PASS}"
@@ -94,12 +99,19 @@ jobs:
               -validity 10000 \
               -storepass "$GEN_PASS" \
               -keypass "$GEN_PASS" \
-              -dname "CN=GouQi, OU=Mobile, O=GouQi, L=Hangzhou, S=Zhejiang, C=CN"
+              -dname "CN=GouQi, OU=Mobile, O=zs2816248167my-art, L=Hangzhou, S=Zhejiang, C=CN"
             echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
             echo "ANDROID_STORE_PASSWORD=${GEN_PASS}" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_ALIAS=gouqi" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_PASSWORD=${GEN_PASS}" >> "$GITHUB_ENV"
+            SIGNING_MODE="CI 临时签名（建议配置 Secrets 固定签名以支持覆盖升级）"
+            EFFECTIVE_PASS="$GEN_PASS"
+            EFFECTIVE_ALIAS="gouqi"
           fi
+          KEYTOOL_OUT=$(keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$EFFECTIVE_PASS" -alias "$EFFECTIVE_ALIAS" 2>/dev/null || true)
+          CERT_SHA256=$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/.*SHA256:[[:space:]]*//p' | head -n 1)
+          echo "SIGNING_MODE=${SIGNING_MODE}" >> "$GITHUB_ENV"
+          echo "CERT_SHA256=${CERT_SHA256:-未知}" >> "$GITHUB_ENV"
 
       - name: Run unit tests and build signed Release APK
         if: steps.check_release.outputs.exists == 'false'
@@ -110,6 +122,7 @@ jobs:
         id: package
         run: |
           TAG="${{ steps.version.outputs.tag }}"
+          APP_ID="${{ steps.version.outputs.app_id }}"
           APK_SRC="app/build/outputs/apk/release/app-release.apk"
           APK_OUT="gouqi-${TAG}-android.apk"
           cp "$APK_SRC" "$APK_OUT"
@@ -120,14 +133,21 @@ jobs:
 
           直接下载下方 **\`${APK_OUT}\`** 到安卓手机即可安装使用（要求 Android 8.0 / API 26 及以上）。
 
+          ### 国产手机安装提醒（小米澎湃 OS / 华为 / OPPO / vivo）
+          本应用为开源自签名安装包，首次通过手机浏览器侧载安装时，系统安全中心可能弹出「开发者未验证 / 签名来源不明 / 增强防护提醒」：
+          - 点击底部 **「仍然安装」**；若被“增强防护”拦截，请点击安装页右上角 **「⋮」→「单次安装授权」** 验证密码或指纹后继续安装。
+
           ### 核心功能
           - **免登录下单即刻自动导入**：在设置页开启无障碍与通知权限后，支持淘宝、天猫、京东、拼多多、抖音商城确认订单并在支付完成瞬间自动记入待发货订单。
           - **网页结构化自动同步**：支持内置网页登录后自动滚动识别历史订单与运单号。
           - **取件码与实时轨迹**：自动提取驿站/快递柜取件码置顶展示，支持实时快递轨迹查询与 CSV 导入导出。
 
-          ### 文件校验
-          - **文件名**：\`${APK_OUT}\`
-          - **SHA-256**：\`${SHA256}\`
+          ### 应用与签名校验信息
+          - **应用包名（applicationId）**：\`${APP_ID}\`
+          - **签名方式**：${SIGNING_MODE}
+          - **签名证书 SHA-256**：\`${CERT_SHA256}\`
+          - **APK 文件**：\`${APK_OUT}\`
+          - **APK 文件 SHA-256**：\`${SHA256}\`
           EOF
 
       - name: Create or Update GitHub Release

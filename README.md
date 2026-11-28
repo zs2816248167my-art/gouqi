@@ -11,7 +11,18 @@
 
 ## 下载安装（Android 手机）
 
-前往 [GitHub Releases](https://github.com/zs2816248167my-art/gouqi/releases/latest) 下载 `gouqi-v0.1.0-android.apk`，在安卓手机（Android 8.0 / API 26 及以上）直接安装使用。
+前往 [GitHub Releases](https://github.com/zs2816248167my-art/gouqi/releases/latest) 下载最新正式安装包（如 `gouqi-v0.1.1-android.apk`，应用包名 `io.github.zs2816248167myart.gouqi`），在安卓手机（Android 8.0 / API 26 及以上）直接安装使用。
+
+> **国产手机侧载提示**：开源自签名包尚未完成各大厂商开放平台实名认领时，小米澎湃 OS / 华为等系统安装器会提示“未验证应用 / 签名来源不明”。安装时点击 **「仍然安装」**；若开启了“增强防护”，点击右上角 **「⋮」→「单次安装授权」** 即可完成安装。
+
+## 固定正式签名配置
+
+- **本地构建**：复制 [signing.properties.example](signing.properties.example) 为 `signing.properties` 并填入你的 `.jks` 路径与密码（已被 `.gitignore` 忽略，切勿提交到仓库）。
+- **GitHub Actions 自动发版**：在仓库 **Settings → Secrets and variables → Actions** 中配置以下 4 个 Secrets 后，云端打包将固定使用同一把证书（新版本可直接在手机覆盖升级安装）：
+  - `ANDROID_KEYSTORE_BASE64`（`.jks` 文件的 Base64 编码）
+  - `ANDROID_STORE_PASSWORD`
+  - `ANDROID_KEY_ALIAS`
+  - `ANDROID_KEY_PASSWORD`
 
 ## 运行
 

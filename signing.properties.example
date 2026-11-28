@@ -1,0 +1,5 @@
+# 复制本文件为项目根目录下的 signing.properties（已被 .gitignore 忽略，切勿提交到仓库）
+storeFile=gouqi-release.jks
+storePassword=your_store_password
+keyAlias=gouqi
+keyPassword=your_key_password

@@ -6,6 +6,10 @@ local.properties
 *.iml
 *.jks
 *.keystore
+*.p12
+*.pfx
+signing.properties
+*.base64.txt
 .DS_Store
 
 # 本地调试截图与页面转储（含个人订单隐私，不纳入版本控制）

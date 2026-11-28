@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 购物袋提手 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M43,40V35C43,28.9 47.9,24 54,24C60.1,24 65,28.9 65,35V40"
+        android:strokeWidth="4.6"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <!-- 购物袋主体 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M34,40H74C76.2,40 78,41.8 78,44L75.4,74.2C75.1,77.5 72.3,80 69,80H39C35.7,80 32.9,77.5 32.6,74.2L30,44C30,41.8 31.8,40 34,40Z" />
+    <!-- 袋面装饰订单横条 -->
+    <path
+        android:fillColor="#FF1E3A8A"
+        android:pathData="M41,51H61C62.1,51 63,51.9 63,53C63,54.1 62.1,55 61,55H41C39.9,55 39,54.1 39,53C39,51.9 39.9,51 41,51Z" />
+    <path
+        android:fillColor="#FF93C5FD"
+        android:pathData="M41,60H53C54.1,60 55,60.9 55,62C55,63.1 54.1,64 53,64H41C39.9,64 39,63.1 39,62C39,60.9 39.9,60 41,60Z" />
+    <!-- 右下角“购齐”翡翠绿完成徽章（带深蓝描边分隔） -->
+    <path
+        android:fillColor="#FF10B981"
+        android:pathData="M69,59A12,12 0 1,1 68.99,59Z"
+        android:strokeWidth="2.8"
+        android:strokeColor="#FF1E3A8A" />
+    <!-- 徽章内白色对勾 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M64,71L67.6,74.6L74.5,67.5"
+        android:strokeWidth="3.4"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>
