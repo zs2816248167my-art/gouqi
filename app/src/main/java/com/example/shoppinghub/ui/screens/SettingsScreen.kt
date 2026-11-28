@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
@@ -46,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,9 +77,12 @@ fun SettingsScreen(
     platformSyncStatuses: Map<ShoppingPlatform, String>,
     platformLastSyncAt: Map<ShoppingPlatform, Long>,
     platformNeedsRelogin: Set<ShoppingPlatform>,
-    activeSyncPlatform: ShoppingPlatform?,
+    activeSyncPlatforms: Set<ShoppingPlatform>,
     backgroundSyncEnabled: Boolean,
     syncIntervalMs: Long,
+    orderMaxAgeDays: Int,
+    orderMaxCount: Int,
+    totalStoredOrderCount: Int,
     notificationCaptureEnabled: Boolean,
     notificationPermissionGranted: Boolean,
     lastNotificationCapture: String,
@@ -94,6 +99,8 @@ fun SettingsScreen(
     onSyncAllNow: () -> Unit,
     onToggleBackgroundSync: (Boolean) -> Unit,
     onSelectSyncInterval: (Long) -> Unit,
+    onSelectOrderMaxAgeDays: (Int) -> Unit,
+    onSelectOrderMaxCount: (Int) -> Unit,
     onDisconnectPlatform: (ShoppingPlatform) -> Unit,
     onOpenNotificationSettings: () -> Unit,
     onToggleNotificationCapture: (Boolean) -> Unit,
@@ -102,12 +109,12 @@ fun SettingsScreen(
     onCaptureFromClipboard: () -> Unit,
     onCaptureFromText: (String) -> Unit,
     onSaveTrackingConfig: (ExpressTrackingConfig) -> Unit,
-    onClearSamples: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var showApiCatalog by remember { mutableStateOf(false) }
     var showTrackingConfigDialog by remember { mutableStateOf(false) }
     var showPasteCaptureDialog by remember { mutableStateOf(false) }
+    var showCustomCountDialog by remember { mutableStateOf(false) }
     val realBreakdownMap = remember(metrics.realPlatformBreakdowns) {
         metrics.realPlatformBreakdowns.associateBy(PlatformBreakdown::platform)
     }
@@ -204,10 +211,84 @@ fun SettingsScreen(
             }
         }
 
+        val displayScopePanel: @Composable (Modifier) -> Unit = { panelModifier ->
+            val ageOptions = listOf(
+                7 to "近7天",
+                30 to "近30天",
+                90 to "近3个月",
+                180 to "近半年",
+                365 to "近1年",
+                0 to "全部时间",
+            )
+            val countOptions = listOf(
+                20 to "前20个",
+                50 to "前50个",
+                100 to "前100个",
+                200 to "前200个",
+                500 to "前500个",
+                0 to "不限数量",
+            )
+            val isCustomCount = countOptions.none { it.first == orderMaxCount }
+            DashboardPanel(
+                title = "订单显示与同步范围",
+                subtitle = if (totalStoredOrderCount > metrics.totalCount) {
+                    "当前展示 ${metrics.totalCount} 笔 / 本地共 $totalStoredOrderCount 笔 · 超出范围的久远订单自动跳过"
+                } else {
+                    "仅识别并展示设定范围内的订单，跳过久远旧单加速同步"
+                },
+                modifier = panelModifier,
+            ) {
+                Text("显示与同步时间范围", color = AppColors.Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ageOptions.forEach { (days, label) ->
+                        FilterChip(
+                            selected = orderMaxAgeDays == days,
+                            onClick = { onSelectOrderMaxAgeDays(days) },
+                            label = { Text(label, fontSize = 11.sp) },
+                        )
+                    }
+                }
+                Text("显示与单轮同步前多少个", color = AppColors.Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    countOptions.forEach { (count, label) ->
+                        FilterChip(
+                            selected = orderMaxCount == count,
+                            onClick = { onSelectOrderMaxCount(count) },
+                            label = { Text(label, fontSize = 11.sp) },
+                        )
+                    }
+                    if (isCustomCount && orderMaxCount > 0) {
+                        FilterChip(
+                            selected = true,
+                            onClick = { showCustomCountDialog = true },
+                            label = { Text("前${orderMaxCount}个(自定义)", fontSize = 11.sp) },
+                        )
+                    }
+                    FilterChip(
+                        selected = false,
+                        onClick = { showCustomCountDialog = true },
+                        label = { Text("自定义…", fontSize = 11.sp) },
+                    )
+                }
+            }
+        }
+
         val syncMatrixPanel: @Composable (Modifier) -> Unit = { panelModifier ->
             DashboardPanel(
                 title = "网页登录同步历史订单",
-                subtitle = "登录电商网页版，自动同步历史订单与物流",
+                subtitle = "多平台并行同步 · 登录电商网页版自动同步订单与物流",
                 action = {
                     Switch(checked = backgroundSyncEnabled, onCheckedChange = onToggleBackgroundSync)
                 },
@@ -232,14 +313,14 @@ fun SettingsScreen(
                 }
                 if (connectedPlatforms.isNotEmpty()) {
                     OutlinedButton(onClick = onSyncAllNow, modifier = Modifier.fillMaxWidth()) {
-                        Text("立即同步全部已连接平台（${connectedPlatforms.size} 个）")
+                        Text("并行同步全部已连接平台（${connectedPlatforms.size} 个）")
                     }
                 }
                 HorizontalDivider(color = AppColors.DividerLight)
                 ShoppingPlatform.entries.forEachIndexed { index, platform ->
                     val connected = platform in connectedPlatforms
                     val needsRelogin = platform in platformNeedsRelogin
-                    val isSyncing = activeSyncPlatform == platform
+                    val isSyncing = platform in activeSyncPlatforms
                     val realStats = realBreakdownMap[platform]
                     val realCount = realStats?.orderCount ?: 0
                     val realAmountFen = realStats?.totalAmountFen ?: 0L
@@ -268,9 +349,9 @@ fun SettingsScreen(
                             )
                         }
                         val statsSummary = if (realCount > 0) {
-                            "真实订单 $realCount 笔 · ¥${realAmountFen.toYuan()}"
+                            "已同步 $realCount 笔 · ¥${realAmountFen.toYuan()}"
                         } else {
-                            "暂无真实订单"
+                            "暂无已同步订单"
                         }
                         val timeText = if (connected && lastSyncAt > 0L) {
                             val formattedSync = Instant.ofEpochMilli(lastSyncAt)
@@ -287,7 +368,14 @@ fun SettingsScreen(
                             style = TabularNumberStyle,
                             modifier = Modifier.padding(top = 3.dp),
                         )
-                        if (platform == ShoppingPlatform.DOUYIN) {
+                        if (platform == ShoppingPlatform.PDD) {
+                            Text(
+                                "采用网页浏览器模式登录与同步，避免把手机端拼多多 App 挤下线。",
+                                color = AppColors.MutedInk,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        } else if (platform == ShoppingPlatform.DOUYIN) {
                             Text(
                                 "抖音无独立网页个人订单中心，建议配合通知/剪贴板抓取获取物流与取件码。",
                                 color = AppColors.MutedInk,
@@ -456,19 +544,6 @@ fun SettingsScreen(
                     OutlinedButton(onClick = { showApiCatalog = true }, modifier = Modifier.fillMaxWidth()) {
                         Text("查看各平台官方接入现状")
                     }
-                    if (metrics.demoCount > 0) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "含 ${metrics.demoCount} 笔示例订单",
-                                color = AppColors.MutedInk,
-                                fontSize = 12.sp,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(onClick = onClearSamples) {
-                                Text("移除示例订单", color = AppColors.Rose)
-                            }
-                        }
-                    }
                     Text(
                         "订单与运单数据仅存储于本地文件，不上传至任何第三方服务器。",
                         color = AppColors.MutedInk,
@@ -484,7 +559,10 @@ fun SettingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.Top,
             ) {
-                syncMatrixPanel(Modifier.weight(1.1f))
+                Column(Modifier.weight(1.1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    displayScopePanel(Modifier.fillMaxWidth())
+                    syncMatrixPanel(Modifier.fillMaxWidth())
+                }
                 Column(Modifier.weight(0.9f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     instantCapturePanel(Modifier.fillMaxWidth())
                     notificationPanel(Modifier.fillMaxWidth())
@@ -492,11 +570,50 @@ fun SettingsScreen(
                 }
             }
         } else {
+            displayScopePanel(Modifier.fillMaxWidth())
             instantCapturePanel(Modifier.fillMaxWidth())
             syncMatrixPanel(Modifier.fillMaxWidth())
             notificationPanel(Modifier.fillMaxWidth())
             trackingAndDataPanel(Modifier.fillMaxWidth())
         }
+    }
+
+    if (showCustomCountDialog) {
+        var countInput by remember { mutableStateOf(if (orderMaxCount > 0) orderMaxCount.toString() else "100") }
+        var countError by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { showCustomCountDialog = false },
+            title = { Text("自定义显示与同步数量上限") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("设置首页与订单列表最多展示最新多少笔订单（1~5000，填 0 表示不限）：", fontSize = 12.sp, color = AppColors.MutedInk)
+                    OutlinedTextField(
+                        value = countInput,
+                        onValueChange = {
+                            countInput = it.filter(Char::isDigit).take(4)
+                            countError = null
+                        },
+                        label = { Text("前 N 个订单") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    countError?.let { Text(it, color = AppColors.Rose, fontSize = 12.sp) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val parsed = countInput.trim().toIntOrNull()
+                    if (parsed == null || parsed < 0 || parsed > 5000) {
+                        countError = "请输入 0 到 5000 之间的整数"
+                    } else {
+                        showCustomCountDialog = false
+                        onSelectOrderMaxCount(parsed)
+                    }
+                }) { Text("确定") }
+            },
+            dismissButton = { TextButton(onClick = { showCustomCountDialog = false }) { Text("取消") } },
+        )
     }
 
     if (showPasteCaptureDialog) {

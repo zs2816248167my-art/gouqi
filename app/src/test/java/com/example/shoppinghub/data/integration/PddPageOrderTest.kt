@@ -87,4 +87,43 @@ class PddPageOrderTest {
         assertEquals("https://img.pddpic.com/mms-material-img/test.jpg", imported.items.single().imageUrl)
         assertEquals("浙江省杭州市西湖区", imported.shippingAddress)
     }
+
+    @Test
+    fun convertsVariantQuantityRefundedToShipAndCanceledStatuses() {
+        val shanghai = ZoneId.of("Asia/Shanghai")
+        val ts = Instant.parse("2026-11-28T08:00:00Z").epochSecond
+
+        val refunded = PddPageOrder(
+            orderId = "PDD-20261128-005",
+            title = "蓝牙音箱",
+            amountFen = 12900,
+            orderTime = ts,
+            statusPrompt = "已退款",
+            variant = "曜石黑 官方标配",
+            quantity = 2,
+        ).toWebOrderBlock(shanghai)!!
+        val pendingGroup = PddPageOrder(
+            orderId = "PDD-20261128-006",
+            title = "抽纸整箱",
+            amountFen = 2990,
+            orderTime = ts,
+            statusPrompt = "待成团",
+        ).toWebOrderBlock(shanghai)!!
+        val canceled = PddPageOrder(
+            orderId = "PDD-20261128-007",
+            title = "数据线",
+            amountFen = 990,
+            orderTime = ts,
+            statusPrompt = "交易关闭",
+        ).toWebOrderBlock(shanghai)!!
+
+        val parsed = WebOrderPageParser.parse(ShoppingPlatform.PDD, listOf(refunded, pendingGroup, canceled), shanghai)
+        val orders = OrderCsvImporter.parse(parsed.csv, shanghai).orders
+        assertEquals(3, orders.size)
+        assertEquals(OrderStatus.REFUNDED, orders[0].status)
+        assertEquals("曜石黑 官方标配", orders[0].items.single().variant)
+        assertEquals(2, orders[0].items.single().quantity)
+        assertEquals(OrderStatus.TO_SHIP, orders[1].status)
+        assertEquals(OrderStatus.CANCELED, orders[2].status)
+    }
 }

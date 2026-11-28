@@ -96,9 +96,50 @@ class WebOrderPageParserTest {
         assertEquals(2, result.parsedCount)
         assertEquals(0, result.skippedCount)
         val orders = OrderCsvImporter.parse(result.csv, zone).orders
-        assertEquals(OrderStatus.AFTER_SALE, orders[0].status)
+        assertEquals(OrderStatus.REFUNDED, orders[0].status)
         assertEquals("USB-C 3-1 扩展坞", orders[0].title)
         assertEquals(OrderStatus.TO_PAY, orders[1].status)
+    }
+
+    @Test
+    fun distinguishesRefundedCanceledAfterSaleAndRefundClosed() {
+        val result = WebOrderPageParser.parse(
+            ShoppingPlatform.TAOBAO,
+            listOf(
+                "订单号 TB2026112801\n2026-11-28 09:00\n机械键盘\n¥299.00\n退款中",
+                "订单号 TB2026112802\n2026-11-28 09:05\n无线鼠标\n¥99.00\n已退款",
+                "订单号 TB2026112803\n2026-11-28 09:10\n手机支架\n¥29.00\n交易关闭",
+                "订单号 TB2026112804\n2026-11-28 09:15\n显示器支架\n¥159.00\n退款关闭，交易成功",
+            ),
+            zone,
+        )
+
+        assertEquals(4, result.parsedCount)
+        val orders = OrderCsvImporter.parse(result.csv, zone).orders
+        assertEquals(OrderStatus.AFTER_SALE, orders[0].status)
+        assertEquals(OrderStatus.REFUNDED, orders[1].status)
+        assertEquals(OrderStatus.CANCELED, orders[2].status)
+        assertEquals(OrderStatus.DELIVERED, orders[3].status)
+    }
+
+    @Test
+    fun extractsUnprefixedChineseShippingAddressFromDomBlock() {
+        val result = WebOrderPageParser.parse(
+            ShoppingPlatform.PDD,
+            listOf(
+                """订单号：261128-99887766
+2026-11-28 10:00:00
+纯棉四件套 灰色
+浙江省杭州市余杭区文一西路969号（张先生 138****0001）
+实付款 ¥168.00
+待发货""",
+            ),
+            zone,
+        )
+
+        assertEquals(1, result.parsedCount)
+        val order = OrderCsvImporter.parse(result.csv, zone).orders.single()
+        assertEquals("浙江省杭州市余杭区文一西路969号（张先生 138****0001）", order.shippingAddress)
     }
 
     @Test

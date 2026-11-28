@@ -1,6 +1,7 @@
 package com.example.shoppinghub.data.repository
 
 import com.example.shoppinghub.data.capture.CapturedCheckoutOrder
+import com.example.shoppinghub.data.model.Order
 import com.example.shoppinghub.data.model.OrderItem
 import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.ShoppingPlatform
@@ -147,5 +148,94 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
         assertEquals(OrderStatus.SHIPPING, shipped.status)
         assertEquals("SF1234567890", shipped.shipment?.trackingNo)
         assertEquals("顺丰速运", shipped.shipment?.company)
+    }
+
+    @Test
+    fun initializesEmptyWithoutDemoAndPurgesLegacyDemoOrders() = runBlocking {
+        val storageFile = File(tempFolder.root, "empty_orders.json")
+        val emptyRepo = LocalOrderRepository(
+            storageFile = storageFile,
+            asyncPreload = false,
+        )
+        assertEquals(0, emptyRepo.observeOrders().first().size)
+
+        val seededFile = File(tempFolder.root, "legacy_with_demo.json")
+        val persistedWithDemo = listOf(
+            Order(
+                id = "DEMO-1",
+                platform = ShoppingPlatform.JD,
+                title = "示例商品",
+                items = listOf(OrderItem("示例商品")),
+                totalAmountFen = 1000,
+                status = OrderStatus.TO_SHIP,
+                createdAt = Instant.parse("2026-11-28T00:00:00Z"),
+                isDemo = true,
+            ),
+            Order(
+                id = "ORDER-PDD-REAL001",
+                platform = ShoppingPlatform.PDD,
+                title = "真实商品",
+                items = listOf(OrderItem("真实商品")),
+                totalAmountFen = 5000,
+                status = OrderStatus.SHIPPING,
+                createdAt = Instant.parse("2026-11-28T01:00:00Z"),
+                isDemo = false,
+            ),
+        )
+        var writtenBack: List<Order> = emptyList()
+        val migratedRepo = LocalOrderRepository(
+            storageFile = seededFile,
+            asyncPreload = false,
+            readOrdersOverride = { persistedWithDemo },
+            writeOrdersOverride = { writtenBack = it },
+        )
+        val loaded = migratedRepo.observeOrders().first()
+        assertEquals(listOf("ORDER-PDD-REAL001"), loaded.map { it.id })
+        assertEquals(listOf("ORDER-PDD-REAL001"), writtenBack.map { it.id })
+    }
+
+    @Test
+    fun appliesDetailPatchesOnlyToMissingFieldsWithoutOverwritingExistingValues() = runBlocking {
+        val storageFile = File(tempFolder.root, "detail_patch.json")
+        var persistedOrders = listOf(
+            Order(
+                id = "ORDER-JD-JD20260001",
+                platform = ShoppingPlatform.JD,
+                title = "无线键盘",
+                items = listOf(OrderItem("无线键盘", variant = "青轴", quantity = 1)),
+                totalAmountFen = 19900,
+                status = OrderStatus.SHIPPING,
+                createdAt = Instant.parse("2026-11-28T02:00:00Z"),
+                shippingAddress = null,
+            ),
+        )
+        val repository = LocalOrderRepository(
+            storageFile = storageFile,
+            asyncPreload = false,
+            readOrdersOverride = { persistedOrders },
+            writeOrdersOverride = { persistedOrders = it },
+        )
+
+        val missingIds = repository.findOrdersMissingDetails(ShoppingPlatform.JD, limit = 5)
+        assertEquals(listOf("JD20260001"), missingIds)
+
+        val patchedCount = repository.applyDetailPatches(
+            platform = ShoppingPlatform.JD,
+            patches = listOf(
+                OrderDetailPatch(
+                    orderNumber = "JD20260001",
+                    shippingAddress = "北京市海淀区中关村大街1号（王先生）",
+                    carrier = "京东物流",
+                    trackingNo = "JDX888999000",
+                    variant = "红轴（不应覆盖已有青轴）",
+                ),
+            ),
+        )
+        assertEquals(1, patchedCount)
+        val updated = repository.observeOrders().first().single()
+        assertEquals("北京市海淀区中关村大街1号（王先生）", updated.shippingAddress)
+        assertEquals("京东物流", updated.shipment?.company)
+        assertEquals("JDX888999000", updated.shipment?.trackingNo)
+        assertEquals("青轴", updated.items.single().variant)
     }
 }

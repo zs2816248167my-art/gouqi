@@ -128,4 +128,39 @@ class OrderAnalyticsTest {
         assertNull(placeholderShipment.displayCarrier)
         assertEquals("顺丰速运", realShipment.displayCarrier)
     }
+
+    @Test
+    fun appliesDisplayWindowByAgeAndCountAndExcludesTerminalRefundedCanceledFromActiveCount() {
+        val orders = sampleOrders + listOf(
+            Order(
+                id = "ORDER-PDD-5005",
+                platform = ShoppingPlatform.PDD,
+                title = "已退款商品",
+                items = listOf(OrderItem("已退款商品")),
+                totalAmountFen = 3000,
+                status = OrderStatus.REFUNDED,
+                createdAt = now.minus(1, ChronoUnit.DAYS),
+            ),
+            Order(
+                id = "ORDER-JD-6006",
+                platform = ShoppingPlatform.JD,
+                title = "已取消商品",
+                items = listOf(OrderItem("已取消商品")),
+                totalAmountFen = 99900,
+                status = OrderStatus.CANCELED,
+                createdAt = now.minus(3, ChronoUnit.DAYS),
+            ),
+        )
+
+        val metrics = OrderAnalytics.computeDashboardMetrics(orders, now)
+        assertEquals(1, metrics.refundedCount)
+        assertEquals(1, metrics.canceledCount)
+        // 进行中仅包含待付款/待发货/运输中/售后中，不包含已签收、已退款、已取消
+        assertEquals(3, metrics.activeInProgressCount)
+        // 已取消订单不计入消费金额
+        assertEquals(103000L, metrics.totalAmountFen)
+
+        val windowed = OrderAnalytics.applyDisplayWindow(orders, maxAgeDays = 7, maxCount = 2, now = now)
+        assertEquals(listOf("ORDER-PDD-5005", "ORDER-JD-1001"), windowed.map { it.id })
+    }
 }
