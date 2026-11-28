@@ -1,0 +1,15 @@
+.gradle/
+.idea/
+.kotlin/
+**/build/
+local.properties
+*.iml
+*.jks
+*.keystore
+.DS_Store
+
+# 本地调试截图与页面转储（含个人订单隐私，不纳入版本控制）
+pdd-*.png
+scroll-check.png
+web-viewport.png
+web-viewport.xml
