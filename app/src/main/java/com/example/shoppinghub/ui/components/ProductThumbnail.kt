@@ -1,0 +1,239 @@
+package com.example.shoppinghub.ui.components
+
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Checkroom
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.LocalCafe
+import androidx.compose.material.icons.filled.ShoppingBag
+import androidx.compose.material.icons.filled.ShoppingBasket
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.shoppinghub.data.model.ShoppingPlatform
+import com.example.shoppinghub.ui.theme.AppColors
+import com.example.shoppinghub.ui.theme.platformColor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+
+private object ThumbnailCache {
+    // 按 12MB 内存上限管理缩略图，避免固定条数在高清大图下占用过高内存
+    private val memory = object : LruCache<String, ImageBitmap>(12 * 1024) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            maxOf(1, (value.width * value.height * 4) / 1024)
+    }
+    private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlightMutex = Mutex()
+    private val inFlight = mutableMapOf<String, Deferred<ImageBitmap?>>()
+
+    fun getFromMemory(url: String): ImageBitmap? = normalizeUrl(url)?.let(memory::get)
+
+    suspend fun load(context: Context, rawUrl: String): ImageBitmap? {
+        val url = normalizeUrl(rawUrl) ?: return null
+        memory.get(url)?.let { return it }
+
+        val appContext = context.applicationContext
+        val deferred = inFlightMutex.withLock {
+            memory.get(url)?.let { return it }
+            inFlight[url] ?: cacheScope.async {
+                loadFromDiskOrNetwork(appContext, url)
+            }.also { inFlight[url] = it }
+        }
+        return try {
+            deferred.await()
+        } finally {
+            inFlightMutex.withLock {
+                if (inFlight[url] === deferred) {
+                    inFlight.remove(url)
+                }
+            }
+        }
+    }
+
+    private fun loadFromDiskOrNetwork(appContext: Context, url: String): ImageBitmap? {
+        memory.get(url)?.let { return it }
+        val cacheDir = File(appContext.cacheDir, "product_thumbs")
+        val diskFile = File(cacheDir, sha256(url))
+
+        val bytes = if (diskFile.exists() && diskFile.length() in 32..2_000_000) {
+            runCatching { diskFile.readBytes() }.getOrNull()
+        } else {
+            downloadBytes(url)?.also { downloaded ->
+                runCatching {
+                    cacheDir.mkdirs()
+                    diskFile.writeBytes(downloaded)
+                }
+            }
+        } ?: return null
+
+        return decodeSampledBitmap(bytes)?.also { bitmap ->
+            memory.put(url, bitmap)
+        }
+    }
+
+    private fun normalizeUrl(raw: String): String? {
+        val trimmed = raw.trim()
+        return when {
+            trimmed.startsWith("//") -> "https:$trimmed"
+            trimmed.startsWith("http://", ignoreCase = true) -> "https://${trimmed.substring(7)}"
+            trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            else -> null
+        }
+    }
+
+    private fun downloadBytes(urlString: String): ByteArray? = runCatching {
+        val connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 6_000
+            readTimeout = 8_000
+            instanceFollowRedirects = true
+            setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36",
+            )
+        }
+        try {
+            if (connection.responseCode !in 200..299) return@runCatching null
+            val bytes = connection.inputStream.use { it.readBytes() }
+            if (bytes.size in 32..2_000_000) bytes else null
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrNull()
+
+    private fun decodeSampledBitmap(bytes: ByteArray): ImageBitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sampleSize = 1
+        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+        while (maxDim / sampleSize > 256) {
+            sampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+    }.getOrNull()
+
+    private fun sha256(text: String): String =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+}
+
+@Composable
+fun ProductThumbnail(
+    imageUrl: String?,
+    title: String,
+    platform: ShoppingPlatform,
+    modifier: Modifier = Modifier,
+    size: Dp = 76.dp,
+    quantity: Int = 1,
+) {
+    val context = LocalContext.current
+    val normalized = remember(imageUrl) { imageUrl?.trim()?.takeIf(String::isNotEmpty) }
+    var bitmap by remember(normalized) {
+        mutableStateOf(normalized?.let(ThumbnailCache::getFromMemory))
+    }
+
+    LaunchedEffect(normalized) {
+        if (normalized != null && bitmap == null) {
+            bitmap = ThumbnailCache.load(context, normalized)
+        }
+    }
+
+    val accent = platformColor(platform)
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(shape)
+            .border(BorderStroke(1.dp, AppColors.CardBorder), shape)
+            .background(
+                Brush.linearGradient(
+                    listOf(accent.copy(alpha = 0.14f), accent.copy(alpha = 0.05f)),
+                ),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        val loaded = bitmap
+        if (loaded != null) {
+            Image(
+                bitmap = loaded,
+                contentDescription = title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Icon(
+                imageVector = categoryIconFor(title),
+                contentDescription = title,
+                tint = accent.copy(alpha = 0.85f),
+                modifier = Modifier.size(size * 0.42f),
+            )
+        }
+
+        if (quantity > 1) {
+            Text(
+                text = "×$quantity",
+                color = Color.White,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(4.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xB317253A))
+                    .padding(horizontal = 5.dp, vertical = 1.dp),
+            )
+        }
+    }
+}
+
+private fun categoryIconFor(title: String): ImageVector = when {
+    listOf("键盘", "键帽", "轴体").any(title::contains) -> Icons.Filled.Keyboard
+    listOf("耳机", "音响", "音箱", "耳麦").any(title::contains) -> Icons.Filled.Headphones
+    listOf("外套", "衣", "裤", "鞋", "帽", "防晒", "袜", "T恤").any(title::contains) -> Icons.Filled.Checkroom
+    listOf("咖啡", "茶", "饮", "奶", "水", "杯").any(title::contains) -> Icons.Filled.LocalCafe
+    listOf("果", "莓", "零食", "粮", "食品", "肉", "面包", "坚果").any(title::contains) -> Icons.Filled.ShoppingBasket
+    listOf("扩展", "鼠标", "手机", "电脑", "数码", "充电", "线", "表").any(title::contains) -> Icons.Filled.Devices
+    listOf("纸", "巾", "衣液", "日用", "护肤", "洗").any(title::contains) -> Icons.Filled.ShoppingBag
+    else -> Icons.Filled.Inventory2
+}

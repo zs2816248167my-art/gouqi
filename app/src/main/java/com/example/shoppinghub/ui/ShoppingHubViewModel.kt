@@ -1,0 +1,426 @@
+package com.example.shoppinghub.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.shoppinghub.data.capture.AccessibilityCaptureStore
+import com.example.shoppinghub.data.importer.CsvImportResult
+import com.example.shoppinghub.data.integration.PlatformSessionStore
+import com.example.shoppinghub.data.model.DashboardMetrics
+import com.example.shoppinghub.data.model.Order
+import com.example.shoppinghub.data.model.OrderAnalytics
+import com.example.shoppinghub.data.model.OrderSortOption
+import com.example.shoppinghub.data.model.OrderStatus
+import com.example.shoppinghub.data.model.ShoppingPlatform
+import com.example.shoppinghub.data.repository.LocalOrderRepository
+import com.example.shoppinghub.data.tracking.ExpressTrackingClient
+import com.example.shoppinghub.data.tracking.ExpressTrackingConfig
+import com.example.shoppinghub.data.tracking.ExpressTrackingConfigStore
+import com.example.shoppinghub.data.tracking.NotificationCaptureStore
+import com.example.shoppinghub.data.tracking.ParcelMessageParser
+import com.example.shoppinghub.service.BackgroundOrderSyncManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class ShoppingHubUiState(
+    val orders: List<Order> = emptyList(),
+    val metrics: DashboardMetrics = OrderAnalytics.computeDashboardMetrics(emptyList()),
+    val dashboardFilteredOrders: List<Order> = emptyList(),
+    val ordersFilteredList: List<Order> = emptyList(),
+    val ordersFilteredAmountFen: Long = 0L,
+    val dashboardPlatform: ShoppingPlatform? = null,
+    val dashboardStatus: OrderStatus? = null,
+    val ordersSearchQuery: String = "",
+    val ordersPlatform: ShoppingPlatform? = null,
+    val ordersStatus: OrderStatus? = null,
+    val ordersSort: OrderSortOption = OrderSortOption.TIME_DESC,
+    val connectedPlatforms: Set<ShoppingPlatform> = emptySet(),
+    val platformSyncStatuses: Map<ShoppingPlatform, String> = emptyMap(),
+    val platformLastSyncAt: Map<ShoppingPlatform, Long> = emptyMap(),
+    val platformNeedsRelogin: Set<ShoppingPlatform> = emptySet(),
+    val activeSyncPlatform: ShoppingPlatform? = null,
+    val backgroundSyncEnabled: Boolean = true,
+    val syncIntervalMs: Long = PlatformSessionStore.DEFAULT_BACKGROUND_INTERVAL_MS,
+    val backgroundServiceRunning: Boolean = false,
+    val notificationCaptureEnabled: Boolean = true,
+    val notificationPermissionGranted: Boolean = false,
+    val lastNotificationCapture: String = "",
+    val accessibilityCaptureEnabled: Boolean = true,
+    val accessibilityServiceEnabled: Boolean = false,
+    val lastAccessibilityCapture: String = "",
+    val accessibilityCaptureCount: Int = 0,
+    val trackingConfig: ExpressTrackingConfig = ExpressTrackingConfig(),
+)
+
+private data class FilterState(
+    val dashboardPlatform: ShoppingPlatform? = null,
+    val dashboardStatus: OrderStatus? = null,
+    val ordersSearchQuery: String = "",
+    val ordersPlatform: ShoppingPlatform? = null,
+    val ordersStatus: OrderStatus? = null,
+    val ordersSort: OrderSortOption = OrderSortOption.TIME_DESC,
+)
+
+private data class LocalSettingsUiState(
+    val notificationCaptureEnabled: Boolean,
+    val notificationPermissionGranted: Boolean,
+    val lastNotificationCapture: String,
+    val accessibilityCaptureEnabled: Boolean,
+    val accessibilityServiceEnabled: Boolean,
+    val lastAccessibilityCapture: String,
+    val accessibilityCaptureCount: Int,
+    val trackingConfig: ExpressTrackingConfig,
+)
+
+class ShoppingHubViewModel(application: Application) : AndroidViewModel(application) {
+    val repository = LocalOrderRepository.getInstance(application)
+    private val syncManager = BackgroundOrderSyncManager.getInstance(application)
+
+    private val filterState = MutableStateFlow(FilterState())
+    private val localSettingsState = MutableStateFlow(loadInitialSettings(application))
+
+    val uiState: StateFlow<ShoppingHubUiState> = combine(
+        repository.observeOrders(),
+        filterState,
+        syncManager.state,
+        localSettingsState,
+    ) { orders, filters, sync, settings ->
+        // 将指标聚合、过滤与排序下沉到 Default 调度器，避免 UI 重组主线程反复遍历订单列表
+        val metrics = OrderAnalytics.computeDashboardMetrics(orders)
+        val dashboardFiltered = OrderAnalytics.filterAndSort(
+            orders = orders,
+            platform = filters.dashboardPlatform,
+            status = filters.dashboardStatus,
+        )
+        val ordersFiltered = OrderAnalytics.filterAndSort(
+            orders = orders,
+            query = filters.ordersSearchQuery,
+            platform = filters.ordersPlatform,
+            status = filters.ordersStatus,
+            sortOption = filters.ordersSort,
+        )
+        val ordersFilteredAmountFen = ordersFiltered.sumOf { it.totalAmountFen }
+        ShoppingHubUiState(
+            orders = orders,
+            metrics = metrics,
+            dashboardFilteredOrders = dashboardFiltered,
+            ordersFilteredList = ordersFiltered,
+            ordersFilteredAmountFen = ordersFilteredAmountFen,
+            dashboardPlatform = filters.dashboardPlatform,
+            dashboardStatus = filters.dashboardStatus,
+            ordersSearchQuery = filters.ordersSearchQuery,
+            ordersPlatform = filters.ordersPlatform,
+            ordersStatus = filters.ordersStatus,
+            ordersSort = filters.ordersSort,
+            connectedPlatforms = sync.connectedPlatforms,
+            platformSyncStatuses = sync.syncStatuses,
+            platformLastSyncAt = sync.lastSyncAt,
+            platformNeedsRelogin = sync.needsRelogin,
+            activeSyncPlatform = sync.activePlatform,
+            backgroundSyncEnabled = sync.backgroundSyncEnabled,
+            syncIntervalMs = sync.syncIntervalMs,
+            backgroundServiceRunning = sync.serviceRunning,
+            notificationCaptureEnabled = settings.notificationCaptureEnabled,
+            notificationPermissionGranted = settings.notificationPermissionGranted,
+            lastNotificationCapture = settings.lastNotificationCapture,
+            accessibilityCaptureEnabled = settings.accessibilityCaptureEnabled,
+            accessibilityServiceEnabled = settings.accessibilityServiceEnabled,
+            lastAccessibilityCapture = settings.lastAccessibilityCapture,
+            accessibilityCaptureCount = settings.accessibilityCaptureCount,
+            trackingConfig = settings.trackingConfig,
+        )
+    }.flowOn(Dispatchers.Default).stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = localSettingsState.value.let { settings ->
+            val sync = syncManager.state.value
+            ShoppingHubUiState(
+                connectedPlatforms = sync.connectedPlatforms,
+                platformSyncStatuses = sync.syncStatuses,
+                platformLastSyncAt = sync.lastSyncAt,
+                platformNeedsRelogin = sync.needsRelogin,
+                activeSyncPlatform = sync.activePlatform,
+                backgroundSyncEnabled = sync.backgroundSyncEnabled,
+                syncIntervalMs = sync.syncIntervalMs,
+                backgroundServiceRunning = sync.serviceRunning,
+                notificationCaptureEnabled = settings.notificationCaptureEnabled,
+                notificationPermissionGranted = settings.notificationPermissionGranted,
+                lastNotificationCapture = settings.lastNotificationCapture,
+                accessibilityCaptureEnabled = settings.accessibilityCaptureEnabled,
+                accessibilityServiceEnabled = settings.accessibilityServiceEnabled,
+                lastAccessibilityCapture = settings.lastAccessibilityCapture,
+                accessibilityCaptureCount = settings.accessibilityCaptureCount,
+                trackingConfig = settings.trackingConfig,
+            )
+        },
+    )
+
+    fun setDashboardPlatform(platform: ShoppingPlatform?) {
+        filterState.update { it.copy(dashboardPlatform = platform) }
+    }
+
+    fun setDashboardStatus(status: OrderStatus?) {
+        filterState.update { it.copy(dashboardStatus = status) }
+    }
+
+    fun setOrdersSearchQuery(query: String) {
+        filterState.update { it.copy(ordersSearchQuery = query) }
+    }
+
+    fun setOrdersPlatform(platform: ShoppingPlatform?) {
+        filterState.update { it.copy(ordersPlatform = platform) }
+    }
+
+    fun setOrdersStatus(status: OrderStatus?) {
+        filterState.update { it.copy(ordersStatus = status) }
+    }
+
+    fun setOrdersSort(sortOption: OrderSortOption) {
+        filterState.update { it.copy(ordersSort = sortOption) }
+    }
+
+    fun navigateFilterToOrders(platform: ShoppingPlatform?, status: OrderStatus?) {
+        filterState.update {
+            it.copy(
+                ordersPlatform = platform,
+                ordersStatus = status,
+            )
+        }
+    }
+
+    fun clearOrdersFilters() {
+        filterState.update {
+            it.copy(
+                ordersSearchQuery = "",
+                ordersPlatform = null,
+                ordersStatus = null,
+                ordersSort = OrderSortOption.TIME_DESC,
+            )
+        }
+    }
+
+    fun onAppResumed() {
+        refreshNotificationStatus()
+        syncManager.onAppResumed()
+    }
+
+    fun markPlatformConnected(platform: ShoppingPlatform) {
+        syncManager.onPlatformConnected(platform, immediateFullSync = true)
+    }
+
+    fun disconnectPlatform(platform: ShoppingPlatform) {
+        syncManager.disconnectPlatform(platform)
+    }
+
+    fun syncPlatformNow(platform: ShoppingPlatform) {
+        syncManager.syncPlatformNow(platform, forceFull = true)
+    }
+
+    fun syncAllPlatformsNow() {
+        syncManager.syncAllConnectedNow(forceFull = false)
+    }
+
+    fun setBackgroundSyncEnabled(enabled: Boolean) {
+        syncManager.setBackgroundSyncEnabled(enabled)
+    }
+
+    fun setSyncIntervalMs(intervalMs: Long) {
+        syncManager.setSyncIntervalMs(intervalMs)
+    }
+
+    fun refreshNotificationStatus() {
+        val app = getApplication<Application>()
+        localSettingsState.update {
+            it.copy(
+                notificationCaptureEnabled = NotificationCaptureStore.isEnabled(app),
+                notificationPermissionGranted = NotificationCaptureStore.isSystemPermissionGranted(app),
+                lastNotificationCapture = NotificationCaptureStore.lastCaptureSummary(app),
+                accessibilityCaptureEnabled = AccessibilityCaptureStore.isEnabled(app),
+                accessibilityServiceEnabled = AccessibilityCaptureStore.isSystemServiceEnabled(app),
+                lastAccessibilityCapture = AccessibilityCaptureStore.lastCaptureSummary(app),
+                accessibilityCaptureCount = AccessibilityCaptureStore.captureCount(app),
+            )
+        }
+    }
+
+    fun setNotificationCaptureEnabled(enabled: Boolean) {
+        val app = getApplication<Application>()
+        NotificationCaptureStore.setEnabled(app, enabled)
+        localSettingsState.update { it.copy(notificationCaptureEnabled = enabled) }
+    }
+
+    fun setAccessibilityCaptureEnabled(enabled: Boolean) {
+        val app = getApplication<Application>()
+        AccessibilityCaptureStore.setEnabled(app, enabled)
+        localSettingsState.update { it.copy(accessibilityCaptureEnabled = enabled) }
+    }
+
+    fun saveTrackingConfig(config: ExpressTrackingConfig) {
+        val app = getApplication<Application>()
+        ExpressTrackingConfigStore.save(app, config)
+        localSettingsState.update { it.copy(trackingConfig = config) }
+    }
+
+    fun captureFromText(
+        text: String,
+        packageName: String? = null,
+        onResult: (Order?, String) -> Unit,
+    ) {
+        val parsed = ParcelMessageParser.parse(text = text, packageName = packageName)
+        if (parsed == null) {
+            onResult(null, "未识别到快递单号、取件码或发货信息")
+            return
+        }
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                repository.upsertCapturedParcel(parsed)
+            }
+            val summary = buildString {
+                append(parsed.platform.label)
+                if (!parsed.pickupCode.isNullOrBlank()) append(" · 取件码 ${parsed.pickupCode}")
+                else if (parsed.trackingNo.isNotBlank()) append(" · ${parsed.trackingNo}")
+            }
+            NotificationCaptureStore.recordCapture(getApplication(), summary)
+            refreshNotificationStatus()
+            val detail = buildString {
+                append("已录入 ${parsed.platform.label}")
+                if (!parsed.pickupCode.isNullOrBlank()) append(" · 取件码 ${parsed.pickupCode}")
+                else if (parsed.trackingNo.isNotBlank()) append(" · 单号 ${parsed.trackingNo}")
+            }
+            onResult(saved, detail)
+        }
+    }
+
+    fun refreshOrderTracking(
+        order: Order,
+        onResult: (Boolean, String) -> Unit,
+    ) {
+        val trackingNo = order.shipment?.trackingNo.orEmpty().trim()
+        if (trackingNo.isBlank()) {
+            onResult(false, "该订单暂无运单号，请先编辑补充")
+            return
+        }
+        val config = localSettingsState.value.trackingConfig
+        if (!config.isConfigured()) {
+            onResult(false, "NO_API_CONFIG")
+            return
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                ExpressTrackingClient.query(
+                    config = config,
+                    carrierName = order.shipment?.company.orEmpty(),
+                    trackingNo = trackingNo,
+                )
+            }
+            if (result.success && result.shipment != null) {
+                withContext(Dispatchers.IO) {
+                    repository.updateOrderShipment(order.id, result.shipment, result.suggestedStatus)
+                }
+                val latest = result.shipment.events.firstOrNull()?.description ?: "已更新物流状态"
+                onResult(true, latest)
+            } else {
+                onResult(false, result.errorMessage ?: "物流查询失败")
+            }
+        }
+    }
+
+    fun refreshAllShippingTracking(onResult: (String) -> Unit) {
+        val config = localSettingsState.value.trackingConfig
+        if (!config.isConfigured()) {
+            onResult("请先在设置页配置快递100或快递鸟 API，或点击具体订单使用内置网页查件")
+            return
+        }
+        val targets = uiState.value.orders.filter {
+            it.status != OrderStatus.DELIVERED && !it.shipment?.trackingNo.isNullOrBlank()
+        }
+        if (targets.isEmpty()) {
+            onResult("当前没有待签收且含运单号的在途包裹")
+            return
+        }
+        viewModelScope.launch {
+            var successCount = 0
+            var failCount = 0
+            withContext(Dispatchers.IO) {
+                targets.forEach { order ->
+                    val trackingNo = order.shipment?.trackingNo.orEmpty()
+                    val result = ExpressTrackingClient.query(
+                        config = config,
+                        carrierName = order.shipment?.company.orEmpty(),
+                        trackingNo = trackingNo,
+                    )
+                    if (result.success && result.shipment != null) {
+                        repository.updateOrderShipment(order.id, result.shipment, result.suggestedStatus)
+                        successCount++
+                    } else {
+                        failCount++
+                    }
+                }
+            }
+            onResult("物流刷新完成：成功 $successCount 笔" + if (failCount > 0) "，失败 $failCount 笔" else "")
+        }
+    }
+
+    suspend fun importCsv(csv: String, fromWebSync: Boolean = false): CsvImportResult = withContext(Dispatchers.IO) {
+        repository.importCsv(csv, fromWebSync = fromWebSync)
+    }
+
+    suspend fun exportCsv(includeDemo: Boolean = false): String = withContext(Dispatchers.IO) {
+        repository.exportCsv(includeDemo = includeDemo)
+    }
+
+    fun saveOrder(order: Order, onComplete: () -> Unit) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { repository.saveOrder(order) }
+            onComplete()
+        }
+    }
+
+    fun updateOrderStatus(
+        orderId: String,
+        newStatus: OrderStatus,
+        eventDescription: String? = null,
+        location: String? = null,
+        onComplete: (Boolean) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                repository.updateOrderStatus(orderId, newStatus, eventDescription, location)
+            }
+            onComplete(updated)
+        }
+    }
+
+    fun deleteOrder(orderId: String, onComplete: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val removed = withContext(Dispatchers.IO) { repository.deleteOrder(orderId) }
+            onComplete(removed)
+        }
+    }
+
+    fun clearDemoOrders(onComplete: (Int) -> Unit) {
+        viewModelScope.launch {
+            val removed = withContext(Dispatchers.IO) { repository.clearDemoOrders() }
+            onComplete(removed)
+        }
+    }
+
+    private fun loadInitialSettings(app: Application): LocalSettingsUiState = LocalSettingsUiState(
+        notificationCaptureEnabled = NotificationCaptureStore.isEnabled(app),
+        notificationPermissionGranted = NotificationCaptureStore.isSystemPermissionGranted(app),
+        lastNotificationCapture = NotificationCaptureStore.lastCaptureSummary(app),
+        accessibilityCaptureEnabled = AccessibilityCaptureStore.isEnabled(app),
+        accessibilityServiceEnabled = AccessibilityCaptureStore.isSystemServiceEnabled(app),
+        lastAccessibilityCapture = AccessibilityCaptureStore.lastCaptureSummary(app),
+        accessibilityCaptureCount = AccessibilityCaptureStore.captureCount(app),
+        trackingConfig = ExpressTrackingConfigStore.load(app),
+    )
+}
