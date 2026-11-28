@@ -1,0 +1,233 @@
+package com.example.shoppinghub.data.integration
+
+import com.example.shoppinghub.data.importer.OrderCsvImporter
+import com.example.shoppinghub.data.model.OrderStatus
+import com.example.shoppinghub.data.model.ShoppingPlatform
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
+
+class WebOrderPageParserTest {
+    private val zone = ZoneId.of("Asia/Shanghai")
+
+    @Test
+    fun parsesLabeledAmountChineseDateAndShipmentDetails() {
+        val result = WebOrderPageParser.parse(
+            ShoppingPlatform.TAOBAO,
+            listOf(
+                """订单编号：TB202611260001
+2026年11月26日 09:15
+无线降噪耳机 黑色
+中通快递
+物流单号：ZTO123456789
+实付款：¥1,234.50
+待收货""",
+            ),
+            zone,
+        )
+
+        assertEquals(1, result.parsedCount)
+        assertEquals(0, result.skippedCount)
+        assertTrue(result.previews.single().contains("¥1234.50"))
+
+        val order = OrderCsvImporter.parse(result.csv, zone).orders.single()
+        assertEquals("无线降噪耳机 黑色", order.title)
+        assertEquals(123450L, order.totalAmountFen)
+        assertEquals(OrderStatus.SHIPPING, order.status)
+        assertEquals("中通快递", order.shipment?.company)
+        assertEquals("ZTO123456789", order.shipment?.trackingNo)
+    }
+
+    @Test
+    fun skipsOrdersMissingRequiredAmountOrDate() {
+        val result = WebOrderPageParser.parse(
+            ShoppingPlatform.JD,
+            listOf(
+                "订单号 JD202611260001\n2026-11-26 09:00\n无线键盘\n待发货",
+                "订单号 JD202611260002\n¥88.00\n无线鼠标\n待发货",
+            ),
+            zone,
+        )
+
+        assertEquals(0, result.parsedCount)
+        assertEquals(2, result.skippedCount)
+        assertTrue(OrderCsvImporter.parse(result.csv, zone).orders.isEmpty())
+    }
+
+    @Test
+    fun deduplicatesRepeatedVisibleOrderBlocks() {
+        val block = "订单号 PDD20261126001\n2026-11-26\n水果礼盒\n¥88.00\n已完成"
+
+        val result = WebOrderPageParser.parse(ShoppingPlatform.PDD, listOf(block, block), zone)
+
+        assertEquals(1, result.parsedCount)
+        assertEquals(0, result.skippedCount)
+        assertEquals(1, OrderCsvImporter.parse(result.csv, zone).orders.size)
+    }
+
+    @Test
+    fun skipsOrdersWhenStatusCannotBeIdentified() {
+        val result = WebOrderPageParser.parse(
+            ShoppingPlatform.DOUYIN,
+            listOf("订单号 DY20261126001\n2026-11-26\n保温杯\n实付款 ¥39.90"),
+            zone,
+        )
+
+        assertEquals(0, result.parsedCount)
+        assertEquals(1, result.skippedCount)
+    }
+
+    @Test
+    fun parsesRelativeDatesYearlessChineseDatesAndAfterSaleStatus() {
+        val fixedClock = Clock.fixed(Instant.parse("2026-11-27T04:00:00Z"), zone)
+        val result = WebOrderPageParser.parse(
+            ShoppingPlatform.JD,
+            listOf(
+                "订单号 JD20261127001\n昨天 18:30\nUSB-C 3-1 扩展坞\n实付 128.00元\n退款成功",
+                "订单号 JD20261126009\n11月25日 09:15\n机械键盘\n合计：¥299.00\n等待买家付款",
+            ),
+            zone,
+            fixedClock,
+        )
+
+        assertEquals(2, result.parsedCount)
+        assertEquals(0, result.skippedCount)
+        val orders = OrderCsvImporter.parse(result.csv, zone).orders
+        assertEquals(OrderStatus.AFTER_SALE, orders[0].status)
+        assertEquals("USB-C 3-1 扩展坞", orders[0].title)
+        assertEquals(OrderStatus.TO_PAY, orders[1].status)
+    }
+
+    @Test
+    fun doesNotMistakeHyphenatedNumbersInTitleForDate() {
+        val fixedClock = Clock.fixed(Instant.parse("2026-11-27T04:00:00Z"), zone)
+        val result = WebOrderPageParser.parse(
+            ShoppingPlatform.TAOBAO,
+            listOf("订单号 TB20261127002\nUSB-C 3-1 扩展坞\n实付款 ¥88.00\n待发货"),
+            zone,
+            fixedClock,
+        )
+
+        assertEquals(0, result.parsedCount)
+        assertEquals(1, result.skippedCount)
+    }
+
+    @Test
+    fun neverMistakesBareJdOrderIdOrShopBadgeForProductTitle() {
+        val result = WebOrderPageParser.parse(
+            ShoppingPlatform.JD,
+            listOf(
+                """2026-10-07 05:02:11
+订单号：
+3644290000998095
+京东自营
+在线支付
+维达抽纸 24包
+规格：3层120抽*24包
+x2
+¥29.60
+已完成""",
+            ),
+            zone,
+        )
+
+        assertEquals(1, result.parsedCount)
+        val order = OrderCsvImporter.parse(result.csv, zone).orders.single()
+        assertEquals("ORDER-JD-3644290000998095", order.id)
+        assertEquals("维达抽纸 24包", order.title)
+        assertEquals("3层120抽*24包", order.items.single().variant)
+        assertEquals(2, order.items.single().quantity)
+        assertEquals(2960L, order.totalAmountFen)
+        assertEquals(OrderStatus.DELIVERED, order.status)
+    }
+
+    @Test
+    fun parseCombinedPrefersStructuredOrdersAndDeduplicatesDomFallback() {
+        val structured = listOf(
+            StructuredWebOrder(
+                orderId = "3644290000998095",
+                title = "清风抽纸整箱装",
+                amount = "¥29.60",
+                status = "已完成",
+                createdAt = "2026-10-07 05:02:11",
+                variant = "3层*20包",
+                quantity = 2,
+                carrier = "京东物流",
+                trackingNo = "JD1122334455",
+                event = "包裹已签收",
+                imageUrl = "//img10.360buyimg.com/n1/s120x120_jfs/t1/test.jpg",
+                shippingAddress = "北京市海淀区中关村大街1号",
+            ),
+        )
+        val domFallback = listOf(
+            "订单号：3644290000998095\n2026-10-07 05:02:11\n错误标题\n¥29.60\n已完成",
+            "订单号：3644290014272035\n2026-10-07 05:02:11\n得力中性笔 12支装\n¥27.90\n已发货",
+        )
+
+        val result = WebOrderPageParser.parseCombined(ShoppingPlatform.JD, structured, domFallback, zone)
+
+        assertEquals(2, result.parsedCount)
+        val orders = OrderCsvImporter.parse(result.csv, zone).orders
+        assertEquals("清风抽纸整箱装", orders[0].title)
+        assertEquals("3层*20包", orders[0].items.single().variant)
+        assertEquals(2, orders[0].items.single().quantity)
+        assertEquals("https://img10.360buyimg.com/n1/s120x120_jfs/t1/test.jpg", orders[0].items.single().imageUrl)
+        assertEquals("北京市海淀区中关村大街1号", orders[0].shippingAddress)
+        assertEquals("JD1122334455", orders[0].shipment?.trackingNo)
+        assertEquals("得力中性笔 12支装", orders[1].title)
+        assertEquals(OrderStatus.SHIPPING, orders[1].status)
+    }
+
+    @Test
+    fun parseCombinedSupportsStructuredUnixEpochSecondsAndMillis() {
+        val structured = listOf(
+            StructuredWebOrder(
+                orderId = "TB20261127001",
+                title = "无线机械键盘",
+                amount = "299.00",
+                status = "待收货",
+                createdAt = "1732612800",
+            ),
+            StructuredWebOrder(
+                orderId = "JD20261127002",
+                title = "降噪蓝牙耳机",
+                amount = "499.00",
+                status = "已完成",
+                createdAt = "1732612800000",
+            ),
+        )
+
+        val result = WebOrderPageParser.parseCombined(ShoppingPlatform.TAOBAO, structured, emptyList(), zone)
+
+        assertEquals(2, result.parsedCount)
+        assertEquals(0, result.skippedCount)
+        val orders = OrderCsvImporter.parse(result.csv, zone).orders
+        assertEquals(Instant.ofEpochSecond(1732612800L), orders[0].createdAt)
+        assertEquals(Instant.ofEpochMilli(1732612800000L), orders[1].createdAt)
+    }
+
+    @Test
+    fun parseCombinedUsesClockFallbackWhenStructuredOrderOmitsCreatedAt() {
+        val fixedClock = Clock.fixed(Instant.parse("2026-11-28T08:00:00Z"), zone)
+        val structured = listOf(
+            StructuredWebOrder(
+                orderId = "JD20261128001",
+                title = "移动端 H5 无线鼠标",
+                amount = "¥99.00",
+                status = "待收货",
+                createdAt = "",
+            ),
+        )
+
+        val result = WebOrderPageParser.parseCombined(ShoppingPlatform.JD, structured, emptyList(), zone, fixedClock)
+
+        assertEquals(1, result.parsedCount)
+        assertEquals(0, result.skippedCount)
+        val order = OrderCsvImporter.parse(result.csv, zone).orders.single()
+        assertEquals("移动端 H5 无线鼠标", order.title)
+        assertEquals(Instant.parse("2026-11-28T08:00:00Z"), order.createdAt)
+    }
+}

@@ -1,0 +1,66 @@
+package com.example.shoppinghub.data.tracking
+
+import com.example.shoppinghub.data.model.OrderStatus
+import com.example.shoppinghub.data.model.ShoppingPlatform
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class ParcelMessageParserTest {
+    @Test
+    fun parsesDouyinAppNotificationWithTrackingAndProductName() {
+        val parcel = ParcelMessageParser.parse(
+            text = "您在抖音商城购买的「防晒冰袖两双装」已发货，极兔速递运单号：JT556677889900",
+            packageName = "com.ss.android.ugc.aweme",
+            titleHint = "订单发货通知",
+        )
+
+        assertNotNull(parcel)
+        assertEquals(ShoppingPlatform.DOUYIN, parcel!!.platform)
+        assertEquals("防晒冰袖两双装", parcel.title)
+        assertEquals("极兔速递", parcel.carrier)
+        assertEquals("JT556677889900", parcel.trackingNo)
+        assertEquals(OrderStatus.SHIPPING, parcel.status)
+    }
+
+    @Test
+    fun parsesPickupCodeSmsWithStationAndCarrier() {
+        val parcel = ParcelMessageParser.parse(
+            text = "【菜鸟驿站】您的淘宝顺丰包裹已到站，取件码：12-3-4567，运单号SF123456789012，请凭码取件。",
+        )
+
+        assertNotNull(parcel)
+        assertEquals(ShoppingPlatform.TAOBAO, parcel!!.platform)
+        assertEquals("12-3-4567", parcel.pickupCode)
+        assertEquals("菜鸟驿站", parcel.pickupStation)
+        assertEquals("顺丰速运", parcel.carrier)
+        assertEquals("SF123456789012", parcel.trackingNo)
+        assertEquals(OrderStatus.SHIPPING, parcel.status)
+    }
+
+    @Test
+    fun recognizesDeliveredNotificationAndRejectsLoginOtp() {
+        val delivered = ParcelMessageParser.parse(
+            text = "您的拼多多包裹已签收，快递单号 78123456789012。",
+            packageName = "com.xunmeng.pinduoduo",
+        )
+        assertEquals(OrderStatus.DELIVERED, delivered?.status)
+        assertEquals("中通快递", delivered?.carrier)
+
+        assertNull(ParcelMessageParser.parse(text = "【抖音】验证码 482910，用于手机登录，5分钟内有效。"))
+    }
+
+    @Test
+    fun doesNotMistakeOrderIdForTrackingNumberWhenBothPresent() {
+        val parcel = ParcelMessageParser.parse(
+            text = "您的京东订单号：298877665544 已发货，顺丰速运单号 SF1234567890123，请注意查收。",
+            packageName = "com.jingdong.app.mall",
+        )
+
+        assertNotNull(parcel)
+        assertEquals(ShoppingPlatform.JD, parcel!!.platform)
+        assertEquals("顺丰速运", parcel.carrier)
+        assertEquals("SF1234567890123", parcel.trackingNo)
+    }
+}

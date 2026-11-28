@@ -1,0 +1,92 @@
+package com.example.shoppinghub.data.integration
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SyncPolicyTest {
+    @Test
+    fun isSyncDueRespectsConnectionExpiryAndInterval() {
+        assertFalse(SyncPolicy.isSyncDue(isConnected = false, needsRelogin = false, lastSyncAt = 0L, nowMillis = 10_000L, intervalMs = 60_000L))
+        assertFalse(SyncPolicy.isSyncDue(isConnected = true, needsRelogin = true, lastSyncAt = 0L, nowMillis = 10_000L, intervalMs = 60_000L))
+        assertTrue(SyncPolicy.isSyncDue(isConnected = true, needsRelogin = false, lastSyncAt = 0L, nowMillis = 10_000L, intervalMs = 60_000L))
+        assertFalse(SyncPolicy.isSyncDue(isConnected = true, needsRelogin = false, lastSyncAt = 50_000L, nowMillis = 90_000L, intervalMs = 60_000L))
+        assertTrue(SyncPolicy.isSyncDue(isConnected = true, needsRelogin = false, lastSyncAt = 50_000L, nowMillis = 110_000L, intervalMs = 60_000L))
+    }
+
+    @Test
+    fun shouldConfirmAuthFailureRequiresMultipleConsecutiveTicks() {
+        assertFalse(SyncPolicy.shouldConfirmAuthFailure(0))
+        assertFalse(SyncPolicy.shouldConfirmAuthFailure(1))
+        assertFalse(SyncPolicy.shouldConfirmAuthFailure(3))
+        assertTrue(SyncPolicy.shouldConfirmAuthFailure(SyncPolicy.AUTH_FAILURE_CONFIRM_TICKS))
+        assertTrue(SyncPolicy.shouldConfirmAuthFailure(SyncPolicy.AUTH_FAILURE_CONFIRM_TICKS + 1))
+    }
+
+    @Test
+    fun shouldAutoNavigateToOrdersGuardsAgainstLoginPagesAndLoops() {
+        assertTrue(
+            SyncPolicy.shouldAutoNavigateToOrders(
+                isLoginPage = false,
+                loginRequired = false,
+                isOrderPage = false,
+                hasAuthSignal = true,
+                attempts = 0,
+                lastAttemptMs = 0L,
+                nowMs = 10_000L,
+            ),
+        )
+        assertFalse(
+            SyncPolicy.shouldAutoNavigateToOrders(
+                isLoginPage = true,
+                loginRequired = false,
+                isOrderPage = false,
+                hasAuthSignal = true,
+                attempts = 0,
+                lastAttemptMs = 0L,
+                nowMs = 10_000L,
+            ),
+        )
+        assertFalse(
+            SyncPolicy.shouldAutoNavigateToOrders(
+                isLoginPage = false,
+                loginRequired = false,
+                isOrderPage = true,
+                hasAuthSignal = true,
+                attempts = 0,
+                lastAttemptMs = 0L,
+                nowMs = 10_000L,
+            ),
+        )
+        assertFalse(
+            SyncPolicy.shouldAutoNavigateToOrders(
+                isLoginPage = false,
+                loginRequired = false,
+                isOrderPage = false,
+                hasAuthSignal = true,
+                attempts = 1,
+                lastAttemptMs = 9_000L,
+                nowMs = 10_000L,
+            ),
+        )
+        assertFalse(
+            SyncPolicy.shouldAutoNavigateToOrders(
+                isLoginPage = false,
+                loginRequired = false,
+                isOrderPage = false,
+                hasAuthSignal = true,
+                attempts = SyncPolicy.MAX_AUTO_NAV_TO_ORDERS,
+                lastAttemptMs = 1_000L,
+                nowMs = 20_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun resolveSyncModeChoosesFullOnFirstSyncOrForce() {
+        assertEquals(SyncMode.FULL, SyncPolicy.resolveSyncMode(lastSyncAt = 0L, forceFull = false))
+        assertEquals(SyncMode.FULL, SyncPolicy.resolveSyncMode(lastSyncAt = 123_456L, forceFull = true))
+        assertEquals(SyncMode.INCREMENTAL, SyncPolicy.resolveSyncMode(lastSyncAt = 123_456L, forceFull = false))
+    }
+}

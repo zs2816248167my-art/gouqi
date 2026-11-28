@@ -1,0 +1,131 @@
+package com.example.shoppinghub.data.model
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+
+class OrderAnalyticsTest {
+    private val now = Instant.parse("2026-11-27T12:00:00Z")
+
+    private val sampleOrders = listOf(
+        Order(
+            id = "ORDER-JD-1001",
+            platform = ShoppingPlatform.JD,
+            title = "无线降噪耳机",
+            items = listOf(OrderItem("无线降噪耳机", "黑色 / 标准版", 1)),
+            totalAmountFen = 50000,
+            status = OrderStatus.SHIPPING,
+            createdAt = now.minus(2, ChronoUnit.DAYS),
+            shipment = Shipment("京东物流", "JDX0012345", "运输中", pickupCode = "12-3-4567", pickupStation = "菜鸟驿站"),
+        ),
+        Order(
+            id = "ORDER-PDD-2002",
+            platform = ShoppingPlatform.PDD,
+            title = "精品咖啡豆",
+            items = listOf(OrderItem("精品咖啡豆", "500g", 2)),
+            totalAmountFen = 12000,
+            status = OrderStatus.AFTER_SALE,
+            createdAt = now.minus(40, ChronoUnit.DAYS),
+            isDemo = true,
+        ),
+        Order(
+            id = "ORDER-TAOBAO-3003",
+            platform = ShoppingPlatform.TAOBAO,
+            title = "机械键盘轴体",
+            items = listOf(OrderItem("机械键盘轴体", "茶轴", 1)),
+            totalAmountFen = 28000,
+            status = OrderStatus.TO_PAY,
+            createdAt = now.minus(5, ChronoUnit.DAYS),
+        ),
+        Order(
+            id = "ORDER-TMALL-4004",
+            platform = ShoppingPlatform.TMALL,
+            title = "人体工学腕托",
+            items = listOf(OrderItem("人体工学腕托", "深灰", 1)),
+            totalAmountFen = 10000,
+            status = OrderStatus.DELIVERED,
+            createdAt = now.minus(10, ChronoUnit.DAYS),
+        ),
+    )
+
+    @Test
+    fun filtersByQueryAcrossTitleOrderNumberTrackingAndVariant() {
+        assertEquals(
+            listOf("ORDER-JD-1001"),
+            OrderAnalytics.filterAndSort(sampleOrders, query = "JDX0012345").map { it.id },
+        )
+        assertEquals(
+            listOf("ORDER-PDD-2002"),
+            OrderAnalytics.filterAndSort(sampleOrders, query = "500g").map { it.id },
+        )
+        assertEquals(
+            listOf("ORDER-TAOBAO-3003"),
+            OrderAnalytics.filterAndSort(sampleOrders, query = "3003").map { it.id },
+        )
+        assertEquals(
+            listOf("ORDER-JD-1001"),
+            OrderAnalytics.filterAndSort(sampleOrders, query = "12-3-4567").map { it.id },
+        )
+    }
+
+    @Test
+    fun sortsByTimeAndAmount() {
+        assertEquals(
+            listOf("ORDER-JD-1001", "ORDER-TAOBAO-3003", "ORDER-TMALL-4004", "ORDER-PDD-2002"),
+            OrderAnalytics.filterAndSort(sampleOrders, sortOption = OrderSortOption.TIME_DESC).map { it.id },
+        )
+        assertEquals(
+            listOf("ORDER-JD-1001", "ORDER-TAOBAO-3003", "ORDER-PDD-2002", "ORDER-TMALL-4004"),
+            OrderAnalytics.filterAndSort(sampleOrders, sortOption = OrderSortOption.AMOUNT_DESC).map { it.id },
+        )
+        assertEquals(
+            listOf("ORDER-TMALL-4004", "ORDER-PDD-2002", "ORDER-TAOBAO-3003", "ORDER-JD-1001"),
+            OrderAnalytics.filterAndSort(sampleOrders, sortOption = OrderSortOption.AMOUNT_ASC).map { it.id },
+        )
+    }
+
+    @Test
+    fun computesDashboardMetricsAndPlatformBreakdowns() {
+        val metrics = OrderAnalytics.computeDashboardMetrics(sampleOrders, now)
+
+        assertEquals(88000L, metrics.recent30DaysAmountFen)
+        assertEquals(78000L, metrics.recent7DaysAmountFen)
+        assertEquals(3, metrics.recent30DaysCount)
+        assertEquals(100000L, metrics.totalAmountFen)
+        assertEquals(25000L, metrics.averageOrderAmountFen)
+        assertEquals(4, metrics.totalCount)
+        assertEquals(3, metrics.realCount)
+        assertEquals(1, metrics.demoCount)
+        assertEquals(1, metrics.shippingCount)
+        assertEquals(1, metrics.toPayCount)
+        assertEquals(1, metrics.deliveredCount)
+        assertEquals(1, metrics.afterSaleCount)
+        assertEquals(3, metrics.activeInProgressCount)
+        assertEquals(0.25f, metrics.fulfillmentRate, 0.0001f)
+        assertEquals(1, metrics.pendingPickupCount)
+        assertEquals("ORDER-JD-1001", metrics.pendingPickupOrders.single().id)
+        assertEquals(ShoppingPlatform.JD, metrics.platformBreakdowns.first().platform)
+        assertEquals(50000L, metrics.platformBreakdowns.first().totalAmountFen)
+        // 真实平台统计应排除 PDD 示例单
+        assertEquals(
+            listOf(ShoppingPlatform.JD, ShoppingPlatform.TAOBAO, ShoppingPlatform.TMALL),
+            metrics.realPlatformBreakdowns.map { it.platform },
+        )
+    }
+
+    @Test
+    fun parsesYuanAndNormalizesCarrierDisplay() {
+        assertEquals(12990L, parseYuanToFenOrNull("¥129.90"))
+        assertEquals(123456L, parseYuanToFenOrNull("￥1,234.56"))
+        assertEquals(100L, parseYuanToFenOrNull("0.999"))
+        assertNull(parseYuanToFenOrNull(""))
+        assertNull(parseYuanToFenOrNull("abc"))
+
+        val placeholderShipment = Shipment(PLACEHOLDER_CARRIER, "SF123", "运输中")
+        val realShipment = Shipment(" 顺丰速运 ", "SF123", "运输中")
+        assertNull(placeholderShipment.displayCarrier)
+        assertEquals("顺丰速运", realShipment.displayCarrier)
+    }
+}
