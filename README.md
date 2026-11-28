@@ -9,6 +9,10 @@
 
 所有数据以 JSON 文件保存在设备本地（兼容旧版 `SharedPreferences` 自动迁移），不上传任何第三方服务器；示例数据会标记为“示例”，可在设置页移除。
 
+## 下载安装（Android 手机）
+
+前往 [GitHub Releases](https://github.com/zs2816248167my-art/gouqi/releases/latest) 下载 `gouqi-v0.1.0-android.apk`，在安卓手机（Android 8.0 / API 26 及以上）直接安装使用。
+
 ## 运行
 
 使用 Android Studio 打开项目，或在 Windows 终端运行：

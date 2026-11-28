@@ -1,0 +1,141 @@
+name: Build and Release APK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'app/build.gradle.kts'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract version from app/build.gradle.kts
+        id: version
+        run: |
+          VERSION_NAME=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)
+          if [ -z "$VERSION_NAME" ]; then
+            echo "Failed to extract versionName from app/build.gradle.kts" >&2
+            exit 1
+          fi
+          TAG="v${VERSION_NAME}"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Check if GitHub Release already exists
+        id: check_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && gh release view "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${{ steps.version.outputs.tag }} already exists, skipping."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup JDK 17
+        if: steps.check_release.outputs.exists == 'false'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        if: steps.check_release.outputs.exists == 'false'
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.11.1
+        if: steps.check_release.outputs.exists == 'false'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Prepare Release Keystore
+        if: steps.check_release.outputs.exists == 'false'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="${RUNNER_TEMP}/gouqi-release.jks"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+            echo "ANDROID_STORE_PASSWORD=${STORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=${KEY_ALIAS}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${KEY_PASSWORD}" >> "$GITHUB_ENV"
+          else
+            GEN_PASS=$(openssl rand -hex 16)
+            echo "::add-mask::${GEN_PASS}"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype PKCS12 \
+              -alias gouqi \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$GEN_PASS" \
+              -keypass "$GEN_PASS" \
+              -dname "CN=GouQi, OU=Mobile, O=GouQi, L=Hangzhou, S=Zhejiang, C=CN"
+            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+            echo "ANDROID_STORE_PASSWORD=${GEN_PASS}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=gouqi" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${GEN_PASS}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run unit tests and build signed Release APK
+        if: steps.check_release.outputs.exists == 'false'
+        run: gradle testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Package APK and generate Release Notes
+        if: steps.check_release.outputs.exists == 'false'
+        id: package
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          APK_OUT="gouqi-${TAG}-android.apk"
+          cp "$APK_SRC" "$APK_OUT"
+          SHA256=$(sha256sum "$APK_OUT" | awk '{print $1}')
+          echo "apk_file=${APK_OUT}" >> "$GITHUB_OUTPUT"
+          cat <<EOF > release_notes.md
+          ## 购齐 ${TAG}（Android 安装包）
+
+          直接下载下方 **\`${APK_OUT}\`** 到安卓手机即可安装使用（要求 Android 8.0 / API 26 及以上）。
+
+          ### 核心功能
+          - **免登录下单即刻自动导入**：在设置页开启无障碍与通知权限后，支持淘宝、天猫、京东、拼多多、抖音商城确认订单并在支付完成瞬间自动记入待发货订单。
+          - **网页结构化自动同步**：支持内置网页登录后自动滚动识别历史订单与运单号。
+          - **取件码与实时轨迹**：自动提取驿站/快递柜取件码置顶展示，支持实时快递轨迹查询与 CSV 导入导出。
+
+          ### 文件校验
+          - **文件名**：\`${APK_OUT}\`
+          - **SHA-256**：\`${SHA256}\`
+          EOF
+
+      - name: Create or Update GitHub Release
+        if: steps.check_release.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          APK_OUT="${{ steps.package.outputs.apk_file }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_OUT" --clobber
+            gh release edit "$TAG" --title "购齐 ${TAG}" --notes-file release_notes.md
+          else
+            gh release create "$TAG" "$APK_OUT" \
+              --target "${{ github.sha }}" \
+              --title "购齐 ${TAG}" \
+              --notes-file release_notes.md
+          fi
