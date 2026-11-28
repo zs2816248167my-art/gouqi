@@ -1,0 +1,675 @@
+package com.example.shoppinghub.data.repository
+
+import android.content.Context
+import com.example.shoppinghub.data.capture.CapturedCheckoutOrder
+import com.example.shoppinghub.data.importer.CsvImportResult
+import com.example.shoppinghub.data.importer.OrderCsvImporter
+import com.example.shoppinghub.data.model.Order
+import com.example.shoppinghub.data.model.OrderItem
+import com.example.shoppinghub.data.model.OrderStatus
+import com.example.shoppinghub.data.model.PLACEHOLDER_CARRIER
+import com.example.shoppinghub.data.model.Shipment
+import com.example.shoppinghub.data.model.ShipmentEvent
+import com.example.shoppinghub.data.model.ShoppingPlatform
+import com.example.shoppinghub.data.tracking.CapturedParcel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.time.Duration
+import java.time.Instant
+import java.time.LocalDate
+
+class LocalOrderRepository internal constructor(
+    private val storageFile: File,
+    private val legacyJsonProvider: () -> String? = { null },
+    private val legacyJsonCleaner: () -> Unit = {},
+    private val seedDemoOrders: () -> List<Order> = { DemoOrderRepository().snapshot() },
+    asyncPreload: Boolean = true,
+    private val readOrdersOverride: (() -> List<Order>?)? = null,
+    private val writeOrdersOverride: ((List<Order>) -> Unit)? = null,
+) : OrderRepository {
+
+    constructor(context: Context) : this(
+        storageFile = File(context.applicationContext.filesDir, STORAGE_FILE_NAME),
+        legacyJsonProvider = {
+            context.applicationContext
+                .getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_ORDERS, null)
+        },
+        legacyJsonCleaner = {
+            context.applicationContext
+                .getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_ORDERS)
+                .apply()
+        },
+        asyncPreload = true,
+    )
+
+    private val lock = Any()
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var loaded = false
+    private val orders = MutableStateFlow<List<Order>>(emptyList())
+
+    init {
+        if (asyncPreload) {
+            ioScope.launch { ensureLoaded() }
+        } else {
+            ensureLoaded()
+        }
+    }
+
+    override fun observeOrders(): Flow<List<Order>> = orders
+
+    override suspend fun refresh() {
+        ensureLoaded()
+    }
+
+    fun ensureLoaded() = synchronized(lock) {
+        ensureLoadedLocked()
+    }
+
+    fun importCsv(csv: String, fromWebSync: Boolean = false): CsvImportResult = synchronized(lock) {
+        ensureLoadedLocked()
+        val result = OrderCsvImporter.parse(csv)
+        val current = orders.value.associateByTo(linkedMapOf()) { it.id }
+        var updatedCount = 0
+        result.orders.forEach { incoming ->
+            val incomingTrackNo = incoming.shipment?.trackingNo?.trim().orEmpty()
+            val tempTrackOrder = if (
+                !incoming.id.contains("-TRACK-") &&
+                !incoming.id.contains("-PICKUP-") &&
+                incomingTrackNo.isNotEmpty()
+            ) {
+                current.values.firstOrNull { candidate ->
+                    candidate.id != incoming.id &&
+                        candidate.id.startsWith("ORDER-") &&
+                        candidate.id.contains("-TRACK-") &&
+                        candidate.shipment?.trackingNo.equals(incomingTrackNo, ignoreCase = true)
+                }?.also { current.remove(it.id) }
+            } else {
+                null
+            }
+
+            val tempAutoOrder = if (
+                !incoming.id.contains("-AUTO-") &&
+                !incoming.id.contains("-TRACK-") &&
+                !incoming.id.contains("-PICKUP-")
+            ) {
+                current.values.firstOrNull { candidate ->
+                    candidate.id != incoming.id &&
+                        candidate.platform == incoming.platform &&
+                        candidate.id.startsWith("ORDER-${incoming.platform.name}-AUTO-") &&
+                        Duration.between(candidate.createdAt, incoming.createdAt).abs().toHours() <= 24 &&
+                        (
+                            (incoming.totalAmountFen > 0L && candidate.totalAmountFen == incoming.totalAmountFen) ||
+                                isTitleRelated(candidate.title, incoming.title)
+                            )
+                }?.also { current.remove(it.id) }
+            } else {
+                null
+            }
+
+            val existing = current[incoming.id]
+            val mergedPrev = existing ?: tempAutoOrder
+            current[incoming.id] = if (mergedPrev == null && tempTrackOrder == null) {
+                incoming
+            } else {
+                if (existing != null) updatedCount++
+                val mergedItems = if (mergedPrev != null) {
+                    incoming.items.mapIndexed { idx, item ->
+                        val prevItem = mergedPrev.items.getOrNull(idx)
+                        val existingImg = prevItem?.imageUrl
+                        val existingVariant = prevItem?.variant
+                        item.copy(
+                            imageUrl = if (item.imageUrl.isNullOrBlank() && !existingImg.isNullOrBlank()) existingImg else item.imageUrl,
+                            variant = if (item.variant.isNullOrBlank() && !existingVariant.isNullOrBlank()) existingVariant else item.variant,
+                        )
+                    }
+                } else {
+                    incoming.items
+                }
+                val baseExistingShipment = mergeShipment(
+                    mergeShipment(tempTrackOrder?.shipment, tempAutoOrder?.shipment),
+                    existing?.shipment,
+                )
+                val mergedShipment = mergeShipment(baseExistingShipment, incoming.shipment)
+                val baseStatus = existing?.status ?: tempTrackOrder?.status ?: tempAutoOrder?.status
+                val preserveDelivered = fromWebSync &&
+                    baseStatus == OrderStatus.DELIVERED &&
+                    incoming.status == OrderStatus.SHIPPING
+                val resolvedStatus = if (preserveDelivered) OrderStatus.DELIVERED else incoming.status
+                val resolvedShipment = if (preserveDelivered && mergedShipment != null) {
+                    mergedShipment.copy(
+                        state = OrderStatus.DELIVERED.label,
+                        pickupCode = baseExistingShipment?.pickupCode,
+                    )
+                } else {
+                    mergedShipment
+                }
+                val resolvedCreatedAt = if (
+                    fromWebSync &&
+                    mergedPrev != null &&
+                    !mergedPrev.isDemo &&
+                    incoming.createdAt.isAfter(mergedPrev.createdAt)
+                ) {
+                    mergedPrev.createdAt
+                } else {
+                    incoming.createdAt
+                }
+                incoming.copy(
+                    items = mergedItems,
+                    status = resolvedStatus,
+                    createdAt = resolvedCreatedAt,
+                    shipment = resolvedShipment,
+                    shippingAddress = incoming.shippingAddress ?: mergedPrev?.shippingAddress,
+                    isDemo = (mergedPrev?.isDemo ?: false) && incoming.isDemo,
+                )
+            }
+        }
+        val updated = current.values.sortedByDescending(Order::createdAt)
+        if (result.orders.isNotEmpty()) {
+            orders.value = updated
+            saveOrders(updated)
+        }
+        result.copy(orders = result.orders, updatedCount = updatedCount)
+    }
+
+    fun exportCsv(includeDemo: Boolean = false): String = synchronized(lock) {
+        ensureLoadedLocked()
+        val target = if (includeDemo) orders.value else orders.value.filterNot(Order::isDemo)
+        OrderCsvImporter.export(target)
+    }
+
+    fun saveOrder(order: Order) = synchronized(lock) {
+        ensureLoadedLocked()
+        val updated = (orders.value.filterNot { it.id == order.id } + order)
+            .sortedByDescending(Order::createdAt)
+        orders.value = updated
+        saveOrders(updated)
+    }
+
+    fun updateOrderStatus(
+        orderId: String,
+        newStatus: OrderStatus,
+        eventDescription: String? = null,
+        location: String? = null,
+    ): Boolean = synchronized(lock) {
+        ensureLoadedLocked()
+        val existing = orders.value.firstOrNull { it.id == orderId } ?: return@synchronized false
+        val note = eventDescription?.trim()?.takeIf(String::isNotEmpty)
+        val updatedEvents = if (note != null) {
+            (existing.shipment?.events.orEmpty() + ShipmentEvent(
+                description = note,
+                location = location?.trim()?.takeIf(String::isNotEmpty),
+                occurredAt = Instant.now(),
+            )).distinctBy { it.occurredAt to it.description }
+                .sortedByDescending(ShipmentEvent::occurredAt)
+        } else {
+            existing.shipment?.events.orEmpty()
+        }
+        val updatedShipment = if (existing.shipment != null || note != null) {
+            Shipment(
+                company = existing.shipment?.displayCarrier ?: PLACEHOLDER_CARRIER,
+                trackingNo = existing.shipment?.trackingNo.orEmpty(),
+                state = newStatus.label,
+                eta = existing.shipment?.eta,
+                events = updatedEvents,
+                pickupCode = if (newStatus == OrderStatus.DELIVERED) null else existing.shipment?.pickupCode,
+                pickupStation = existing.shipment?.pickupStation,
+            )
+        } else {
+            null
+        }
+        val updatedOrder = existing.copy(
+            status = newStatus,
+            shipment = updatedShipment,
+            isDemo = false,
+        )
+        val updated = (orders.value.filterNot { it.id == orderId } + updatedOrder)
+            .sortedByDescending(Order::createdAt)
+        orders.value = updated
+        saveOrders(updated)
+        true
+    }
+
+    fun updateOrderShipment(
+        orderId: String,
+        shipment: Shipment,
+        newStatus: OrderStatus? = null,
+    ): Boolean = synchronized(lock) {
+        ensureLoadedLocked()
+        val existing = orders.value.firstOrNull { it.id == orderId } ?: return@synchronized false
+        val mergedShipment = mergeShipment(existing.shipment, shipment) ?: shipment
+        val resolvedStatus = newStatus ?: existing.status
+        val updatedOrder = existing.copy(
+            status = resolvedStatus,
+            shipment = mergedShipment.copy(state = resolvedStatus.label),
+            isDemo = false,
+        )
+        val updated = (orders.value.filterNot { it.id == orderId } + updatedOrder)
+            .sortedByDescending(Order::createdAt)
+        orders.value = updated
+        saveOrders(updated)
+        true
+    }
+
+    fun upsertCapturedOrder(captured: CapturedCheckoutOrder): Order = synchronized(lock) {
+        ensureLoadedLocked()
+        val current = orders.value.associateByTo(linkedMapOf()) { it.id }
+        val normalizedOrderNo = captured.orderNumber?.trim()?.takeIf(String::isNotEmpty)
+        val targetId = if (normalizedOrderNo != null) {
+            "ORDER-${captured.platform.name}-$normalizedOrderNo"
+        } else {
+            "ORDER-${captured.platform.name}-AUTO-${captured.dedupeKey}"
+        }
+
+        var baseOrder = current[targetId]
+        if (baseOrder == null && normalizedOrderNo != null) {
+            val autoCandidate = current.values.firstOrNull { candidate ->
+                candidate.platform == captured.platform &&
+                    candidate.id.startsWith("ORDER-${captured.platform.name}-AUTO-") &&
+                    Duration.between(candidate.createdAt, captured.createdAt).abs().toMinutes() <= 60 &&
+                    (
+                        (captured.totalAmountFen > 0L && candidate.totalAmountFen == captured.totalAmountFen) ||
+                            isTitleRelated(candidate.title, captured.title) ||
+                            candidate.title.endsWith("新购商品")
+                        )
+            }
+            if (autoCandidate != null) {
+                current.remove(autoCandidate.id)
+                baseOrder = autoCandidate
+            }
+        } else if (baseOrder == null) {
+            val recentTemp = current.values.firstOrNull { candidate ->
+                candidate.platform == captured.platform &&
+                    Duration.between(candidate.createdAt, captured.createdAt).abs().toMinutes() <= 3 &&
+                    (
+                        (captured.totalAmountFen > 0L && candidate.totalAmountFen == captured.totalAmountFen) ||
+                            candidate.title.endsWith("新购商品") ||
+                            isTitleRelated(candidate.title, captured.title)
+                        )
+            }
+            if (recentTemp != null) {
+                baseOrder = recentTemp
+            }
+        }
+
+        val resolvedId = if (normalizedOrderNo != null) {
+            targetId
+        } else {
+            baseOrder?.id ?: targetId
+        }
+
+        val incomingShipment = if (
+            !captured.trackingNo.isNullOrBlank() ||
+            !captured.pickupCode.isNullOrBlank() ||
+            !captured.pickupStation.isNullOrBlank()
+        ) {
+            Shipment(
+                company = captured.carrier?.takeIf { it.isNotBlank() } ?: PLACEHOLDER_CARRIER,
+                trackingNo = captured.trackingNo.orEmpty(),
+                state = captured.status.label,
+                pickupCode = captured.pickupCode,
+                pickupStation = captured.pickupStation,
+            )
+        } else {
+            null
+        }
+        val mergedShipment = mergeShipment(baseOrder?.shipment, incomingShipment)
+
+        val mergedItems = if (baseOrder != null) {
+            val incomingHasFallbackTitle = captured.title.endsWith("新购商品") || captured.title.startsWith("${captured.platform.label}订单 ")
+            val sourceItems = if (incomingHasFallbackTitle && baseOrder.items.isNotEmpty() && !baseOrder.title.endsWith("新购商品")) {
+                baseOrder.items
+            } else {
+                captured.items
+            }
+            sourceItems.mapIndexed { idx, item ->
+                val prev = baseOrder.items.getOrNull(idx)
+                item.copy(
+                    variant = item.variant?.takeIf { it.isNotBlank() } ?: prev?.variant,
+                    imageUrl = item.imageUrl?.takeIf { it.isNotBlank() } ?: prev?.imageUrl,
+                )
+            }
+        } else {
+            captured.items
+        }
+
+        val resolvedTitle = when {
+            baseOrder != null &&
+                !baseOrder.title.endsWith("新购商品") &&
+                (captured.title.endsWith("新购商品") || captured.title.startsWith("${captured.platform.label}订单 ")) -> baseOrder.title
+            else -> captured.title
+        }
+        val resolvedStatus = when {
+            baseOrder?.status == OrderStatus.DELIVERED && captured.status != OrderStatus.AFTER_SALE -> OrderStatus.DELIVERED
+            baseOrder?.status == OrderStatus.SHIPPING && captured.status == OrderStatus.TO_SHIP -> OrderStatus.SHIPPING
+            else -> captured.status
+        }
+        val resolvedAmountFen = if (captured.totalAmountFen > 0L) captured.totalAmountFen else (baseOrder?.totalAmountFen ?: 0L)
+        val resolvedCreatedAt = if (baseOrder != null && !baseOrder.isDemo && baseOrder.createdAt.isBefore(captured.createdAt)) {
+            baseOrder.createdAt
+        } else {
+            captured.createdAt
+        }
+
+        val resultOrder = Order(
+            id = resolvedId,
+            platform = captured.platform,
+            title = resolvedTitle,
+            items = mergedItems,
+            totalAmountFen = resolvedAmountFen,
+            status = resolvedStatus,
+            createdAt = resolvedCreatedAt,
+            shipment = mergedShipment?.copy(
+                state = resolvedStatus.label,
+                pickupCode = if (resolvedStatus == OrderStatus.DELIVERED) null else mergedShipment.pickupCode,
+            ),
+            isDemo = false,
+            shippingAddress = captured.shippingAddress ?: baseOrder?.shippingAddress,
+        )
+
+        current[resultOrder.id] = resultOrder
+        val updated = current.values.sortedByDescending(Order::createdAt)
+        orders.value = updated
+        saveOrders(updated)
+        resultOrder
+    }
+
+    fun upsertCapturedParcel(parcel: CapturedParcel): Order = synchronized(lock) {
+        ensureLoadedLocked()
+        val now = Instant.now()
+        val existing = when {
+            parcel.trackingNo.isNotBlank() -> orders.value.firstOrNull {
+                it.shipment?.trackingNo.equals(parcel.trackingNo, ignoreCase = true)
+            } ?: findMatchingToShipOrderForParcel(parcel)
+            else -> orders.value.firstOrNull {
+                it.id == "ORDER-${parcel.platform.name}-PICKUP-${parcel.dedupeKey}" ||
+                    (parcel.pickupCode != null && it.shipment?.pickupCode == parcel.pickupCode && it.platform == parcel.platform)
+            } ?: findMatchingToShipOrderForParcel(parcel)
+        }
+
+        val incomingEvent = ShipmentEvent(
+            description = parcel.eventDescription,
+            location = parcel.pickupStation,
+            occurredAt = now,
+        )
+        val resultOrder = if (existing != null) {
+            val mergedEvents = (existing.shipment?.events.orEmpty() + incomingEvent)
+                .distinctBy { it.description }
+                .sortedByDescending(ShipmentEvent::occurredAt)
+            val resolvedStatus = if (existing.status == OrderStatus.DELIVERED && parcel.status != OrderStatus.AFTER_SALE) {
+                OrderStatus.DELIVERED
+            } else {
+                parcel.status
+            }
+            existing.copy(
+                status = resolvedStatus,
+                shipment = Shipment(
+                    company = parcel.carrier.takeUnless { it.isBlank() || it == PLACEHOLDER_CARRIER }
+                        ?: existing.shipment?.displayCarrier
+                        ?: PLACEHOLDER_CARRIER,
+                    trackingNo = parcel.trackingNo.ifBlank { existing.shipment?.trackingNo.orEmpty() },
+                    state = resolvedStatus.label,
+                    eta = existing.shipment?.eta,
+                    events = mergedEvents,
+                    pickupCode = parcel.pickupCode ?: existing.shipment?.pickupCode,
+                    pickupStation = parcel.pickupStation ?: existing.shipment?.pickupStation,
+                ),
+                isDemo = false,
+            )
+        } else {
+            val targetId = if (parcel.trackingNo.isNotBlank()) {
+                "ORDER-${parcel.platform.name}-TRACK-${parcel.trackingNo}"
+            } else {
+                "ORDER-${parcel.platform.name}-PICKUP-${parcel.dedupeKey}"
+            }
+            Order(
+                id = targetId,
+                platform = parcel.platform,
+                title = parcel.title,
+                items = listOf(OrderItem(parcel.title)),
+                totalAmountFen = 0L,
+                status = parcel.status,
+                createdAt = now,
+                shipment = Shipment(
+                    company = parcel.carrier,
+                    trackingNo = parcel.trackingNo,
+                    state = parcel.status.label,
+                    events = listOf(incomingEvent),
+                    pickupCode = parcel.pickupCode,
+                    pickupStation = parcel.pickupStation,
+                ),
+                isDemo = false,
+            )
+        }
+
+        val updated = (orders.value.filterNot { it.id == resultOrder.id } + resultOrder)
+            .sortedByDescending(Order::createdAt)
+        orders.value = updated
+        saveOrders(updated)
+        resultOrder
+    }
+
+    fun deleteOrder(orderId: String): Boolean = synchronized(lock) {
+        ensureLoadedLocked()
+        val updated = orders.value.filterNot { it.id == orderId }
+        val removed = updated.size != orders.value.size
+        if (removed) {
+            orders.value = updated
+            saveOrders(updated)
+        }
+        removed
+    }
+
+    fun clearDemoOrders(): Int = synchronized(lock) {
+        ensureLoadedLocked()
+        val updated = orders.value.filterNot(Order::isDemo)
+        val removed = orders.value.size - updated.size
+        if (removed > 0) {
+            orders.value = updated
+            saveOrders(updated)
+        }
+        removed
+    }
+
+    private fun ensureLoadedLocked() {
+        if (loaded) return
+        val initial = loadOrders()
+        orders.value = initial
+        loaded = true
+    }
+
+    private fun loadOrders(): List<Order> {
+        readOrdersOverride?.invoke()?.let { return it }
+        if (storageFile.exists()) {
+            val content = runCatching { storageFile.readText() }.getOrNull()
+            if (!content.isNullOrBlank()) {
+                return decodeOrders(content)
+            }
+        }
+
+        val legacy = legacyJsonProvider()
+        if (!legacy.isNullOrBlank()) {
+            val migrated = decodeOrders(legacy)
+            saveOrders(migrated)
+            legacyJsonCleaner()
+            return migrated
+        }
+
+        val sampleOrders = seedDemoOrders()
+        saveOrders(sampleOrders)
+        return sampleOrders
+    }
+
+    private fun saveOrders(value: List<Order>) {
+        writeOrdersOverride?.let { writer ->
+            writer(value)
+            return
+        }
+        val encoded = encodeOrders(value)
+        storageFile.parentFile?.mkdirs()
+        val tempFile = File(storageFile.parentFile, "${storageFile.name}.tmp")
+        tempFile.writeText(encoded)
+        if (!tempFile.renameTo(storageFile)) {
+            storageFile.writeText(encoded)
+            tempFile.delete()
+        }
+    }
+
+    private fun mergeShipment(existing: Shipment?, incoming: Shipment?): Shipment? {
+        if (existing == null) return incoming
+        if (incoming == null) return existing
+        val events = (existing.events + incoming.events)
+            .distinctBy { it.occurredAt to it.description }
+            .sortedByDescending(ShipmentEvent::occurredAt)
+        return incoming.copy(
+            company = incoming.displayCarrier ?: existing.company,
+            trackingNo = incoming.trackingNo.ifBlank { existing.trackingNo },
+            pickupCode = incoming.pickupCode ?: existing.pickupCode,
+            pickupStation = incoming.pickupStation ?: existing.pickupStation,
+            events = events,
+        )
+    }
+
+    private fun findMatchingToShipOrderForParcel(parcel: CapturedParcel): Order? {
+        if (parcel.title.contains("包裹（") || parcel.title.endsWith("包裹")) return null
+        val candidates = orders.value.filter { order ->
+            !order.isDemo &&
+                order.platform == parcel.platform &&
+                order.status == OrderStatus.TO_SHIP &&
+                order.shipment?.trackingNo.isNullOrBlank() &&
+                isTitleRelated(order.title, parcel.title)
+        }
+        return if (candidates.size == 1) candidates.single() else null
+    }
+
+    private fun isTitleRelated(a: String, b: String): Boolean {
+        val left = a.trim()
+        val right = b.trim()
+        if (left.length < 3 || right.length < 3) return false
+        return left.contains(right, ignoreCase = true) || right.contains(left, ignoreCase = true)
+    }
+
+    private fun encodeOrders(value: List<Order>): String = JSONArray().apply {
+        value.forEach { order ->
+            put(JSONObject().apply {
+                put("id", order.id)
+                put("platform", order.platform.name)
+                put("title", order.title)
+                put("amountFen", order.totalAmountFen)
+                put("status", order.status.name)
+                put("createdAt", order.createdAt.toString())
+                put("isDemo", order.isDemo)
+                put("shippingAddress", order.shippingAddress ?: JSONObject.NULL)
+                put("items", JSONArray().apply {
+                    order.items.forEach { item ->
+                        put(JSONObject().apply {
+                            put("title", item.title)
+                            put("variant", item.variant ?: JSONObject.NULL)
+                            put("quantity", item.quantity)
+                            put("imageUrl", item.imageUrl ?: JSONObject.NULL)
+                        })
+                    }
+                })
+                order.shipment?.let { shipment ->
+                    put("shipment", JSONObject().apply {
+                        put("company", shipment.company)
+                        put("trackingNo", shipment.trackingNo)
+                        put("state", shipment.state)
+                        put("eta", shipment.eta?.toString() ?: JSONObject.NULL)
+                        put("pickupCode", shipment.pickupCode ?: JSONObject.NULL)
+                        put("pickupStation", shipment.pickupStation ?: JSONObject.NULL)
+                        put("events", JSONArray().apply {
+                            shipment.events.forEach { event ->
+                                put(JSONObject().apply {
+                                    put("description", event.description)
+                                    put("location", event.location ?: JSONObject.NULL)
+                                    put("occurredAt", event.occurredAt.toString())
+                                })
+                            }
+                        })
+                    })
+                }
+            })
+        }
+    }.toString()
+
+    private fun decodeOrders(raw: String): List<Order> = runCatching {
+        val array = JSONArray(raw)
+        (0 until array.length()).mapNotNull { index ->
+            // 单笔容错解析，避免个别损坏记录导致整库订单加载失败
+            runCatching {
+                val json = array.getJSONObject(index)
+                val itemsJson = json.optJSONArray("items") ?: JSONArray()
+                val items = (0 until itemsJson.length()).mapNotNull { itemIndex ->
+                    runCatching {
+                        val item = itemsJson.getJSONObject(itemIndex)
+                        OrderItem(
+                            title = item.optString("title"),
+                            variant = item.optString("variant").takeUnless { it == "null" || it.isBlank() },
+                            quantity = item.optInt("quantity", 1),
+                            imageUrl = item.optString("imageUrl").takeUnless { it == "null" || it.isBlank() },
+                        )
+                    }.getOrNull()
+                }
+                val shipmentJson = json.optJSONObject("shipment")
+                val shipment = shipmentJson?.let { data ->
+                    val eventJson = data.optJSONArray("events") ?: JSONArray()
+                    val events = (0 until eventJson.length()).mapNotNull { eventIndex ->
+                        runCatching {
+                            val event = eventJson.getJSONObject(eventIndex)
+                            ShipmentEvent(
+                                description = event.optString("description"),
+                                location = event.optString("location").takeUnless { it == "null" || it.isBlank() },
+                                occurredAt = Instant.parse(event.getString("occurredAt")),
+                            )
+                        }.getOrNull()
+                    }
+                    Shipment(
+                        company = data.optString("company"),
+                        trackingNo = data.optString("trackingNo"),
+                        state = data.optString("state"),
+                        eta = data.optString("eta").takeUnless { it == "null" || it.isBlank() }?.let(LocalDate::parse),
+                        events = events,
+                        pickupCode = data.optString("pickupCode").takeUnless { it == "null" || it.isBlank() },
+                        pickupStation = data.optString("pickupStation").takeUnless { it == "null" || it.isBlank() },
+                    )
+                }
+                Order(
+                    id = json.getString("id"),
+                    platform = ShoppingPlatform.valueOf(json.getString("platform")),
+                    title = json.getString("title"),
+                    items = items,
+                    totalAmountFen = json.getLong("amountFen"),
+                    status = OrderStatus.valueOf(json.getString("status")),
+                    createdAt = Instant.parse(json.getString("createdAt")),
+                    shipment = shipment,
+                    isDemo = json.optBoolean("isDemo"),
+                    shippingAddress = json.optString("shippingAddress").takeUnless { it == "null" || it.isBlank() },
+                )
+            }.getOrNull()
+        }
+    }.getOrDefault(emptyList())
+
+    companion object {
+        private const val PREFERENCES_NAME = "shopping_hub"
+        private const val KEY_ORDERS = "orders_v1"
+        private const val STORAGE_FILE_NAME = "orders_v1.json"
+
+        @Volatile
+        private var instance: LocalOrderRepository? = null
+
+        fun getInstance(context: Context): LocalOrderRepository =
+            instance ?: synchronized(this) {
+                instance ?: LocalOrderRepository(context.applicationContext).also { instance = it }
+            }
+    }
+}
