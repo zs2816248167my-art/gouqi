@@ -57,6 +57,7 @@ class PlatformWebActivity : ComponentActivity() {
     private var scanGeneration = 0
     private var autoNavAttempts = 0
     private var lastAutoNavAtMs = 0L
+    private var desktopUaMode = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -72,6 +73,7 @@ class PlatformWebActivity : ComponentActivity() {
             ?: PlatformOrderPageScript.ORDER_URLS[platform]
             ?: "https://www.douyin.com/"
         inspectOnly = intent.getBooleanExtra(EXTRA_INSPECT_ONLY, false)
+        desktopUaMode = PlatformSessionStore.isDesktopUaPreferred(this, platform)
 
         if (!inspectOnly) {
             BackgroundOrderSyncManager.getInstance(applicationContext).acquireInteractiveLogin(loginSessionToken)
@@ -132,10 +134,10 @@ class PlatformWebActivity : ComponentActivity() {
         root.addView(addressRow)
 
         pageStatus = TextView(this).apply {
-            text = if (inspectOnly) {
-                "正在加载物流查询页面…"
-            } else {
-                "请完成${platform.label}登录，登录后将自动开启后台实时同步…"
+            text = when {
+                inspectOnly -> "正在加载物流查询页面…"
+                platform == ShoppingPlatform.PDD -> "当前为网页浏览器模式（避免挤掉手机端拼多多），可登录或导入浏览器 Cookie…"
+                else -> "请完成${platform.label}登录，登录后将自动开启后台实时同步…"
             }
             textSize = 12f
             setTextColor(Color.rgb(116, 129, 152))
@@ -144,7 +146,7 @@ class PlatformWebActivity : ComponentActivity() {
         root.addView(pageStatus)
 
         webView = WebView(this).apply {
-            PlatformWebConfig.configure(this)
+            PlatformWebConfig.configure(this, platform, desktopMode = desktopUaMode)
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -213,9 +215,32 @@ class PlatformWebActivity : ComponentActivity() {
         }, controlParams())
         if (!inspectOnly) {
             controls.addView(Button(this).apply {
-                text = "手动读取"
+                text = if (desktopUaMode) "网页版" else "触屏版"
+                setOnClickListener { buttonView ->
+                    desktopUaMode = !desktopUaMode
+                    PlatformSessionStore.setDesktopUaPreferred(this@PlatformWebActivity, platform, desktopUaMode)
+                    webView.settings.userAgentString = if (desktopUaMode) {
+                        PlatformWebConfig.DESKTOP_CHROME_UA
+                    } else {
+                        PlatformWebConfig.MOBILE_CHROME_UA
+                    }
+                    (buttonView as? Button)?.text = if (desktopUaMode) "网页版" else "触屏版"
+                    Toast.makeText(
+                        this@PlatformWebActivity,
+                        if (desktopUaMode) "已切换为桌面网页浏览器模式" else "已切换为手机触屏浏览器模式",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    webView.loadUrl(startUrl)
+                }
+            }, LinearLayout.LayoutParams(0, dp(48), 0.9f).apply { leftMargin = dp(4) })
+            controls.addView(Button(this).apply {
+                text = "导Cookie"
+                setOnClickListener { showImportCookieDialog() }
+            }, LinearLayout.LayoutParams(0, dp(48), 1.0f).apply { leftMargin = dp(4) })
+            controls.addView(Button(this).apply {
+                text = "读取"
                 setOnClickListener { readVisibleOrdersOnce() }
-            }, LinearLayout.LayoutParams(0, dp(48), 1.4f).apply { leftMargin = dp(4) })
+            }, LinearLayout.LayoutParams(0, dp(48), 0.9f).apply { leftMargin = dp(4) })
         }
         root.addView(controls)
 
@@ -236,6 +261,31 @@ class PlatformWebActivity : ComponentActivity() {
             return
         }
         webView.loadUrl(uri.toString())
+    }
+
+    private fun showImportCookieDialog() {
+        val input = EditText(this).apply {
+            hint = "粘贴从外部网页浏览器复制的 Cookie（如 key1=val1; key2=val2）"
+            minLines = 3
+            maxLines = 6
+            textSize = 13f
+        }
+        AlertDialog.Builder(this)
+            .setTitle("导入${platform.label}浏览器 Cookie")
+            .setMessage("使用电脑或手机浏览器网页版登录${platform.label}后复制 Cookie 粘贴至此，可避免重复登录挤掉手机端。")
+            .setView(input)
+            .setPositiveButton("注入并刷新") { _, _ ->
+                val raw = input.text?.toString().orEmpty()
+                val count = PlatformWebConfig.importRawCookieString(platform, raw)
+                if (count > 0) {
+                    Toast.makeText(this, "已注入 $count 项 Cookie，正在检测订单页…", Toast.LENGTH_SHORT).show()
+                    webView.loadUrl(startUrl)
+                } else {
+                    Toast.makeText(this, "未识别到有效的 Cookie 键值对", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun readVisibleOrdersOnce() {

@@ -25,11 +25,20 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 
+data class OrderDetailPatch(
+    val orderNumber: String,
+    val shippingAddress: String? = null,
+    val carrier: String? = null,
+    val trackingNo: String? = null,
+    val variant: String? = null,
+    val imageUrl: String? = null,
+)
+
 class LocalOrderRepository internal constructor(
     private val storageFile: File,
     private val legacyJsonProvider: () -> String? = { null },
     private val legacyJsonCleaner: () -> Unit = {},
-    private val seedDemoOrders: () -> List<Order> = { DemoOrderRepository().snapshot() },
+    private val seedDemoOrders: () -> List<Order> = { emptyList() },
     asyncPreload: Boolean = true,
     private val readOrdersOverride: (() -> List<Order>?)? = null,
     private val writeOrdersOverride: ((List<Order>) -> Unit)? = null,
@@ -480,6 +489,107 @@ class LocalOrderRepository internal constructor(
         removed
     }
 
+    /** 返回指定平台下处于终结态的纯订单号集合，供增量同步遇旧单早停 */
+    fun getTerminalOrderNumbers(platform: ShoppingPlatform): Set<String> = synchronized(lock) {
+        ensureLoadedLocked()
+        orders.value
+            .asSequence()
+            .filter { it.platform == platform && !it.isDemo && it.status.isTerminal }
+            .map { it.displayOrderNumber() }
+            .toSet()
+    }
+
+    /** 返回近期缺少收货地址或运输中缺少运单号的订单纯订单号列表 */
+    fun findOrdersMissingDetails(platform: ShoppingPlatform, limit: Int = 8): List<String> = synchronized(lock) {
+        ensureLoadedLocked()
+        if (limit <= 0) return@synchronized emptyList()
+        orders.value
+            .asSequence()
+            .filter { it.platform == platform && !it.isDemo && it.status != OrderStatus.CANCELED }
+            .filter { order ->
+                val missingAddress = order.shippingAddress.isNullOrBlank()
+                val missingTracking = order.status == OrderStatus.SHIPPING && order.shipment?.trackingNo.isNullOrBlank()
+                missingAddress || missingTracking
+            }
+            .sortedByDescending(Order::createdAt)
+            .map { it.displayOrderNumber() }
+            .filter { it.isNotBlank() && !it.startsWith("AUTO-") && !it.startsWith("TRACK-") && !it.startsWith("PICKUP-") }
+            .distinct()
+            .take(limit)
+            .toList()
+    }
+
+    /** 合并详情页补抓到的缺失字段（仅补齐空缺，不覆盖已有有效数据） */
+    fun applyDetailPatches(platform: ShoppingPlatform, patches: List<OrderDetailPatch>): Int = synchronized(lock) {
+        ensureLoadedLocked()
+        if (patches.isEmpty()) return@synchronized 0
+        val patchMap = patches.associateBy { it.orderNumber.trim() }
+        var changedCount = 0
+        val updated = orders.value.map { existing ->
+            if (existing.platform != platform) return@map existing
+            val number = existing.displayOrderNumber()
+            val patch = patchMap[number] ?: return@map existing
+
+            val newAddress = if (existing.shippingAddress.isNullOrBlank() && !patch.shippingAddress.isNullOrBlank()) {
+                patch.shippingAddress.trim().take(120)
+            } else {
+                existing.shippingAddress
+            }
+
+            val patchCarrier = patch.carrier?.trim()?.takeIf { it.isNotBlank() && it != PLACEHOLDER_CARRIER }
+            val patchTracking = patch.trackingNo?.trim()?.takeIf { it.isNotBlank() }
+            val currentShipment = existing.shipment
+            val newShipment = when {
+                currentShipment == null && (patchCarrier != null || patchTracking != null) -> Shipment(
+                    company = patchCarrier ?: PLACEHOLDER_CARRIER,
+                    trackingNo = patchTracking.orEmpty(),
+                    state = existing.status.label,
+                )
+                currentShipment != null -> {
+                    val resolvedCarrier = currentShipment.displayCarrier ?: patchCarrier ?: currentShipment.company
+                    val resolvedTracking = currentShipment.trackingNo.ifBlank { patchTracking.orEmpty() }
+                    if (resolvedCarrier != currentShipment.company || resolvedTracking != currentShipment.trackingNo) {
+                        currentShipment.copy(company = resolvedCarrier, trackingNo = resolvedTracking)
+                    } else {
+                        currentShipment
+                    }
+                }
+                else -> null
+            }
+
+            val patchVariant = patch.variant?.trim()?.takeIf { it.isNotBlank() }?.take(60)
+            val patchImage = patch.imageUrl?.trim()?.takeIf {
+                it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+            }
+            val newItems = if (existing.items.isNotEmpty() && (patchVariant != null || patchImage != null)) {
+                val first = existing.items.first()
+                val updatedFirst = first.copy(
+                    variant = if (first.variant.isNullOrBlank() && patchVariant != null) patchVariant else first.variant,
+                    imageUrl = if (first.imageUrl.isNullOrBlank() && patchImage != null) patchImage else first.imageUrl,
+                )
+                if (updatedFirst != first) listOf(updatedFirst) + existing.items.drop(1) else existing.items
+            } else {
+                existing.items
+            }
+
+            if (newAddress != existing.shippingAddress || newShipment != existing.shipment || newItems != existing.items) {
+                changedCount++
+                existing.copy(
+                    shippingAddress = newAddress,
+                    shipment = newShipment,
+                    items = newItems,
+                )
+            } else {
+                existing
+            }
+        }
+        if (changedCount > 0) {
+            orders.value = updated
+            saveOrders(updated)
+        }
+        changedCount
+    }
+
     private fun ensureLoadedLocked() {
         if (loaded) return
         val initial = loadOrders()
@@ -488,24 +598,38 @@ class LocalOrderRepository internal constructor(
     }
 
     private fun loadOrders(): List<Order> {
-        readOrdersOverride?.invoke()?.let { return it }
+        readOrdersOverride?.invoke()?.let { overrideOrders ->
+            val cleaned = overrideOrders.filterNot(Order::isDemo)
+            if (cleaned.size != overrideOrders.size) {
+                saveOrders(cleaned)
+            }
+            return cleaned
+        }
         if (storageFile.exists()) {
             val content = runCatching { storageFile.readText() }.getOrNull()
             if (!content.isNullOrBlank()) {
-                return decodeOrders(content)
+                val decoded = decodeOrders(content)
+                val cleaned = decoded.filterNot(Order::isDemo)
+                if (cleaned.size != decoded.size) {
+                    saveOrders(cleaned)
+                }
+                return cleaned
             }
         }
 
         val legacy = legacyJsonProvider()
         if (!legacy.isNullOrBlank()) {
-            val migrated = decodeOrders(legacy)
+            val decoded = decodeOrders(legacy)
+            val migrated = decoded.filterNot(Order::isDemo)
             saveOrders(migrated)
             legacyJsonCleaner()
             return migrated
         }
 
-        val sampleOrders = seedDemoOrders()
-        saveOrders(sampleOrders)
+        val sampleOrders = seedDemoOrders().filterNot(Order::isDemo)
+        if (sampleOrders.isNotEmpty()) {
+            saveOrders(sampleOrders)
+        }
         return sampleOrders
     }
 
