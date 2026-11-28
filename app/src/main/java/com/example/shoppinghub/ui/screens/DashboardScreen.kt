@@ -47,7 +47,7 @@ fun DashboardScreen(
     selectedStatus: OrderStatus?,
     connectedPlatforms: Set<ShoppingPlatform> = emptySet(),
     platformNeedsRelogin: Set<ShoppingPlatform> = emptySet(),
-    activeSyncPlatform: ShoppingPlatform? = null,
+    activeSyncPlatforms: Set<ShoppingPlatform> = emptySet(),
     backgroundSyncEnabled: Boolean = true,
     onPlatformSelected: (ShoppingPlatform?) -> Unit,
     onStatusSelected: (OrderStatus?) -> Unit,
@@ -83,7 +83,7 @@ fun DashboardScreen(
                     SpendingHeroBanner(
                         metrics = metrics,
                         connectedCount = connectedPlatforms.size,
-                        activeSyncPlatform = activeSyncPlatform,
+                        activeSyncPlatforms = activeSyncPlatforms,
                         backgroundSyncEnabled = backgroundSyncEnabled,
                         onResetFilters = {
                             onPlatformSelected(null)
@@ -107,7 +107,7 @@ fun DashboardScreen(
                 SpendingHeroBanner(
                     metrics = metrics,
                     connectedCount = connectedPlatforms.size,
-                    activeSyncPlatform = activeSyncPlatform,
+                    activeSyncPlatforms = activeSyncPlatforms,
                     backgroundSyncEnabled = backgroundSyncEnabled,
                     onResetFilters = {
                         onPlatformSelected(null)
@@ -155,7 +155,7 @@ fun DashboardScreen(
                         metrics = metrics,
                         connectedPlatforms = connectedPlatforms,
                         platformNeedsRelogin = platformNeedsRelogin,
-                        activeSyncPlatform = activeSyncPlatform,
+                        activeSyncPlatforms = activeSyncPlatforms,
                         backgroundSyncEnabled = backgroundSyncEnabled,
                         onCaptureClipboard = onCaptureClipboard,
                         onRefreshAllTracking = onRefreshAllTracking,
@@ -180,7 +180,7 @@ fun DashboardScreen(
                     metrics = metrics,
                     connectedPlatforms = connectedPlatforms,
                     platformNeedsRelogin = platformNeedsRelogin,
-                    activeSyncPlatform = activeSyncPlatform,
+                    activeSyncPlatforms = activeSyncPlatforms,
                     backgroundSyncEnabled = backgroundSyncEnabled,
                     onCaptureClipboard = onCaptureClipboard,
                     onRefreshAllTracking = onRefreshAllTracking,

@@ -100,7 +100,7 @@ fun DashboardPanel(
 fun SpendingHeroBanner(
     metrics: DashboardMetrics,
     connectedCount: Int,
-    activeSyncPlatform: ShoppingPlatform?,
+    activeSyncPlatforms: Set<ShoppingPlatform>,
     backgroundSyncEnabled: Boolean,
     onResetFilters: () -> Unit,
     modifier: Modifier = Modifier,
@@ -132,13 +132,14 @@ fun SpendingHeroBanner(
                     )
                 }
                 val badgeText = when {
-                    activeSyncPlatform != null -> "同步 ${activeSyncPlatform.label}"
+                    activeSyncPlatforms.size > 1 -> "并行同步 ${activeSyncPlatforms.size} 平台"
+                    activeSyncPlatforms.size == 1 -> "同步 ${activeSyncPlatforms.first().label}"
                     connectedCount > 0 && backgroundSyncEnabled -> "已连 $connectedCount 平台"
                     connectedCount > 0 -> "同步已暂停"
                     else -> "全部订单"
                 }
                 val dotColor = when {
-                    activeSyncPlatform != null -> Color(0xFF60A5FA)
+                    activeSyncPlatforms.isNotEmpty() -> Color(0xFF60A5FA)
                     connectedCount > 0 && backgroundSyncEnabled -> Color(0xFF34D399)
                     else -> Color(0xFF94A3B8)
                 }
@@ -183,7 +184,7 @@ fun SpendingHeroBanner(
                     modifier = Modifier.weight(1f),
                 )
                 HeroMiniStat(
-                    label = if (metrics.demoCount > 0) "平均每单(含${metrics.demoCount}示例)" else "平均每单",
+                    label = "平均每单",
                     value = "¥${metrics.averageOrderAmountFen.toYuan()}",
                     modifier = Modifier.weight(1f),
                 )
@@ -554,7 +555,7 @@ fun FulfillmentAndQuickControlPanel(
     metrics: DashboardMetrics,
     connectedPlatforms: Set<ShoppingPlatform>,
     platformNeedsRelogin: Set<ShoppingPlatform>,
-    activeSyncPlatform: ShoppingPlatform?,
+    activeSyncPlatforms: Set<ShoppingPlatform>,
     backgroundSyncEnabled: Boolean,
     onCaptureClipboard: () -> Unit,
     onRefreshAllTracking: () -> Unit,
@@ -565,13 +566,17 @@ fun FulfillmentAndQuickControlPanel(
     modifier: Modifier = Modifier,
 ) {
     val total = metrics.totalCount.coerceAtLeast(1)
-    val segments = listOf(
-        OrderStatus.DELIVERED to metrics.deliveredCount,
-        OrderStatus.SHIPPING to metrics.shippingCount,
-        OrderStatus.TO_SHIP to metrics.toShipCount,
-        OrderStatus.TO_PAY to metrics.toPayCount,
-        OrderStatus.AFTER_SALE to metrics.afterSaleCount,
-    )
+    val segments = buildList {
+        add(OrderStatus.DELIVERED to metrics.deliveredCount)
+        add(OrderStatus.SHIPPING to metrics.shippingCount)
+        add(OrderStatus.TO_SHIP to metrics.toShipCount)
+        add(OrderStatus.TO_PAY to metrics.toPayCount)
+        if (metrics.afterSaleCount > 0 || (metrics.refundedCount == 0 && metrics.canceledCount == 0)) {
+            add(OrderStatus.AFTER_SALE to metrics.afterSaleCount)
+        }
+        if (metrics.refundedCount > 0) add(OrderStatus.REFUNDED to metrics.refundedCount)
+        if (metrics.canceledCount > 0) add(OrderStatus.CANCELED to metrics.canceledCount)
+    }
 
     DashboardPanel(
         title = "订单进度与常用功能",
@@ -647,7 +652,10 @@ fun FulfillmentAndQuickControlPanel(
             }
         } else if (connectedPlatforms.isNotEmpty()) {
             val syncText = when {
-                activeSyncPlatform != null -> "正在同步 ${activeSyncPlatform.label} 订单…"
+                activeSyncPlatforms.size > 1 ->
+                    "正在并行同步 ${activeSyncPlatforms.joinToString("、") { it.label }}…"
+                activeSyncPlatforms.size == 1 ->
+                    "正在同步 ${activeSyncPlatforms.first().label} 订单…"
                 !backgroundSyncEnabled -> "后台自动同步已暂停 · 已连 ${connectedPlatforms.size} 个平台"
                 else -> "后台实时同步运行中 · 已连 ${connectedPlatforms.size} 个平台"
             }
@@ -662,7 +670,7 @@ fun FulfillmentAndQuickControlPanel(
                 Icon(
                     Icons.Filled.Sync,
                     contentDescription = null,
-                    tint = if (activeSyncPlatform != null) AppColors.Blue else if (backgroundSyncEnabled) AppColors.Mint else AppColors.MutedInk,
+                    tint = if (activeSyncPlatforms.isNotEmpty()) AppColors.Blue else if (backgroundSyncEnabled) AppColors.Mint else AppColors.MutedInk,
                     modifier = Modifier.size(15.dp),
                 )
                 Spacer(Modifier.width(6.dp))

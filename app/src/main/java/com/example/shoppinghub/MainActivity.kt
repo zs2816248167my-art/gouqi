@@ -278,7 +278,10 @@ private fun ShoppingHubApp(
     }
     val instantCaptureActive = uiState.accessibilityServiceEnabled && uiState.accessibilityCaptureEnabled
     val syncSubtitle = when {
-        uiState.activeSyncPlatform != null -> "正在同步 ${uiState.activeSyncPlatform?.label}…"
+        uiState.activeSyncPlatforms.size > 1 ->
+            "正在并行同步 ${uiState.activeSyncPlatforms.joinToString("、") { it.label }}…"
+        uiState.activeSyncPlatforms.size == 1 ->
+            "正在同步 ${uiState.activeSyncPlatforms.first().label}…"
         uiState.platformNeedsRelogin.isNotEmpty() -> "${uiState.platformNeedsRelogin.size} 个平台登录已过期"
         uiState.connectedPlatforms.isNotEmpty() && uiState.backgroundSyncEnabled && instantCaptureActive ->
             "自动导入与网页同步已开启"
@@ -289,7 +292,7 @@ private fun ShoppingHubApp(
         else -> "多平台订单与物流聚合"
     }
     val statusDotColor = when {
-        uiState.activeSyncPlatform != null -> AppColors.Blue
+        uiState.activeSyncPlatforms.isNotEmpty() -> AppColors.Blue
         uiState.platformNeedsRelogin.isNotEmpty() -> AppColors.Amber
         (uiState.connectedPlatforms.isNotEmpty() && uiState.backgroundSyncEnabled) || instantCaptureActive -> AppColors.Mint
         else -> AppColors.MutedInk
@@ -399,7 +402,7 @@ private fun ShoppingHubApp(
                         selectedStatus = uiState.dashboardStatus,
                         connectedPlatforms = uiState.connectedPlatforms,
                         platformNeedsRelogin = uiState.platformNeedsRelogin,
-                        activeSyncPlatform = uiState.activeSyncPlatform,
+                        activeSyncPlatforms = uiState.activeSyncPlatforms,
                         backgroundSyncEnabled = uiState.backgroundSyncEnabled,
                         onPlatformSelected = viewModel::setDashboardPlatform,
                         onStatusSelected = viewModel::setDashboardStatus,
@@ -461,9 +464,12 @@ private fun ShoppingHubApp(
                         platformSyncStatuses = uiState.platformSyncStatuses,
                         platformLastSyncAt = uiState.platformLastSyncAt,
                         platformNeedsRelogin = uiState.platformNeedsRelogin,
-                        activeSyncPlatform = uiState.activeSyncPlatform,
+                        activeSyncPlatforms = uiState.activeSyncPlatforms,
                         backgroundSyncEnabled = uiState.backgroundSyncEnabled,
                         syncIntervalMs = uiState.syncIntervalMs,
+                        orderMaxAgeDays = uiState.orderMaxAgeDays,
+                        orderMaxCount = uiState.orderMaxCount,
+                        totalStoredOrderCount = uiState.totalStoredOrderCount,
                         notificationCaptureEnabled = uiState.notificationCaptureEnabled,
                         notificationPermissionGranted = uiState.notificationPermissionGranted,
                         lastNotificationCapture = uiState.lastNotificationCapture,
@@ -488,6 +494,8 @@ private fun ShoppingHubApp(
                         },
                         onToggleBackgroundSync = viewModel::setBackgroundSyncEnabled,
                         onSelectSyncInterval = viewModel::setSyncIntervalMs,
+                        onSelectOrderMaxAgeDays = viewModel::setOrderMaxAgeDays,
+                        onSelectOrderMaxCount = viewModel::setOrderMaxCount,
                         onDisconnectPlatform = { platform ->
                             viewModel.disconnectPlatform(platform)
                             scope.launch { snackbarHostState.showSnackbar("已断开${platform.label}自动同步") }
@@ -517,11 +525,6 @@ private fun ShoppingHubApp(
                         onSaveTrackingConfig = { config ->
                             viewModel.saveTrackingConfig(config)
                             scope.launch { snackbarHostState.showSnackbar("快递查询 API 配置已保存") }
-                        },
-                        onClearSamples = {
-                            viewModel.clearDemoOrders { removed ->
-                                scope.launch { snackbarHostState.showSnackbar("已移除 $removed 笔示例订单") }
-                            }
                         },
                         modifier = Modifier.padding(padding),
                     )

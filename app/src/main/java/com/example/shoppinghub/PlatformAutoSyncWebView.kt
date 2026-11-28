@@ -10,6 +10,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.example.shoppinghub.data.importer.OrderCsvImporter
 import com.example.shoppinghub.data.integration.PddOrderBlockMerger
 import com.example.shoppinghub.data.integration.PddOrderPageScript
 import com.example.shoppinghub.data.integration.PlatformOrderPageScript
@@ -21,43 +22,48 @@ import com.example.shoppinghub.data.integration.SyncPolicy
 import com.example.shoppinghub.data.integration.WebOrderPageParser
 import com.example.shoppinghub.data.integration.WebOrderScanAccumulator
 import com.example.shoppinghub.data.integration.WebSyncPayloadDecoder
+import com.example.shoppinghub.data.model.Order
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.repository.LocalOrderRepository
+import com.example.shoppinghub.data.repository.OrderDetailPatch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
 import java.time.ZoneId
+import java.time.temporal.ChronoUnit
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /**
- * Headless WebView order sync engine shared across the application process.
- * Supports full initial syncs, fast incremental background refreshes, real-time batch flushing,
- * anti-false-positive session checks, and idle power saving.
+ * 单平台独立无头 WebView 订单同步引擎。
+ * 每个已连接平台拥有独立实例以实现真正的多平台并行抓取；
+ * 支持按配置的时间与数量上限早停、遇本地已完结旧单自动停止回溯，以及同源详情页补全收货地址。
  */
 class PlatformAutoSyncWebView(
     context: Context,
+    val platform: ShoppingPlatform,
     private val repository: LocalOrderRepository,
     private val onStatusChanged: (ShoppingPlatform, String) -> Unit,
     private val onAuthExpired: (ShoppingPlatform) -> Unit = {},
     private val onSyncFinished: (ShoppingPlatform, Boolean) -> Unit = { _, _ -> },
-    private val onIdle: () -> Unit = {},
+    private val onIdle: (ShoppingPlatform) -> Unit = {},
 ) : WebView(context.applicationContext) {
 
-    private data class QueuedSync(
-        val platform: ShoppingPlatform,
-        val mode: SyncMode,
+    private data class BatchEvaluation(
+        val filteredCsv: String?,
+        val validCount: Int,
+        val reachedTimeCutoff: Boolean,
+        val reachedKnownHistory: Boolean,
     )
 
     private val handler = Handler(Looper.getMainLooper())
-    private val parserExecutor = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "shoppinghub-platform-sync").apply { isDaemon = true }
-    }
     private val scanRunnable = Runnable { scanCurrentPlatform() }
     private val timeoutRunnable = Runnable { handleSyncTimeout() }
-    private val syncQueue = ArrayDeque<QueuedSync>()
+    private var enrichPollRunnable: Runnable? = null
 
-    private var activePlatform: ShoppingPlatform? = null
     private var activeMode: SyncMode = SyncMode.INCREMENTAL
     private var syncEnabled = false
+    private var isSyncing = false
     private var scanCycleActive = false
     private var evaluationPending = false
     private var mainFrameLoadFailed = false
@@ -68,17 +74,24 @@ class PlatformAutoSyncWebView(
     private var emptyPageChecks = 0
     private var genericScanTicks = 0
     private var pddPaginationSteps = 0
+
+    private var effectiveMaxOrders = 100
+    private var cutoffInstant: Instant? = null
+    private var knownTerminalIds: Set<String> = emptySet()
     private var accumulator = WebOrderScanAccumulator()
+
     private val preferredStructuredOrderIds = mutableSetOf<String>()
     private val structuredOrdersById = linkedMapOf<String, StructuredWebOrder>()
     private val flushedGenericHashes = mutableMapOf<String, Int>()
     private val flushedPddHashes = mutableMapOf<String, Int>()
-    private val liveImportedOrderIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val liveImportedOrderIds = ConcurrentHashMap.newKeySet<String>()
+    private val discoveredOrderIds = linkedSetOf<String>()
+    private val attemptedEnrichIds = mutableSetOf<String>()
     private var unimportableOrderCount = 0
 
     init {
-        PlatformWebConfig.configure(this)
-        // Provide a realistic virtual viewport for headless rendering and scroll calculations.
+        val desktopMode = PlatformSessionStore.isDesktopUaPreferred(this.context, platform)
+        PlatformWebConfig.configure(this, platform, desktopMode = desktopMode)
         measure(
             MeasureSpec.makeMeasureSpec(VIRTUAL_WIDTH_PX, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(VIRTUAL_HEIGHT_PX, MeasureSpec.EXACTLY),
@@ -87,25 +100,24 @@ class PlatformAutoSyncWebView(
 
         webChromeClient = WebChromeClient()
         webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                val target = activePlatform ?: ShoppingPlatform.PDD
-                return PlatformWebConfig.shouldOverrideUrlLoading(view, request, target)
-            }
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                PlatformWebConfig.shouldOverrideUrlLoading(view, request, platform)
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 mainFrameLoadFailed = false
-                if (syncEnabled && activePlatform != null && url != "about:blank") {
+                if (syncEnabled && isSyncing && url != "about:blank") {
                     generation++
                     scanCycleActive = false
                     evaluationPending = false
                     handler.removeCallbacks(scanRunnable)
+                    cancelEnrichPoll()
                     view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
                 }
             }
 
             override fun onPageFinished(view: WebView, url: String) {
                 if (mainFrameLoadFailed) return
-                if (syncEnabled && activePlatform != null) {
+                if (syncEnabled && isSyncing && url != "about:blank") {
                     view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
                     if (!scanCycleActive) {
                         beginScanCycle()
@@ -135,71 +147,50 @@ class PlatformAutoSyncWebView(
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
-    fun isBusy(): Boolean = activePlatform != null || syncQueue.isNotEmpty()
+    fun isBusy(): Boolean = isSyncing
 
-    fun enqueueSync(
-        platform: ShoppingPlatform,
-        mode: SyncMode,
-        prioritize: Boolean = false,
-    ) {
+    fun triggerSync(mode: SyncMode, prioritize: Boolean = false) {
         syncEnabled = true
         onResume()
         runCatching { CookieManager.getInstance().flush() }
 
-        if (activePlatform == platform) {
+        val desktopMode = PlatformSessionStore.isDesktopUaPreferred(context, platform)
+        settings.userAgentString = if (desktopMode) {
+            PlatformWebConfig.DESKTOP_CHROME_UA
+        } else {
+            PlatformWebConfig.MOBILE_CHROME_UA
+        }
+
+        if (isSyncing) {
             if (prioritize) {
                 activeMode = mode
                 generation++
                 scanCycleActive = false
                 evaluationPending = false
                 handler.removeCallbacks(scanRunnable)
-                loadPlatformOrderPage(platform)
+                cancelEnrichPoll()
+                loadPlatformOrderPage()
             } else if (mode == SyncMode.FULL && activeMode != SyncMode.FULL) {
                 activeMode = SyncMode.FULL
             }
             return
         }
 
-        val existingIndex = syncQueue.indexOfFirst { it.platform == platform }
-        if (existingIndex >= 0) {
-            val existing = syncQueue.elementAt(existingIndex)
-            val upgradedMode = if (existing.mode == SyncMode.FULL || mode == SyncMode.FULL) SyncMode.FULL else mode
-            syncQueue.removeAt(existingIndex)
-            val entry = QueuedSync(platform, upgradedMode)
-            if (prioritize) syncQueue.addFirst(entry) else syncQueue.addLast(entry)
-        } else {
-            val entry = QueuedSync(platform, mode)
-            if (prioritize) syncQueue.addFirst(entry) else syncQueue.addLast(entry)
-        }
-
-        if (activePlatform == null) {
-            startNextPlatform()
-        } else if (prioritize) {
-            onStatusChanged(platform, "已加入优先同步队列…")
-        }
-    }
-
-    fun cancelPlatform(platform: ShoppingPlatform) {
-        syncQueue.removeAll { it.platform == platform }
-        if (activePlatform == platform) {
-            generation++
-            scanCycleActive = false
-            evaluationPending = false
-            handler.removeCallbacks(scanRunnable)
-            handler.removeCallbacks(timeoutRunnable)
-            activePlatform = null
-            stopLoading()
-            startNextPlatform()
-        }
+        isSyncing = true
+        activeMode = mode
+        autoNavAttempts = 0
+        lastAutoNavAtMs = 0L
+        consecutiveAuthFailures = 0
+        loadPlatformOrderPage()
     }
 
     fun pauseSync() {
         syncEnabled = false
+        isSyncing = false
         generation++
         scanCycleActive = false
         evaluationPending = false
-        activePlatform = null
-        syncQueue.clear()
+        cancelEnrichPoll()
         handler.removeCallbacksAndMessages(null)
         stopLoading()
         loadUrl("about:blank")
@@ -212,100 +203,115 @@ class PlatformAutoSyncWebView(
         handler.removeCallbacksAndMessages(null)
         removeAllViews()
         destroy()
-        parserExecutor.shutdown()
     }
 
-    private fun startNextPlatform() {
-        if (!syncEnabled) return
-        val next = syncQueue.removeFirstOrNull()
-        if (next == null) {
-            activePlatform = null
-            handler.removeCallbacks(timeoutRunnable)
-            stopLoading()
-            loadUrl("about:blank")
-            onPause()
-            onIdle()
-            return
-        }
-        activePlatform = next.platform
-        activeMode = next.mode
-        autoNavAttempts = 0
-        lastAutoNavAtMs = 0L
-        consecutiveAuthFailures = 0
-        loadPlatformOrderPage(next.platform)
+    private fun transitionToIdle() {
+        isSyncing = false
+        scanCycleActive = false
+        evaluationPending = false
+        cancelEnrichPoll()
+        handler.removeCallbacks(scanRunnable)
+        handler.removeCallbacks(timeoutRunnable)
+        stopLoading()
+        loadUrl("about:blank")
+        onPause()
+        onIdle(platform)
     }
 
-    private fun loadPlatformOrderPage(platform: ShoppingPlatform) {
-        if (!syncEnabled) return
+    private fun loadPlatformOrderPage() {
+        if (!syncEnabled || !isSyncing) return
         mainFrameLoadFailed = false
         handler.removeCallbacks(scanRunnable)
         handler.removeCallbacks(timeoutRunnable)
         handler.postDelayed(timeoutRunnable, PLATFORM_SYNC_TIMEOUT_MS)
         scanCycleActive = false
         evaluationPending = false
-        onStatusChanged(platform, "后台正在同步${platform.label}订单…")
+        cancelEnrichPoll()
+        onStatusChanged(platform, "正在同步${platform.label}订单…")
         onResume()
         loadUrl(PlatformOrderPageScript.ORDER_URLS[platform] ?: PddOrderPageScript.ORDER_URL)
     }
 
     private fun handleSyncTimeout() {
-        val platform = activePlatform ?: return
-        val currentGen = generation
+        if (!isSyncing) return
         generation++
         scanCycleActive = false
         evaluationPending = false
+        cancelEnrichPoll()
         handler.removeCallbacks(scanRunnable)
-        if (currentGen >= 0) {
+
+        val importedCount = liveImportedOrderIds.size
+        if (importedCount > 0) {
+            PlatformSessionStore.recordSync(context, platform, System.currentTimeMillis())
+            onStatusChanged(platform, "已同步 $importedCount 笔最新${platform.label}订单")
+            onSyncFinished(platform, true)
+        } else {
             onStatusChanged(platform, "${platform.label}同步超时，稍后将自动重试")
             onSyncFinished(platform, false)
         }
-        activePlatform = null
-        startNextPlatform()
+        transitionToIdle()
     }
 
     private fun reportMainFrameLoadFailure() {
-        val platform = activePlatform ?: return
+        if (!isSyncing) return
         mainFrameLoadFailed = true
         generation++
         scanCycleActive = false
         evaluationPending = false
+        cancelEnrichPoll()
         handler.removeCallbacks(scanRunnable)
         handler.removeCallbacks(timeoutRunnable)
         onStatusChanged(platform, "${platform.label}订单页连接失败，联网后自动重试")
         onSyncFinished(platform, false)
-        activePlatform = null
-        startNextPlatform()
+        transitionToIdle()
     }
 
     private fun beginScanCycle() {
-        val platform = activePlatform ?: return
+        if (!syncEnabled || !isSyncing) return
         generation++
+
+        val configuredAgeDays = PlatformSessionStore.orderMaxAgeDays(context)
+        val configuredCount = PlatformSessionStore.orderMaxCount(context)
+        effectiveMaxOrders = when (activeMode) {
+            SyncMode.INCREMENTAL -> if (configuredCount > 0) minOf(configuredCount, INCREMENTAL_MAX_CAP) else INCREMENTAL_MAX_CAP
+            SyncMode.FULL -> if (configuredCount > 0) configuredCount.coerceIn(1, FULL_HARD_CAP) else DEFAULT_UNLIMITED_FULL_CAP
+        }
+        cutoffInstant = if (configuredAgeDays > 0) {
+            Instant.now().minus(configuredAgeDays.toLong(), ChronoUnit.DAYS)
+        } else {
+            null
+        }
+        knownTerminalIds = repository.getTerminalOrderNumbers(platform)
+
         val idleRounds = when {
-            platform == ShoppingPlatform.PDD && activeMode == SyncMode.FULL -> 5
+            platform == ShoppingPlatform.PDD && activeMode == SyncMode.FULL -> 3
             platform == ShoppingPlatform.PDD -> 2
             activeMode == SyncMode.FULL -> 3
             else -> 2
         }
-        accumulator = WebOrderScanAccumulator(idleBottomRoundsToFinish = idleRounds)
+        accumulator = WebOrderScanAccumulator(
+            maxOrders = effectiveMaxOrders,
+            idleBottomRoundsToFinish = idleRounds,
+        )
         preferredStructuredOrderIds.clear()
         structuredOrdersById.clear()
         flushedGenericHashes.clear()
         flushedPddHashes.clear()
         liveImportedOrderIds.clear()
+        discoveredOrderIds.clear()
         unimportableOrderCount = 0
         emptyPageChecks = 0
         genericScanTicks = 0
         pddPaginationSteps = 0
         evaluationPending = false
         scanCycleActive = true
-        onStatusChanged(platform, "后台正在同步${platform.label}订单…")
+        onStatusChanged(platform, "正在同步${platform.label}订单…")
         handler.removeCallbacks(scanRunnable)
         handler.postDelayed(scanRunnable, INITIAL_SCAN_DELAY_MS)
     }
 
     private fun scanCurrentPlatform() {
-        val platform = activePlatform ?: return
-        if (!syncEnabled || !scanCycleActive || evaluationPending) return
+        if (!syncEnabled || !isSyncing || !scanCycleActive || evaluationPending) return
         if (progress < 100) {
             scheduleScan(PAGE_POLL_DELAY_MS)
             return
@@ -314,7 +320,7 @@ class PlatformAutoSyncWebView(
         val scanGeneration = generation
         evaluationPending = true
         val evalTimeoutRunnable = Runnable {
-            if (scanGeneration == generation && activePlatform == platform && evaluationPending && syncEnabled && scanCycleActive) {
+            if (scanGeneration == generation && isSyncing && evaluationPending && syncEnabled && scanCycleActive) {
                 evaluationPending = false
                 scheduleScan(PAGE_POLL_DELAY_MS)
             }
@@ -323,7 +329,7 @@ class PlatformAutoSyncWebView(
         val script = PlatformOrderPageScript.scanScriptFor(platform, autoScroll = true)
         evaluateJavascript(script) { encoded ->
             handler.removeCallbacks(evalTimeoutRunnable)
-            if (scanGeneration != generation || activePlatform != platform) return@evaluateJavascript
+            if (scanGeneration != generation || !isSyncing) return@evaluateJavascript
             evaluationPending = false
             if (!syncEnabled || !scanCycleActive) return@evaluateJavascript
 
@@ -335,15 +341,14 @@ class PlatformAutoSyncWebView(
             }
 
             if (platform == ShoppingPlatform.PDD) {
-                handlePddScanPayload(platform, payload, scanGeneration)
+                handlePddScanPayload(payload, scanGeneration)
             } else {
-                handleGenericScanPayload(platform, payload, scanGeneration)
+                handleGenericScanPayload(payload, scanGeneration)
             }
         }
     }
 
     private fun handlePddScanPayload(
-        platform: ShoppingPlatform,
         payload: JSONObject,
         scanGeneration: Int,
     ) {
@@ -394,7 +399,7 @@ class PlatformAutoSyncWebView(
         if (loginRequired || isLoginPage || !authenticated) {
             consecutiveAuthFailures++
             if (SyncPolicy.shouldConfirmAuthFailure(consecutiveAuthFailures)) {
-                handleConfirmedAuthFailure(platform)
+                handleConfirmedAuthFailure()
             } else {
                 onStatusChanged(platform, "正在确认拼多多登录状态…")
                 scheduleScan(PAGE_POLL_DELAY_MS)
@@ -420,8 +425,7 @@ class PlatformAutoSyncWebView(
                 handler.removeCallbacks(timeoutRunnable)
                 onStatusChanged(platform, "当前订单页没有可识别订单")
                 onSyncFinished(platform, false)
-                activePlatform = null
-                startNextPlatform()
+                transitionToIdle()
                 return
             }
             scheduleScan(PAGE_POLL_DELAY_MS)
@@ -432,9 +436,43 @@ class PlatformAutoSyncWebView(
         if (payload.optBoolean("paginationTriggered")) {
             pddPaginationSteps++
         }
+
+        val changedBlocks = blocks.filter { block ->
+            val id = PddOrderBlockMerger.orderId(block) ?: return@filter false
+            val hash = block.hashCode()
+            if (flushedPddHashes[id] == hash) return@filter false
+            flushedPddHashes[id] = hash
+            true
+        }
+        val eval = evaluateBatchAndFilter(
+            parsedOrders = if (changedBlocks.isNotEmpty()) {
+                val parsed = WebOrderPageParser.parse(ShoppingPlatform.PDD, changedBlocks, localZone)
+                if (parsed.parsedCount > 0) OrderCsvImporter.parse(parsed.csv, localZone).orders else emptyList()
+            } else {
+                emptyList()
+            },
+        )
+
+        val validIds = if (eval.filteredCsv != null) {
+            OrderCsvImporter.parse(eval.filteredCsv, localZone).orders.map { it.displayOrderNumber() }.toSet()
+        } else {
+            emptySet()
+        }
+        val blocksToAccumulate = if (eval.reachedTimeCutoff) {
+            blocks.filter { block ->
+                val id = PddOrderBlockMerger.orderId(block)
+                id != null && (id in validIds || id in discoveredOrderIds)
+            }
+        } else {
+            blocks
+        }
+        blocksToAccumulate.forEach { block ->
+            PddOrderBlockMerger.orderId(block)?.let { discoveredOrderIds.add(it) }
+        }
+
         val loading = payload.optBoolean("loading") || payload.optBoolean("paginationTriggered")
-        val progress = accumulator.addBatch(
-            blocks = blocks,
+        val scanProgress = accumulator.addBatch(
+            blocks = blocksToAccumulate,
             atBottom = payload.optBoolean("atBottom"),
             isLoading = loading,
             contentExtent = payload.optInt("contentExtent", -1).takeIf { it >= 0 },
@@ -443,26 +481,39 @@ class PlatformAutoSyncWebView(
         val representedIds = blocks.mapNotNullTo(hashSetOf(), PddOrderBlockMerger::orderId)
         unimportableOrderCount += batchOrderIds.count { it !in representedIds }
 
-        flushPddBatchIncremental(blocks, scanGeneration)
-        onStatusChanged(platform, "已实时发现 ${progress.orderCount} 笔拼多多订单…")
+        eval.filteredCsv?.let { csv ->
+            sharedParserExecutor.execute {
+                if (scanGeneration != generation || !isSyncing) return@execute
+                val imported = repository.importCsv(csv, fromWebSync = true)
+                imported.orders.forEach { liveImportedOrderIds.add(it.id) }
+            }
+        }
 
+        val discoveredCount = maxOf(liveImportedOrderIds.size, scanProgress.orderCount)
+        onStatusChanged(platform, "已实时发现 $discoveredCount 笔拼多多订单…")
+
+        val reachedOrderCap = scanProgress.reachedLimit || discoveredOrderIds.size >= effectiveMaxOrders
         val reachedIncrementalCap = activeMode == SyncMode.INCREMENTAL &&
             pddPaginationSteps >= PDD_INCREMENTAL_MAX_PAGINATION_STEPS &&
-            progress.orderCount > 0
+            discoveredCount > 0
+        val shouldStopNow = eval.reachedTimeCutoff ||
+            eval.reachedKnownHistory ||
+            scanProgress.isComplete ||
+            reachedOrderCap ||
+            reachedIncrementalCap
 
         acknowledgePddBatch(batchOrderIds, scanGeneration) {
             when {
                 payload.optBoolean("paginationFailed") ->
-                    completePddScan(scanGeneration, progress.reachedLimit, paginationFailed = true)
-                progress.isComplete || reachedIncrementalCap ->
-                    completePddScan(scanGeneration, progress.reachedLimit)
+                    completeScanWithEnrich(scanGeneration, reachedOrderCap, paginationFailed = true)
+                shouldStopNow ->
+                    completeScanWithEnrich(scanGeneration, reachedOrderCap)
                 else -> scheduleScan(PAGE_POLL_DELAY_MS)
             }
         }
     }
 
     private fun handleGenericScanPayload(
-        platform: ShoppingPlatform,
         payload: JSONObject,
         scanGeneration: Int,
     ) {
@@ -500,13 +551,12 @@ class PlatformAutoSyncWebView(
                 PlatformSessionStore.recordSync(context, platform, System.currentTimeMillis())
                 onStatusChanged(platform, "已连接 · 抖音商城依托通知与后台检查同步")
                 onSyncFinished(platform, true)
-                activePlatform = null
-                startNextPlatform()
+                transitionToIdle()
                 return
             }
             consecutiveAuthFailures++
             if (SyncPolicy.shouldConfirmAuthFailure(consecutiveAuthFailures)) {
-                handleConfirmedAuthFailure(platform)
+                handleConfirmedAuthFailure()
             } else {
                 onStatusChanged(platform, "正在确认${platform.label}登录状态…")
                 scheduleScan(PAGE_POLL_DELAY_MS)
@@ -519,65 +569,11 @@ class PlatformAutoSyncWebView(
         emptyPageChecks = 0
         genericScanTicks++
 
+        val localZone = ZoneId.systemDefault()
         val structuredBatch = WebSyncPayloadDecoder.readStructuredOrders(payload)
         structuredBatch.forEach { structuredOrdersById[it.orderId] = it }
         val domBlocks = WebSyncPayloadDecoder.readStringArray(payload, "blocks")
-        val progress = accumulator.addBatch(
-            blocks = domBlocks,
-            atBottom = payload.optBoolean("atBottom"),
-            isLoading = payload.optBoolean("loading"),
-            contentExtent = payload.optInt("contentExtent", -1).takeIf { it >= 0 },
-        )
 
-        flushGenericBatchIncremental(platform, structuredBatch, domBlocks, scanGeneration)
-        val count = maxOf(structuredOrdersById.size, progress.orderCount)
-        onStatusChanged(platform, "后台正在同步${platform.label}（已识别 $count 笔）…")
-
-        val maxTicks = if (activeMode == SyncMode.FULL) GENERIC_FULL_MAX_TICKS else GENERIC_INCREMENTAL_MAX_TICKS
-        if (payload.optBoolean("emptyOrders") || progress.isComplete || genericScanTicks >= maxTicks) {
-            completeGenericScan(platform, scanGeneration)
-        } else {
-            scheduleScan(PAGE_POLL_DELAY_MS)
-        }
-    }
-
-    private fun handleConfirmedAuthFailure(platform: ShoppingPlatform) {
-        scanCycleActive = false
-        handler.removeCallbacks(scanRunnable)
-        handler.removeCallbacks(timeoutRunnable)
-        PlatformSessionStore.setNeedsRelogin(context, platform, true)
-        onStatusChanged(platform, "${platform.label}登录态已过期，请重新登录一次")
-        onAuthExpired(platform)
-        onSyncFinished(platform, false)
-        activePlatform = null
-        startNextPlatform()
-    }
-
-    private fun flushPddBatchIncremental(blocks: List<String>, scanGeneration: Int) {
-        val changed = blocks.filter { block ->
-            val id = PddOrderBlockMerger.orderId(block) ?: return@filter false
-            val hash = block.hashCode()
-            if (flushedPddHashes[id] == hash) return@filter false
-            flushedPddHashes[id] = hash
-            true
-        }
-        if (changed.isEmpty()) return
-        parserExecutor.execute {
-            if (scanGeneration != generation) return@execute
-            val parsed = WebOrderPageParser.parse(ShoppingPlatform.PDD, changed, ZoneId.systemDefault())
-            if (parsed.parsedCount > 0) {
-                val imported = repository.importCsv(parsed.csv, fromWebSync = true)
-                imported.orders.forEach { liveImportedOrderIds.add(it.id) }
-            }
-        }
-    }
-
-    private fun flushGenericBatchIncremental(
-        platform: ShoppingPlatform,
-        structuredBatch: List<StructuredWebOrder>,
-        domBlocks: List<String>,
-        scanGeneration: Int,
-    ) {
         val changedStructured = structuredBatch.filter { order ->
             val hash = order.hashCode()
             if (flushedGenericHashes[order.orderId] == hash) return@filter false
@@ -591,20 +587,241 @@ class PlatformAutoSyncWebView(
             flushedGenericHashes[id] = hash
             true
         }
-        if (changedStructured.isEmpty() && changedDom.isEmpty()) return
-        parserExecutor.execute {
-            if (scanGeneration != generation) return@execute
+
+        val batchOrders = if (changedStructured.isNotEmpty() || changedDom.isNotEmpty()) {
             val parsed = WebOrderPageParser.parseCombined(
                 platform = platform,
                 structuredOrders = changedStructured,
                 domBlocks = changedDom,
-                zoneId = ZoneId.systemDefault(),
+                zoneId = localZone,
             )
-            if (parsed.parsedCount > 0) {
-                val imported = repository.importCsv(parsed.csv, fromWebSync = true)
+            if (parsed.parsedCount > 0) OrderCsvImporter.parse(parsed.csv, localZone).orders else emptyList()
+        } else {
+            emptyList()
+        }
+        val eval = evaluateBatchAndFilter(batchOrders)
+
+        batchOrders.forEach { order ->
+            if (cutoffInstant == null || !order.createdAt.isBefore(cutoffInstant)) {
+                discoveredOrderIds.add(order.displayOrderNumber())
+            }
+        }
+
+        val scanProgress = accumulator.addBatch(
+            blocks = domBlocks,
+            atBottom = payload.optBoolean("atBottom"),
+            isLoading = payload.optBoolean("loading"),
+            contentExtent = payload.optInt("contentExtent", -1).takeIf { it >= 0 },
+        )
+
+        eval.filteredCsv?.let { csv ->
+            sharedParserExecutor.execute {
+                if (scanGeneration != generation || !isSyncing) return@execute
+                val imported = repository.importCsv(csv, fromWebSync = true)
                 imported.orders.forEach { liveImportedOrderIds.add(it.id) }
             }
         }
+
+        val count = maxOf(discoveredOrderIds.size, scanProgress.orderCount)
+        onStatusChanged(platform, "正在同步${platform.label}（已识别 $count 笔）…")
+
+        val maxTicks = if (activeMode == SyncMode.FULL) GENERIC_FULL_MAX_TICKS else GENERIC_INCREMENTAL_MAX_TICKS
+        val reachedOrderCap = scanProgress.reachedLimit || discoveredOrderIds.size >= effectiveMaxOrders
+        if (payload.optBoolean("emptyOrders") ||
+            eval.reachedTimeCutoff ||
+            eval.reachedKnownHistory ||
+            reachedOrderCap ||
+            scanProgress.isComplete ||
+            genericScanTicks >= maxTicks
+        ) {
+            completeScanWithEnrich(scanGeneration, reachedOrderCap)
+        } else {
+            scheduleScan(PAGE_POLL_DELAY_MS)
+        }
+    }
+
+    private fun evaluateBatchAndFilter(parsedOrders: List<Order>): BatchEvaluation {
+        if (parsedOrders.isEmpty()) {
+            return BatchEvaluation(
+                filteredCsv = null,
+                validCount = 0,
+                reachedTimeCutoff = false,
+                reachedKnownHistory = false,
+            )
+        }
+
+        val cutoff = cutoffInstant
+        val withinRange = if (cutoff != null) {
+            parsedOrders.filter { !it.createdAt.isBefore(cutoff) }
+        } else {
+            parsedOrders
+        }
+        val reachedTimeCutoff = cutoff != null && withinRange.size < parsedOrders.size
+
+        var terminalHits = 0
+        var nonTerminalOrNew = 0
+        withinRange.forEach { order ->
+            val num = order.displayOrderNumber()
+            if (num in knownTerminalIds && order.status.isTerminal) {
+                terminalHits++
+            } else {
+                nonTerminalOrNew++
+            }
+        }
+        val reachedKnownHistory = activeMode == SyncMode.INCREMENTAL &&
+            discoveredOrderIds.size >= 4 &&
+            nonTerminalOrNew == 0 &&
+            terminalHits >= 3
+
+        val filteredCsv = if (withinRange.isNotEmpty()) {
+            OrderCsvImporter.export(withinRange, ZoneId.systemDefault())
+        } else {
+            null
+        }
+        return BatchEvaluation(
+            filteredCsv = filteredCsv,
+            validCount = withinRange.size,
+            reachedTimeCutoff = reachedTimeCutoff,
+            reachedKnownHistory = reachedKnownHistory,
+        )
+    }
+
+    private fun completeScanWithEnrich(
+        scanGeneration: Int,
+        reachedLimit: Boolean,
+        paginationFailed: Boolean = false,
+    ) {
+        scanCycleActive = false
+        handler.removeCallbacks(scanRunnable)
+        // 等待当前队列中的入库任务完成后，检查近期缺少收货地址/运单号的订单并尝试同源详情补全
+        sharedParserExecutor.execute {
+            if (!syncEnabled || !isSyncing || scanGeneration != generation) return@execute
+            val candidates = repository.findOrdersMissingDetails(platform, limit = DETAIL_ENRICH_MAX_ORDERS)
+                .filter { it !in attemptedEnrichIds }
+            if (candidates.isEmpty() || platform == ShoppingPlatform.DOUYIN) {
+                post { finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed) }
+                return@execute
+            }
+            candidates.forEach { attemptedEnrichIds.add(it) }
+            post {
+                if (!syncEnabled || !isSyncing || scanGeneration != generation) return@post
+                onStatusChanged(platform, "正在补全${platform.label}收货地址与物流详情…")
+                runDetailEnrichPhase(candidates, scanGeneration, reachedLimit, paginationFailed)
+            }
+        }
+    }
+
+    private fun runDetailEnrichPhase(
+        orderIds: List<String>,
+        scanGeneration: Int,
+        reachedLimit: Boolean,
+        paginationFailed: Boolean,
+    ) {
+        val script = PlatformOrderPageScript.startDetailEnrichScript(platform, orderIds)
+        evaluateJavascript(script) {
+            if (!syncEnabled || !isSyncing || scanGeneration != generation) return@evaluateJavascript
+            pollDetailEnrichResult(
+                attempts = 0,
+                scanGeneration = scanGeneration,
+                reachedLimit = reachedLimit,
+                paginationFailed = paginationFailed,
+            )
+        }
+    }
+
+    private fun pollDetailEnrichResult(
+        attempts: Int,
+        scanGeneration: Int,
+        reachedLimit: Boolean,
+        paginationFailed: Boolean,
+    ) {
+        if (!syncEnabled || !isSyncing || scanGeneration != generation) return
+        if (attempts >= DETAIL_ENRICH_MAX_POLLS) {
+            finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed)
+            return
+        }
+        cancelEnrichPoll()
+        val runnable = Runnable {
+            if (!syncEnabled || !isSyncing || scanGeneration != generation) return@Runnable
+            evaluateJavascript(PlatformOrderPageScript.POLL_DETAIL_ENRICH_SCRIPT) { encoded ->
+                if (!syncEnabled || !isSyncing || scanGeneration != generation) return@evaluateJavascript
+                val json = WebSyncPayloadDecoder.parsePayload(encoded)
+                val done = json?.optBoolean("done", true) ?: true
+                if (!done && attempts + 1 < DETAIL_ENRICH_MAX_POLLS) {
+                    pollDetailEnrichResult(attempts + 1, scanGeneration, reachedLimit, paginationFailed)
+                    return@evaluateJavascript
+                }
+                val patches = parseDetailPatches(json?.optJSONArray("patches"))
+                if (patches.isNotEmpty()) {
+                    sharedParserExecutor.execute {
+                        repository.applyDetailPatches(platform, patches)
+                        post { finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed) }
+                    }
+                } else {
+                    finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed)
+                }
+            }
+        }
+        enrichPollRunnable = runnable
+        handler.postDelayed(runnable, DETAIL_ENRICH_POLL_MS)
+    }
+
+    private fun parseDetailPatches(array: JSONArray?): List<OrderDetailPatch> {
+        if (array == null || array.length() == 0) return emptyList()
+        return (0 until array.length()).mapNotNull { idx ->
+            val obj = array.optJSONObject(idx) ?: return@mapNotNull null
+            val number = obj.optString("orderNumber").trim()
+            if (number.isEmpty()) return@mapNotNull null
+            OrderDetailPatch(
+                orderNumber = number,
+                shippingAddress = obj.optString("shippingAddress").takeIf(String::isNotBlank),
+                carrier = obj.optString("carrier").takeIf(String::isNotBlank),
+                trackingNo = obj.optString("trackingNo").takeIf(String::isNotBlank),
+                variant = obj.optString("variant").takeIf(String::isNotBlank),
+                imageUrl = obj.optString("imageUrl").takeIf(String::isNotBlank),
+            )
+        }
+    }
+
+    private fun finalizeSyncSuccess(
+        scanGeneration: Int,
+        reachedLimit: Boolean,
+        paginationFailed: Boolean,
+    ) {
+        if (!syncEnabled || !isSyncing || scanGeneration != generation) return
+        handler.removeCallbacks(timeoutRunnable)
+        val count = liveImportedOrderIds.size
+        val discovered = discoveredOrderIds.size
+        if (count > 0 || discovered == 0) {
+            PlatformSessionStore.recordSync(context, platform, System.currentTimeMillis())
+        }
+        val status = when {
+            count == 0 && discovered == 0 -> "后台自动同步中 · 暂无${platform.label}新订单"
+            count == 0 -> "已读取${platform.label}订单页，暂无可识别新数据"
+            reachedLimit -> "已同步 $count 笔最新${platform.label}订单（达到设置上限）"
+            else -> "后台自动同步 · 已更新 $count 笔${platform.label}订单"
+        }
+        onStatusChanged(
+            platform,
+            buildString {
+                append(status)
+                if (unimportableOrderCount > 0) append("；$unimportableOrderCount 笔信息不完整")
+                if (paginationFailed) append("；下一页未响应")
+            },
+        )
+        onSyncFinished(platform, true)
+        transitionToIdle()
+    }
+
+    private fun handleConfirmedAuthFailure() {
+        scanCycleActive = false
+        handler.removeCallbacks(scanRunnable)
+        handler.removeCallbacks(timeoutRunnable)
+        PlatformSessionStore.setNeedsRelogin(context, platform, true)
+        onStatusChanged(platform, "${platform.label}登录态已过期，请重新登录一次")
+        onAuthExpired(platform)
+        onSyncFinished(platform, false)
+        transitionToIdle()
     }
 
     private fun acknowledgePddBatch(orderIds: List<String>, scanGeneration: Int, onAcknowledged: () -> Unit) {
@@ -644,92 +861,41 @@ class PlatformAutoSyncWebView(
         }
     }
 
-    private fun completePddScan(
-        scanGeneration: Int,
-        reachedLimit: Boolean,
-        paginationFailed: Boolean = false,
-    ) {
-        scanCycleActive = false
-        handler.removeCallbacks(timeoutRunnable)
-        val blocks = accumulator.snapshot()
-        parserExecutor.execute {
-            val parsed = WebOrderPageParser.parse(ShoppingPlatform.PDD, blocks, ZoneId.systemDefault())
-            val imported = if (parsed.parsedCount > 0) repository.importCsv(parsed.csv, fromWebSync = true) else null
-            imported?.orders?.forEach { liveImportedOrderIds.add(it.id) }
-            val syncAt = System.currentTimeMillis()
-            if (parsed.parsedCount > 0 || blocks.isEmpty()) {
-                PlatformSessionStore.recordSync(context, ShoppingPlatform.PDD, syncAt)
-            }
-
-            post {
-                if (!syncEnabled || scanGeneration != generation) return@post
-                val count = liveImportedOrderIds.size
-                val status = when {
-                    count == 0 && blocks.isEmpty() -> "后台自动同步中 · 暂无拼多多订单"
-                    count == 0 -> "已读取拼多多订单页，暂无可识别新数据"
-                    reachedLimit -> "已同步 $count 笔拼多多订单（达到单轮上限）"
-                    else -> "后台自动同步 · 已更新 $count 笔拼多多订单"
-                }
-                onStatusChanged(
-                    ShoppingPlatform.PDD,
-                    buildString {
-                        append(status)
-                        if (unimportableOrderCount > 0) append("；$unimportableOrderCount 笔信息不完整")
-                        if (paginationFailed) append("；下一页未响应")
-                    },
-                )
-                onSyncFinished(ShoppingPlatform.PDD, true)
-                activePlatform = null
-                startNextPlatform()
-            }
-        }
-    }
-
-    private fun completeGenericScan(platform: ShoppingPlatform, scanGeneration: Int) {
-        scanCycleActive = false
-        handler.removeCallbacks(timeoutRunnable)
-        val structured = structuredOrdersById.values.toList()
-        val domBlocks = accumulator.snapshot()
-        parserExecutor.execute {
-            val parsed = WebOrderPageParser.parseCombined(platform, structured, domBlocks, ZoneId.systemDefault())
-            val imported = if (parsed.parsedCount > 0) repository.importCsv(parsed.csv, fromWebSync = true) else null
-            imported?.orders?.forEach { liveImportedOrderIds.add(it.id) }
-            PlatformSessionStore.recordSync(context, platform, System.currentTimeMillis())
-
-            post {
-                if (!syncEnabled || scanGeneration != generation) return@post
-                val count = liveImportedOrderIds.size
-                val status = when {
-                    count > 0 -> "后台自动同步 · 已更新 $count 笔${platform.label}订单"
-                    structured.isEmpty() && domBlocks.isEmpty() -> "后台自动同步中 · 暂无${platform.label}订单"
-                    else -> "已读取${platform.label}订单页，暂无可识别新数据"
-                }
-                onStatusChanged(platform, status)
-                onSyncFinished(platform, true)
-                activePlatform = null
-                startNextPlatform()
-            }
-        }
-    }
-
     private fun scheduleScan(delayMs: Long) {
-        if (syncEnabled && scanCycleActive) {
+        if (syncEnabled && isSyncing && scanCycleActive) {
             handler.removeCallbacks(scanRunnable)
             handler.postDelayed(scanRunnable, delayMs)
         }
     }
 
+    private fun cancelEnrichPoll() {
+        enrichPollRunnable?.let { handler.removeCallbacks(it) }
+        enrichPollRunnable = null
+    }
+
     private companion object {
         const val VIRTUAL_WIDTH_PX = 1080
         const val VIRTUAL_HEIGHT_PX = 1920
-        const val INITIAL_SCAN_DELAY_MS = 900L
-        const val PAGE_POLL_DELAY_MS = 1_000L
+        const val INITIAL_SCAN_DELAY_MS = 750L
+        const val PAGE_POLL_DELAY_MS = 750L
         const val ACK_CALLBACK_TIMEOUT_MS = 5_000L
         const val EVAL_CALLBACK_TIMEOUT_MS = 6_000L
-        const val PLATFORM_SYNC_TIMEOUT_MS = 45_000L
-        const val EMPTY_PAGE_CHECK_LIMIT = 45
-        const val GENERIC_FULL_MAX_TICKS = 12
+        const val PLATFORM_SYNC_TIMEOUT_MS = 60_000L
+        const val EMPTY_PAGE_CHECK_LIMIT = 40
+        const val GENERIC_FULL_MAX_TICKS = 14
         const val GENERIC_INCREMENTAL_MAX_TICKS = 4
         const val PDD_INCREMENTAL_MAX_PAGINATION_STEPS = 3
+
+        const val INCREMENTAL_MAX_CAP = 50
+        const val DEFAULT_UNLIMITED_FULL_CAP = 200
+        const val FULL_HARD_CAP = 1000
+
+        const val DETAIL_ENRICH_MAX_ORDERS = 6
+        const val DETAIL_ENRICH_POLL_MS = 400L
+        const val DETAIL_ENRICH_MAX_POLLS = 15
+
+        val sharedParserExecutor = Executors.newFixedThreadPool(4) { task ->
+            Thread(task, "shoppinghub-platform-sync").apply { isDaemon = true }
+        }
     }
 }

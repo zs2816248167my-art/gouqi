@@ -194,19 +194,7 @@ fun OrderCard(
                 Text(order.platform.label, color = AppColors.Ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 Spacer(Modifier.width(6.dp))
                 Text(createdText, color = AppColors.MutedInk, fontSize = 11.sp, style = TabularNumberStyle)
-                if (order.isDemo) {
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        "示例",
-                        color = AppColors.MutedInk,
-                        fontSize = 10.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(AppColors.DividerLight)
-                            .padding(horizontal = 5.dp, vertical = 1.dp),
-                    )
-                }
-                order.shipment?.pickupCode?.takeIf { order.status != OrderStatus.DELIVERED }?.let { code ->
+                order.shipment?.pickupCode?.takeIf { !order.status.isTerminal }?.let { code ->
                     Spacer(Modifier.width(6.dp))
                     Text(
                         "取件 $code",
@@ -279,6 +267,8 @@ fun OrderCard(
                     order.status == OrderStatus.TO_SHIP -> "待发货 · 等待商家发出"
                     order.status == OrderStatus.TO_PAY -> "待付款 · 请尽快完成支付"
                     order.status == OrderStatus.AFTER_SALE -> "售后中 · 正在处理"
+                    order.status == OrderStatus.REFUNDED -> "已退款 · 退款流程已完成"
+                    order.status == OrderStatus.CANCELED -> "已取消 · 订单交易已关闭"
                     else -> "运输中 · 暂无最新节点"
                 }
             }

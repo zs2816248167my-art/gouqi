@@ -32,6 +32,7 @@ import kotlinx.coroutines.withContext
 
 data class ShoppingHubUiState(
     val orders: List<Order> = emptyList(),
+    val totalStoredOrderCount: Int = 0,
     val metrics: DashboardMetrics = OrderAnalytics.computeDashboardMetrics(emptyList()),
     val dashboardFilteredOrders: List<Order> = emptyList(),
     val ordersFilteredList: List<Order> = emptyList(),
@@ -46,10 +47,12 @@ data class ShoppingHubUiState(
     val platformSyncStatuses: Map<ShoppingPlatform, String> = emptyMap(),
     val platformLastSyncAt: Map<ShoppingPlatform, Long> = emptyMap(),
     val platformNeedsRelogin: Set<ShoppingPlatform> = emptySet(),
-    val activeSyncPlatform: ShoppingPlatform? = null,
+    val activeSyncPlatforms: Set<ShoppingPlatform> = emptySet(),
     val backgroundSyncEnabled: Boolean = true,
     val syncIntervalMs: Long = PlatformSessionStore.DEFAULT_BACKGROUND_INTERVAL_MS,
     val backgroundServiceRunning: Boolean = false,
+    val orderMaxAgeDays: Int = PlatformSessionStore.DEFAULT_ORDER_MAX_AGE_DAYS,
+    val orderMaxCount: Int = PlatformSessionStore.DEFAULT_ORDER_MAX_COUNT,
     val notificationCaptureEnabled: Boolean = true,
     val notificationPermissionGranted: Boolean = false,
     val lastNotificationCapture: String = "",
@@ -78,6 +81,8 @@ private data class LocalSettingsUiState(
     val lastAccessibilityCapture: String,
     val accessibilityCaptureCount: Int,
     val trackingConfig: ExpressTrackingConfig,
+    val orderMaxAgeDays: Int,
+    val orderMaxCount: Int,
 )
 
 class ShoppingHubViewModel(application: Application) : AndroidViewModel(application) {
@@ -93,15 +98,20 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
         syncManager.state,
         localSettingsState,
     ) { orders, filters, sync, settings ->
-        // 将指标聚合、过滤与排序下沉到 Default 调度器，避免 UI 重组主线程反复遍历订单列表
-        val metrics = OrderAnalytics.computeDashboardMetrics(orders)
-        val dashboardFiltered = OrderAnalytics.filterAndSort(
+        // 按设置的时间与数量范围裁剪可见订单，并将指标聚合、过滤与排序下沉到 Default 调度器
+        val visibleOrders = OrderAnalytics.applyDisplayWindow(
             orders = orders,
+            maxAgeDays = settings.orderMaxAgeDays,
+            maxCount = settings.orderMaxCount,
+        )
+        val metrics = OrderAnalytics.computeDashboardMetrics(visibleOrders)
+        val dashboardFiltered = OrderAnalytics.filterAndSort(
+            orders = visibleOrders,
             platform = filters.dashboardPlatform,
             status = filters.dashboardStatus,
         )
         val ordersFiltered = OrderAnalytics.filterAndSort(
-            orders = orders,
+            orders = visibleOrders,
             query = filters.ordersSearchQuery,
             platform = filters.ordersPlatform,
             status = filters.ordersStatus,
@@ -109,7 +119,8 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
         )
         val ordersFilteredAmountFen = ordersFiltered.sumOf { it.totalAmountFen }
         ShoppingHubUiState(
-            orders = orders,
+            orders = visibleOrders,
+            totalStoredOrderCount = orders.size,
             metrics = metrics,
             dashboardFilteredOrders = dashboardFiltered,
             ordersFilteredList = ordersFiltered,
@@ -124,10 +135,12 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
             platformSyncStatuses = sync.syncStatuses,
             platformLastSyncAt = sync.lastSyncAt,
             platformNeedsRelogin = sync.needsRelogin,
-            activeSyncPlatform = sync.activePlatform,
+            activeSyncPlatforms = sync.activePlatforms,
             backgroundSyncEnabled = sync.backgroundSyncEnabled,
             syncIntervalMs = sync.syncIntervalMs,
             backgroundServiceRunning = sync.serviceRunning,
+            orderMaxAgeDays = settings.orderMaxAgeDays,
+            orderMaxCount = settings.orderMaxCount,
             notificationCaptureEnabled = settings.notificationCaptureEnabled,
             notificationPermissionGranted = settings.notificationPermissionGranted,
             lastNotificationCapture = settings.lastNotificationCapture,
@@ -147,10 +160,12 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
                 platformSyncStatuses = sync.syncStatuses,
                 platformLastSyncAt = sync.lastSyncAt,
                 platformNeedsRelogin = sync.needsRelogin,
-                activeSyncPlatform = sync.activePlatform,
+                activeSyncPlatforms = sync.activePlatforms,
                 backgroundSyncEnabled = sync.backgroundSyncEnabled,
                 syncIntervalMs = sync.syncIntervalMs,
                 backgroundServiceRunning = sync.serviceRunning,
+                orderMaxAgeDays = settings.orderMaxAgeDays,
+                orderMaxCount = settings.orderMaxCount,
                 notificationCaptureEnabled = settings.notificationCaptureEnabled,
                 notificationPermissionGranted = settings.notificationPermissionGranted,
                 lastNotificationCapture = settings.lastNotificationCapture,
@@ -234,6 +249,18 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
 
     fun setSyncIntervalMs(intervalMs: Long) {
         syncManager.setSyncIntervalMs(intervalMs)
+    }
+
+    fun setOrderMaxAgeDays(days: Int) {
+        val app = getApplication<Application>()
+        PlatformSessionStore.setOrderMaxAgeDays(app, days)
+        localSettingsState.update { it.copy(orderMaxAgeDays = PlatformSessionStore.orderMaxAgeDays(app)) }
+    }
+
+    fun setOrderMaxCount(count: Int) {
+        val app = getApplication<Application>()
+        PlatformSessionStore.setOrderMaxCount(app, count)
+        localSettingsState.update { it.copy(orderMaxCount = PlatformSessionStore.orderMaxCount(app)) }
     }
 
     fun refreshNotificationStatus() {
@@ -406,13 +433,6 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    fun clearDemoOrders(onComplete: (Int) -> Unit) {
-        viewModelScope.launch {
-            val removed = withContext(Dispatchers.IO) { repository.clearDemoOrders() }
-            onComplete(removed)
-        }
-    }
-
     private fun loadInitialSettings(app: Application): LocalSettingsUiState = LocalSettingsUiState(
         notificationCaptureEnabled = NotificationCaptureStore.isEnabled(app),
         notificationPermissionGranted = NotificationCaptureStore.isSystemPermissionGranted(app),
@@ -422,5 +442,7 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
         lastAccessibilityCapture = AccessibilityCaptureStore.lastCaptureSummary(app),
         accessibilityCaptureCount = AccessibilityCaptureStore.captureCount(app),
         trackingConfig = ExpressTrackingConfigStore.load(app),
+        orderMaxAgeDays = PlatformSessionStore.orderMaxAgeDays(app),
+        orderMaxCount = PlatformSessionStore.orderMaxCount(app),
     )
 }
