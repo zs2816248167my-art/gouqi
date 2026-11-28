@@ -15,29 +15,34 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.EnumMap
 
 data class BackgroundSyncState(
     val connectedPlatforms: Set<ShoppingPlatform>,
     val syncStatuses: Map<ShoppingPlatform, String>,
     val lastSyncAt: Map<ShoppingPlatform, Long>,
     val needsRelogin: Set<ShoppingPlatform>,
-    val activePlatform: ShoppingPlatform?,
+    val activePlatforms: Set<ShoppingPlatform>,
     val backgroundSyncEnabled: Boolean,
     val syncIntervalMs: Long,
     val serviceRunning: Boolean,
-)
+) {
+    val activePlatform: ShoppingPlatform?
+        get() = activePlatforms.firstOrNull()
+}
 
 /**
- * Process-wide coordinator for headless background WebView order syncing.
- * Survives Activity pauses/finishes and is driven by OrderAutoSyncService, OrderSyncJobService,
- * notification captures, and explicit user actions.
+ * 进程级多平台并行无头 WebView 同步管理器。
+ * 每个平台持有独立的 PlatformAutoSyncWebView 工作实例以并行抓取订单，
+ * 共用同一淘宝域名的淘宝/天猫同时触发时轻微错峰以防风控滑块。
  */
 class BackgroundOrderSyncManager private constructor(context: Context) {
     private val appContext = context.applicationContext
     private val repository = LocalOrderRepository.getInstance(appContext)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var syncWebView: PlatformAutoSyncWebView? = null
+    private val syncWorkers = EnumMap<ShoppingPlatform, PlatformAutoSyncWebView>(ShoppingPlatform::class.java)
+    private val pendingStaggerRunnables = EnumMap<ShoppingPlatform, Runnable>(ShoppingPlatform::class.java)
     private var periodicLoopActive = false
     private val activeLoginTokens = linkedSetOf<String>()
     private val interactiveLoginActive: Boolean
@@ -69,8 +74,8 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     fun acquireInteractiveLogin(token: String) {
         runOnMain {
             activeLoginTokens.add(token)
-            syncWebView?.pauseSync()
-            _state.update { it.copy(activePlatform = null) }
+            pauseAllWorkersLocked()
+            _state.update { it.copy(activePlatforms = emptySet()) }
         }
     }
 
@@ -121,14 +126,15 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     fun disconnectPlatform(platform: ShoppingPlatform) {
         PlatformSessionStore.disconnect(appContext, platform)
         runOnMain {
-            syncWebView?.cancelPlatform(platform)
+            cancelStagger(platform)
+            syncWorkers.remove(platform)?.dispose()
             _state.update { current ->
-                if (current.activePlatform == platform) current.copy(activePlatform = null) else current
+                current.copy(activePlatforms = current.activePlatforms - platform)
             }
             refreshFromStore()
             if (_state.value.connectedPlatforms.isEmpty()) {
                 stopPeriodicLoop()
-                syncWebView?.pauseSync()
+                pauseAllWorkersLocked()
             }
         }
         OrderAutoSyncService.syncServiceState(appContext)
@@ -140,8 +146,8 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         runOnMain {
             if (!enabled) {
                 stopPeriodicLoop()
-                syncWebView?.pauseSync()
-                _state.update { it.copy(activePlatform = null) }
+                pauseAllWorkersLocked()
+                _state.update { it.copy(activePlatforms = emptySet()) }
             } else if (_state.value.connectedPlatforms.isNotEmpty()) {
                 startPeriodicLoop()
                 triggerDueSyncs(forceImmediate = false)
@@ -184,8 +190,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                 lastSyncAt = PlatformSessionStore.lastSyncAt(appContext, platform),
                 forceFull = forceFull,
             )
-            _state.update { it.copy(activePlatform = it.activePlatform ?: platform) }
-            ensureWebView().enqueueSync(platform, mode, prioritize = true)
+            launchWorkerSync(platform, mode, prioritize = true, delayMs = 0L)
         }
     }
 
@@ -198,16 +203,16 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                 connected.forEach { updatePlatformStatus(it, "当前无网络，联网后自动同步") }
                 return@runOnMain
             }
-            val webView = ensureWebView()
-            connected.forEach { platform ->
-                if (!PlatformSessionStore.needsRelogin(appContext, platform)) {
+            val targets = connected
+                .filter { !PlatformSessionStore.needsRelogin(appContext, it) }
+                .map { platform ->
                     val mode = SyncPolicy.resolveSyncMode(
                         lastSyncAt = PlatformSessionStore.lastSyncAt(appContext, platform),
                         forceFull = forceFull,
                     )
-                    webView.enqueueSync(platform, mode, prioritize = false)
+                    platform to mode
                 }
-            }
+            launchParallelBatch(targets)
         }
     }
 
@@ -229,8 +234,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
 
             val now = System.currentTimeMillis()
             val interval = PlatformSessionStore.syncIntervalMs(appContext)
-            val webView = ensureWebView()
-            connected.forEach { platform ->
+            val targets = connected.mapNotNull { platform ->
                 val needsRelogin = PlatformSessionStore.needsRelogin(appContext, platform)
                 val lastSync = PlatformSessionStore.lastSyncAt(appContext, platform)
                 val isDue = if (forceImmediate) {
@@ -245,10 +249,12 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                     )
                 }
                 if (isDue) {
-                    val mode = SyncPolicy.resolveSyncMode(lastSync, forceFull = false)
-                    webView.enqueueSync(platform, mode, prioritize = false)
+                    platform to SyncPolicy.resolveSyncMode(lastSync, forceFull = false)
+                } else {
+                    null
                 }
             }
+            launchParallelBatch(targets)
         }
     }
 
@@ -283,59 +289,108 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
             mainHandler.removeCallbacks(oneShotSafetyTimeoutRunnable)
             mainHandler.postDelayed(oneShotSafetyTimeoutRunnable, ONE_SHOT_TIMEOUT_MS)
 
-            val webView = ensureWebView()
             val now = System.currentTimeMillis()
             val interval = PlatformSessionStore.syncIntervalMs(appContext)
-            var enqueuedAny = false
-            connected.forEach { platform ->
+            val targets = connected.mapNotNull { platform ->
                 val needsRelogin = PlatformSessionStore.needsRelogin(appContext, platform)
                 val lastSync = PlatformSessionStore.lastSyncAt(appContext, platform)
                 if (SyncPolicy.isSyncDue(true, needsRelogin, lastSync, now, interval)) {
-                    enqueuedAny = true
-                    webView.enqueueSync(
-                        platform = platform,
-                        mode = SyncPolicy.resolveSyncMode(lastSync, forceFull = false),
-                        prioritize = false,
-                    )
+                    platform to SyncPolicy.resolveSyncMode(lastSync, forceFull = false)
+                } else {
+                    null
                 }
             }
 
-            if (!enqueuedAny && !webView.isBusy()) {
+            if (targets.isNotEmpty()) {
+                launchParallelBatch(targets)
+            } else if (!anyWorkerBusy()) {
                 completeOneShotCallbacks()
             }
         }
     }
 
-    private fun ensureWebView(): PlatformAutoSyncWebView {
-        syncWebView?.let { return it }
+    private fun launchParallelBatch(targets: List<Pair<ShoppingPlatform, SyncMode>>) {
+        if (targets.isEmpty()) return
+        val hasTaobao = targets.any { it.first == ShoppingPlatform.TAOBAO } ||
+            ShoppingPlatform.TAOBAO in _state.value.activePlatforms
+        targets.forEach { (platform, mode) ->
+            // 淘宝与天猫共用 buyertrade.taobao.com，若同时发起同步，天猫轻微错峰 1.8 秒避免风控并发拦截
+            val delayMs = if (platform == ShoppingPlatform.TMALL && hasTaobao) ALIBABA_STAGGER_DELAY_MS else 0L
+            launchWorkerSync(platform, mode, prioritize = false, delayMs = delayMs)
+        }
+    }
+
+    private fun launchWorkerSync(
+        platform: ShoppingPlatform,
+        mode: SyncMode,
+        prioritize: Boolean,
+        delayMs: Long,
+    ) {
+        cancelStagger(platform)
+        _state.update { it.copy(activePlatforms = it.activePlatforms + platform) }
+        if (delayMs <= 0L) {
+            ensureWorker(platform).triggerSync(mode, prioritize = prioritize)
+        } else {
+            updatePlatformStatus(platform, "正在排队避峰同步${platform.label}…")
+            val runnable = Runnable {
+                pendingStaggerRunnables.remove(platform)
+                if (!interactiveLoginActive && PlatformSessionStore.isConnected(appContext, platform)) {
+                    ensureWorker(platform).triggerSync(mode, prioritize = prioritize)
+                } else {
+                    _state.update { it.copy(activePlatforms = it.activePlatforms - platform) }
+                }
+            }
+            pendingStaggerRunnables[platform] = runnable
+            mainHandler.postDelayed(runnable, delayMs)
+        }
+    }
+
+    private fun cancelStagger(platform: ShoppingPlatform) {
+        pendingStaggerRunnables.remove(platform)?.let { mainHandler.removeCallbacks(it) }
+    }
+
+    private fun pauseAllWorkersLocked() {
+        pendingStaggerRunnables.values.forEach { mainHandler.removeCallbacks(it) }
+        pendingStaggerRunnables.clear()
+        syncWorkers.values.forEach { it.pauseSync() }
+    }
+
+    private fun anyWorkerBusy(): Boolean =
+        pendingStaggerRunnables.isNotEmpty() || syncWorkers.values.any { it.isBusy() }
+
+    private fun ensureWorker(platform: ShoppingPlatform): PlatformAutoSyncWebView {
+        syncWorkers[platform]?.let { return it }
         return PlatformAutoSyncWebView(
             context = appContext,
+            platform = platform,
             repository = repository,
-            onStatusChanged = { platform, status ->
-                updatePlatformStatus(platform, status)
-                _state.update { it.copy(activePlatform = platform) }
+            onStatusChanged = { target, status ->
+                updatePlatformStatus(target, status)
+                _state.update { it.copy(activePlatforms = it.activePlatforms + target) }
             },
-            onAuthExpired = { platform ->
+            onAuthExpired = { target ->
                 _state.update { current ->
-                    current.copy(needsRelogin = current.needsRelogin + platform)
+                    current.copy(needsRelogin = current.needsRelogin + target)
                 }
             },
-            onSyncFinished = { platform, success ->
-                val lastSync = PlatformSessionStore.lastSyncAt(appContext, platform)
-                val relogin = PlatformSessionStore.needsRelogin(appContext, platform)
+            onSyncFinished = { target, _ ->
+                val lastSync = PlatformSessionStore.lastSyncAt(appContext, target)
+                val relogin = PlatformSessionStore.needsRelogin(appContext, target)
                 _state.update { current ->
                     current.copy(
-                        lastSyncAt = current.lastSyncAt + (platform to lastSync),
-                        needsRelogin = if (relogin) current.needsRelogin + platform else current.needsRelogin - platform,
-                        activePlatform = if (current.activePlatform == platform && !success) null else current.activePlatform,
+                        lastSyncAt = current.lastSyncAt + (target to lastSync),
+                        needsRelogin = if (relogin) current.needsRelogin + target else current.needsRelogin - target,
+                        activePlatforms = current.activePlatforms - target,
                     )
                 }
             },
-            onIdle = {
-                _state.update { it.copy(activePlatform = null) }
-                completeOneShotCallbacks()
+            onIdle = { target ->
+                _state.update { it.copy(activePlatforms = it.activePlatforms - target) }
+                if (!anyWorkerBusy()) {
+                    completeOneShotCallbacks()
+                }
             },
-        ).also { syncWebView = it }
+        ).also { syncWorkers[platform] = it }
     }
 
     private fun updatePlatformStatus(platform: ShoppingPlatform, status: String) {
@@ -362,7 +417,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         val loaded = loadInitialState()
         _state.update { current ->
             loaded.copy(
-                activePlatform = current.activePlatform,
+                activePlatforms = current.activePlatforms,
                 serviceRunning = current.serviceRunning,
             )
         }
@@ -389,7 +444,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
             syncStatuses = statuses,
             lastSyncAt = lastSync,
             needsRelogin = needsRelogin,
-            activePlatform = null,
+            activePlatforms = emptySet(),
             backgroundSyncEnabled = PlatformSessionStore.isBackgroundSyncEnabled(appContext),
             syncIntervalMs = PlatformSessionStore.syncIntervalMs(appContext),
             serviceRunning = false,
@@ -412,7 +467,8 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     }
 
     companion object {
-        private const val ONE_SHOT_TIMEOUT_MS = 50_000L
+        private const val ONE_SHOT_TIMEOUT_MS = 65_000L
+        private const val ALIBABA_STAGGER_DELAY_MS = 1_800L
 
         @Volatile
         private var instance: BackgroundOrderSyncManager? = null

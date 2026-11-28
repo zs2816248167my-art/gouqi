@@ -1,7 +1,7 @@
 package com.example.shoppinghub.data.integration
 
 object PddOrderPageScript {
-    const val ORDER_URL = "https://mobile.yangkeduo.com/orders.html"
+    const val ORDER_URL = "https://yangkeduo.com/orders.html"
 
     val SCAN_AND_SCROLL: String
         get() = scanScript(autoScroll = true)
@@ -10,13 +10,45 @@ object PddOrderPageScript {
         (() => {
           const autoScroll = $autoScroll;
           const orderPattern = /(?:订单号|订单编号|交易单号|订单ID)\s*[:：]?\s*([A-Za-z0-9-]{6,})/g;
-          const carrierNames = ['顺丰速运', '顺丰', '中通快递', '中通', '圆通速递', '圆通', '申通快递', '申通', '韵达快递', '韵达', '百世快递', '百世', '中国邮政', '邮政', '京东物流', '极兔速递', '极兔', '菜鸟裹裹'];
+          const carrierNames = ['顺丰速运', '顺丰', '中通快递', '中通', '圆通速递', '圆通', '申通快递', '申通', '韵达快递', '韵达', '百世快递', '百世', '中国邮政', '邮政', '京东物流', '极兔速递', '极兔', '菜鸟裹裹', '德邦快递', '德邦'];
           const asOrderList = (value) => Array.isArray(value) ? value :
             (value && typeof value === 'object' ? Object.values(value).flatMap((items) => Array.isArray(items) ? items : []) : []);
-          const cleanText = (value, limit) => String(value || '').replace(/\s+/g, ' ').trim().slice(0, limit);
+          const cleanText = (value, limit) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, limit);
+          const pickAddress = (order) => {
+            const addrObj = order.addressInfo ?? order.address_info ?? order.receiveAddress ?? order.receive_address ?? order;
+            const region = [
+              addrObj.provinceName ?? addrObj.province_name ?? order.provinceName ?? order.province_name,
+              addrObj.cityName ?? addrObj.city_name ?? order.cityName ?? order.city_name,
+              addrObj.districtName ?? addrObj.district_name ?? order.districtName ?? order.district_name,
+              addrObj.streetName ?? addrObj.street_name ?? addrObj.townName ?? addrObj.town_name,
+              addrObj.shippingAddress ?? addrObj.shipping_address ?? addrObj.address ?? addrObj.detailAddress ?? addrObj.detail_address ?? order.shippingAddress ?? order.shipping_address ?? order.address,
+            ].filter(Boolean).join('');
+            const receiver = [
+              addrObj.receiveName ?? addrObj.receive_name ?? addrObj.receiverName ?? addrObj.receiver_name ?? order.receiveName ?? order.receive_name,
+              addrObj.mobile ?? addrObj.phone ?? addrObj.receiveMobile ?? addrObj.receive_mobile ?? order.mobile,
+            ].filter(Boolean).join(' ');
+            return cleanText(receiver ? (region ? region + '（' + receiver + '）' : receiver) : region, 120);
+          };
           const extractStructuredOrders = () => {
             const store = window.rawData?.ordersStore;
             const records = new Map();
+            const mergeRecord = (record) => {
+              if (!record || !record.orderId) return;
+              const previous = records.get(record.orderId);
+              records.set(record.orderId, previous ? {
+                ...previous,
+                title: record.title.length > previous.title.length ? record.title : previous.title,
+                variant: record.variant || previous.variant || '',
+                quantity: Math.max(previous.quantity || 1, record.quantity || 1),
+                amountFen: record.amountFen ?? previous.amountFen,
+                orderTime: record.orderTime ?? previous.orderTime,
+                status: record.status || previous.status,
+                carrier: record.carrier || previous.carrier,
+                trackingNo: record.trackingNo || previous.trackingNo,
+                imageUrl: record.imageUrl || previous.imageUrl,
+                shippingAddress: record.shippingAddress || previous.shippingAddress,
+              } : record);
+            };
             if (store) {
               const source = [
                 ...(Array.isArray(store.orders) ? store.orders : []),
@@ -29,11 +61,12 @@ object PddOrderPageScript {
                 if (!orderId) continue;
                 const goods = asOrderList(order.orderGoods ?? order.order_goods);
                 const title = cleanText(goods.map((item) => {
-                  const name = item.goodsName ?? item.goods_name ?? item.name ?? '';
-                  const spec = typeof item.spec === 'string' ? item.spec : '';
-                  const quantity = Number(item.goodsNumber ?? item.goods_number ?? item.quantity ?? 1);
-                  return [name, spec, quantity > 1 ? '×' + quantity : ''].filter(Boolean).join(' ');
+                  return item.goodsName ?? item.goods_name ?? item.name ?? '';
                 }).filter(Boolean).join('、') || order.listItemName, 100);
+                const variant = cleanText(goods.map((item) => {
+                  return typeof item.spec === 'string' ? item.spec : (item.skuSpec ?? item.sku_spec ?? '');
+                }).filter(Boolean).join('；'), 60);
+                const quantity = goods.reduce((sum, item) => sum + Math.max(1, Number(item.goodsNumber ?? item.goods_number ?? item.quantity ?? 1) || 1), 0) || 1;
                 const amountValue = Number(order.orderAmountCent ?? order.order_amount ?? order.orderAmount);
                 const timeValue = Number(order.orderTime ?? order.order_time);
                 const hint = order.expressHint ?? order.express_hint ?? {};
@@ -43,34 +76,47 @@ object PddOrderPageScript {
                   .filter(Boolean).join(' ');
                 const rawThumb = String(goods[0]?.thumbUrl ?? goods[0]?.thumb_url ?? goods[0]?.hdThumbUrl ?? goods[0]?.hd_thumb_url ?? goods[0]?.goodsThumbUrl ?? '').trim();
                 const imageUrl = rawThumb.startsWith('//') ? 'https:' + rawThumb : (rawThumb.startsWith('http://') ? 'https://' + rawThumb.slice(7) : (rawThumb.startsWith('https://') ? rawThumb : ''));
-                const shippingAddress = cleanText([order.provinceName ?? order.province_name, order.cityName ?? order.city_name, order.districtName ?? order.district_name, order.shippingAddress ?? order.shipping_address ?? order.address].filter(Boolean).join(' '), 120);
-                const record = {
+                const shippingAddress = pickAddress(order);
+                mergeRecord({
                   orderId,
                   title,
+                  variant,
+                  quantity,
                   amountFen: Number.isFinite(amountValue) ? Math.round(amountValue) : null,
                   orderTime: Number.isFinite(timeValue) ? Math.round(timeValue) : null,
                   status: cleanText(order.orderStatusPrompt ?? order.order_status_prompt, 80),
-                  carrier: carrierNames.find((name) => carrierSource.includes(name)) || '',
-                  trackingNo: cleanText(order.trackingNumber ?? order.tracking_number, 80),
+                  carrier: carrierNames.find((name) => carrierSource.includes(name)) || cleanText(order.shippingName ?? order.shipping_name ?? order.logisticsCompany, 30),
+                  trackingNo: cleanText(order.trackingNumber ?? order.tracking_number ?? order.shippingId ?? order.shipping_id, 80),
                   imageUrl,
                   shippingAddress,
-                };
-                const previous = records.get(orderId);
-                records.set(orderId, previous ? {
-                  ...previous,
-                  title: record.title.length > previous.title.length ? record.title : previous.title,
-                  amountFen: record.amountFen ?? previous.amountFen,
-                  orderTime: record.orderTime ?? previous.orderTime,
-                  status: record.status || previous.status,
-                  carrier: record.carrier || previous.carrier,
-                  trackingNo: record.trackingNo || previous.trackingNo,
-                  imageUrl: record.imageUrl || previous.imageUrl,
-                  shippingAddress: record.shippingAddress || previous.shippingAddress,
-                } : record);
-                if (records.size >= 5000) break;
+                });
+                if (records.size >= 1500) break;
               }
             }
-            return { available: Boolean(store), records: Array.from(records.values()) };
+            try {
+              if (window.__shoppingHubCapturedOrders instanceof Map) {
+                for (const captured of window.__shoppingHubCapturedOrders.values()) {
+                  const id = cleanText(captured.orderId, 80);
+                  if (!id) continue;
+                  const amtNum = Number(String(captured.amount || '').replace(/[^\d.]/g, ''));
+                  const parsedTime = Number(captured.createdAt);
+                  mergeRecord({
+                    orderId: id,
+                    title: cleanText(captured.title, 100),
+                    variant: cleanText(captured.variant, 60),
+                    quantity: Math.max(1, Number(captured.quantity) || 1),
+                    amountFen: Number.isFinite(amtNum) && amtNum >= 0 ? Math.round(amtNum * 100) : null,
+                    orderTime: Number.isFinite(parsedTime) && parsedTime > 0 ? Math.round(parsedTime) : null,
+                    status: cleanText(captured.status, 80),
+                    carrier: cleanText(captured.carrier, 40),
+                    trackingNo: cleanText(captured.trackingNo, 80),
+                    imageUrl: cleanText(captured.imageUrl, 512),
+                    shippingAddress: cleanText(captured.shippingAddress, 120),
+                  });
+                }
+              }
+            } catch (_) {}
+            return { available: Boolean(store) || records.size > 0, records: Array.from(records.values()) };
           };
           const structured = extractStructuredOrders();
           const allStructuredOrders = structured.records;

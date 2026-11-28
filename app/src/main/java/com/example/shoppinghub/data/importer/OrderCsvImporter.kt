@@ -249,11 +249,13 @@ object OrderCsvImporter {
     }
 
     private fun parseStatus(value: String): OrderStatus = when (value.trim().lowercase()) {
-        "to_pay", "待付款", "待支付" -> OrderStatus.TO_PAY
-        "to_ship", "待发货", "待配送" -> OrderStatus.TO_SHIP
-        "shipping", "运输中", "配送中" -> OrderStatus.SHIPPING
-        "delivered", "已签收", "已完成" -> OrderStatus.DELIVERED
-        "after_sale", "售后中", "退款中" -> OrderStatus.AFTER_SALE
+        "to_pay", "待付款", "待支付", "等待付款" -> OrderStatus.TO_PAY
+        "to_ship", "待发货", "待配送", "待成团", "待分享" -> OrderStatus.TO_SHIP
+        "shipping", "运输中", "配送中", "待收货", "已发货" -> OrderStatus.SHIPPING
+        "delivered", "已签收", "已完成", "交易成功" -> OrderStatus.DELIVERED
+        "after_sale", "售后中", "退款中", "退货中", "换货中" -> OrderStatus.AFTER_SALE
+        "refunded", "已退款", "退款成功", "退款完成", "退货完成", "售后完成" -> OrderStatus.REFUNDED
+        "canceled", "cancelled", "已取消", "交易关闭", "交易取消", "订单取消" -> OrderStatus.CANCELED
         "" -> OrderStatus.TO_SHIP
         else -> throw IllegalArgumentException("不支持的订单状态：$value")
     }

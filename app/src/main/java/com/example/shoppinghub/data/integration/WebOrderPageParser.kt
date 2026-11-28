@@ -56,37 +56,55 @@ object WebOrderPageParser {
     private val pureQuantityLinePattern = Regex("^(?:[x×X*]\\s*\\d+|共\\s*\\d+\\s*件(?:商品)?|数量\\s*[:：]?\\s*\\d+)$")
     private val purePriceLinePattern = Regex("^[¥￥]?\\s*(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d{1,2})?\\s*元?$")
     private val cjkPattern = Regex("[\\u4e00-\\u9fff]")
+    private val addressTokens = listOf("省", "市", "区", "县", "街道", "路", "镇", "号", "栋", "单元", "室")
 
-    private val statusPatterns = listOf(
-        "待付款" to "待付款",
-        "等待买家付款" to "待付款",
-        "等待付款" to "待付款",
-        "未付款" to "待付款",
-        "待发货" to "待发货",
-        "买家已付款" to "待发货",
-        "等待卖家发货" to "待发货",
-        "等待发货" to "待发货",
-        "待出库" to "待发货",
-        "正在出库" to "待发货",
-        "待收货" to "运输中",
-        "已发货" to "运输中",
-        "卖家已发货" to "运输中",
-        "运输中" to "运输中",
-        "派送中" to "运输中",
-        "正在派送" to "运输中",
-        "已揽件" to "运输中",
-        "已签收" to "已签收",
-        "交易成功" to "已签收",
-        "交易完成" to "已签收",
-        "已完成" to "已签收",
-        "待评价" to "已签收",
-        "已评价" to "已签收",
-        "退款中" to "售后中",
-        "售后中" to "售后中",
-        "退款成功" to "售后中",
-        "退货退款" to "售后中",
-        "仅退款" to "售后中",
+    private val statusKeywordsForTitleFilter = listOf(
+        "已退款", "退款成功", "退货退款成功", "极速退款成功", "退款完成", "退货完成", "售后完成",
+        "退款中", "退货中", "换货中", "售后中", "售后处理中", "退款待处理", "退货待处理",
+        "等待商家处理", "请退货", "待商家收货", "退货退款", "仅退款", "申请退款中",
+        "交易关闭", "交易取消", "已取消", "订单已取消", "订单取消", "超时关闭", "超时未支付", "拼单失败",
+        "待付款", "等待买家付款", "等待付款", "待支付", "未付款",
+        "待发货", "买家已付款", "等待卖家发货", "等待发货", "待出库", "正在出库", "待成团", "待分享", "拼单成功", "已成团",
+        "待收货", "待取件", "已发货", "卖家已发货", "运输中", "派送中", "正在派送", "已揽件", "已揽收", "已到达驿站", "代收点",
+        "已签收", "交易成功", "交易完成", "已完成", "待评价", "已评价",
     )
+
+    private val refundedKeywords = listOf("已退款", "退款成功", "退货退款成功", "极速退款成功", "退款完成", "退货完成", "售后完成")
+    private val afterSaleKeywords = listOf(
+        "退款中", "退货中", "换货中", "售后中", "售后处理中", "退款待处理",
+        "退货待处理", "等待商家处理", "请退货", "待商家收货", "退货退款", "仅退款", "申请退款中",
+    )
+    private val canceledKeywords = listOf("交易关闭", "交易取消", "已取消", "订单已取消", "订单取消", "超时关闭", "超时未支付", "拼单失败")
+    private val toPayKeywords = listOf("等待买家付款", "等待付款", "待付款", "待支付", "未付款")
+    private val toShipKeywords = listOf("待发货", "买家已付款", "等待卖家发货", "等待发货", "待出库", "正在出库", "待成团", "待分享", "拼单成功", "已成团")
+    private val shippingKeywords = listOf("待收货", "待取件", "已发货", "卖家已发货", "运输中", "派送中", "正在派送", "已揽件", "已揽收", "已到达驿站", "代收点")
+    private val deliveredKeywords = listOf("已签收", "交易成功", "交易完成", "已完成", "待评价", "已评价")
+
+    /** 统一将平台原始订单状态文本规范化为应用内标准状态标签 */
+    fun normalizeStatusText(raw: String): String? {
+        val text = raw.replace(Regex("\\s+"), "")
+        if (text.isEmpty()) return null
+
+        if (text.contains("退款关闭") || text.contains("售后关闭")) {
+            return when {
+                deliveredKeywords.any(text::contains) -> "已签收"
+                shippingKeywords.any(text::contains) -> "运输中"
+                toShipKeywords.any(text::contains) -> "待发货"
+                else -> "已签收"
+            }
+        }
+
+        return when {
+            refundedKeywords.any(text::contains) -> "已退款"
+            afterSaleKeywords.any(text::contains) -> "售后中"
+            canceledKeywords.any(text::contains) -> "已取消"
+            toPayKeywords.any(text::contains) -> "待付款"
+            toShipKeywords.any(text::contains) -> "待发货"
+            shippingKeywords.any(text::contains) -> "运输中"
+            deliveredKeywords.any(text::contains) -> "已签收"
+            else -> null
+        }
+    }
 
     private val ignoredTitleLines = listOf(
         "订单号", "订单编号", "交易单号", "订单ID", "实付款", "实付金额", "付款金额",
@@ -198,11 +216,7 @@ object WebOrderPageParser {
                 .firstNotNullOfOrNull { explicitImagePattern.find(it)?.groupValues?.getOrNull(1) }
                 ?.let(::normalizeImageUrl)
                 .orEmpty()
-            val shippingAddress = block.lineSequence()
-                .map(String::trim)
-                .firstNotNullOfOrNull { explicitAddressPattern.find(it)?.groupValues?.getOrNull(1)?.trim() }
-                .orEmpty()
-                .take(120)
+            val shippingAddress = extractDomShippingAddress(block, orderId, trackingNo)
             val quantity = extractDomQuantity(block)
 
             rows[orderId] = listOf(
@@ -248,8 +262,29 @@ object WebOrderPageParser {
             ?: Regex("((?:\\d+)(?:\\.\\d{1,2})?)").find(cleaned)?.groupValues?.getOrNull(1)
     }
 
-    private fun normalizeStatus(text: String): String? =
-        statusPatterns.firstOrNull { text.contains(it.first) }?.second
+    private fun normalizeStatus(text: String): String? = normalizeStatusText(text)
+
+    private fun extractDomShippingAddress(block: String, orderId: String, trackingNo: String): String {
+        val explicit = block.lineSequence()
+            .map(String::trim)
+            .firstNotNullOfOrNull { explicitAddressPattern.find(it)?.groupValues?.getOrNull(1)?.trim() }
+        if (!explicit.isNullOrBlank()) return explicit.take(120)
+
+        return block.lineSequence()
+            .map(String::trim)
+            .firstOrNull { line ->
+                line.length in 8..100 &&
+                    !line.contains(orderId) &&
+                    (trackingNo.isEmpty() || !line.contains(trackingNo)) &&
+                    !orderIdPattern.containsMatchIn(line) &&
+                    !trackingPattern.containsMatchIn(line) &&
+                    !amountPatterns.any { it.containsMatchIn(line) } &&
+                    !fullDatePattern.containsMatchIn(line) &&
+                    addressTokens.count { line.contains(it) } >= 2
+            }
+            .orEmpty()
+            .take(120)
+    }
 
     private fun extractDomTitle(block: String, orderId: String, trackingNo: String): String? {
         val lines = block.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
@@ -281,7 +316,7 @@ object WebOrderPageParser {
         if (relativeDatePattern.containsMatchIn(line)) return false
         if (amountPatterns.any { it.containsMatchIn(line) }) return false
         if (trackingPattern.containsMatchIn(line)) return false
-        if (statusPatterns.any { line == it.first || (line.length <= 12 && line.contains(it.first)) }) return false
+        if (statusKeywordsForTitleFilter.any { line == it || (line.length <= 12 && line.contains(it)) }) return false
         if (ignoredTitleLines.any { line == it || (line.length <= 16 && line.contains(it)) }) return false
         return true
     }

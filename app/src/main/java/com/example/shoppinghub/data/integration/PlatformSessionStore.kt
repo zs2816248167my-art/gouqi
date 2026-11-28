@@ -14,8 +14,17 @@ object PlatformSessionStore {
         15 * 60 * 1_000L,
     )
 
+    const val DEFAULT_ORDER_MAX_AGE_DAYS = 90
+    val SUPPORTED_ORDER_MAX_AGE_DAYS = listOf(7, 30, 90, 180, 365, 0)
+
+    const val DEFAULT_ORDER_MAX_COUNT = 100
+    val SUPPORTED_ORDER_MAX_COUNTS = listOf(20, 50, 100, 200, 500, 0)
+
     private const val KEY_BACKGROUND_SYNC_ENABLED = "background_sync_enabled"
     private const val KEY_BACKGROUND_INTERVAL_MS = "background_sync_interval_ms"
+    private const val KEY_ORDER_MAX_AGE_DAYS = "order_max_age_days"
+    private const val KEY_ORDER_MAX_COUNT = "order_max_count"
+    private const val KEY_DESKTOP_UA_PREFIX = "platform_desktop_ua_"
 
     fun isConnected(context: Context, platform: ShoppingPlatform): Boolean =
         preferences(context).getBoolean(connectedKey(platform), false)
@@ -76,6 +85,30 @@ object PlatformSessionStore {
     fun setSyncIntervalMs(context: Context, intervalMs: Long) {
         val valid = if (intervalMs in SUPPORTED_INTERVALS_MS) intervalMs else DEFAULT_BACKGROUND_INTERVAL_MS
         preferences(context).edit().putLong(KEY_BACKGROUND_INTERVAL_MS, valid).apply()
+    }
+
+    /** 订单显示与同步时间窗口（天），0 表示不限制时间 */
+    fun orderMaxAgeDays(context: Context): Int =
+        preferences(context).getInt(KEY_ORDER_MAX_AGE_DAYS, DEFAULT_ORDER_MAX_AGE_DAYS).coerceAtLeast(0)
+
+    fun setOrderMaxAgeDays(context: Context, days: Int) {
+        preferences(context).edit().putInt(KEY_ORDER_MAX_AGE_DAYS, days.coerceAtLeast(0)).apply()
+    }
+
+    /** 订单显示与单平台单轮同步最大数量，0 表示不限制数量 */
+    fun orderMaxCount(context: Context): Int =
+        preferences(context).getInt(KEY_ORDER_MAX_COUNT, DEFAULT_ORDER_MAX_COUNT).coerceAtLeast(0)
+
+    fun setOrderMaxCount(context: Context, count: Int) {
+        preferences(context).edit().putInt(KEY_ORDER_MAX_COUNT, count.coerceAtLeast(0)).apply()
+    }
+
+    /** 是否优先使用桌面浏览器 UA（默认开启，避免网页登录挤掉手机端拼多多等 App） */
+    fun isDesktopUaPreferred(context: Context, platform: ShoppingPlatform): Boolean =
+        preferences(context).getBoolean("$KEY_DESKTOP_UA_PREFIX${platform.name}", true)
+
+    fun setDesktopUaPreferred(context: Context, platform: ShoppingPlatform, desktop: Boolean) {
+        preferences(context).edit().putBoolean("$KEY_DESKTOP_UA_PREFIX${platform.name}", desktop).apply()
     }
 
     fun needsRelogin(context: Context, platform: ShoppingPlatform): Boolean =

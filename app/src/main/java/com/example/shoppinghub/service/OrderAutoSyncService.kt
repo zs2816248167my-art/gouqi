@@ -120,7 +120,8 @@ class OrderAutoSyncService : Service() {
         )
 
         val title = when {
-            state.activePlatform != null -> "正在自动同步${state.activePlatform.label}订单"
+            state.activePlatforms.size > 1 -> "正在并行同步 ${state.activePlatforms.size} 个平台订单"
+            state.activePlatform != null -> "正在自动同步${state.activePlatform!!.label}订单"
             state.needsRelogin.isNotEmpty() -> "部分平台登录态已过期"
             else -> "购齐后台自动同步运行中"
         }
@@ -129,6 +130,8 @@ class OrderAutoSyncService : Service() {
                 val names = state.needsRelogin.joinToString("、") { it.label }
                 "$names 登录已过期，点击打开购齐重新登录一次"
             }
+            state.activePlatforms.size > 1 ->
+                "${state.activePlatforms.joinToString("、") { it.label }} 正在同步最新订单与物流…"
             state.activePlatform != null ->
                 state.syncStatuses[state.activePlatform] ?: "正在抓取最新订单与物流状态…"
             else -> {

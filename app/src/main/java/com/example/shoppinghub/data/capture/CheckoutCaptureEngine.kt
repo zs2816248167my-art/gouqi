@@ -489,7 +489,9 @@ class CheckoutCaptureEngine(
 
     private fun detectDetailStatus(text: String): OrderStatus? = when {
         listOf("等待买家付款", "等待付款", "待付款", "去付款").any { text.contains(it) } -> OrderStatus.TO_PAY
-        listOf("退款中", "售后中", "退货退款", "仅退款", "退款成功").any { text.contains(it) } -> OrderStatus.AFTER_SALE
+        listOf("已退款", "退款成功", "退货完成", "退款完成").any { text.contains(it) } -> OrderStatus.REFUNDED
+        listOf("退款中", "售后中", "退货中", "换货中", "退货退款", "仅退款").any { text.contains(it) } -> OrderStatus.AFTER_SALE
+        listOf("交易关闭", "已取消", "订单已取消").any { text.contains(it) } -> OrderStatus.CANCELED
         listOf("已签收", "交易成功", "交易完成", "已完成", "待评价").any { text.contains(it) } -> OrderStatus.DELIVERED
         listOf("运输中", "派送中", "正在派送", "已发货", "卖家已发货", "待收货", "待取件").any { text.contains(it) } -> OrderStatus.SHIPPING
         listOf("待发货", "等待卖家发货", "买家已付款", "支付成功", "拼单成功", "待成团", "待分享").any { text.contains(it) } -> OrderStatus.TO_SHIP
