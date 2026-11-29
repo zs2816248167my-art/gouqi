@@ -26,7 +26,10 @@ object ExpressTrackingClient {
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"),
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"),
         DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss"),
+        DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm"),
     )
+
+    private val phoneRequiredKdniaoCodes = setOf("SF", "ZTO", "JD")
 
     fun query(
         config: ExpressTrackingConfig,
@@ -34,20 +37,32 @@ object ExpressTrackingClient {
         trackingNo: String,
         zoneId: ZoneId = ZoneId.systemDefault(),
     ): ExpressQueryResult {
-        if (!config.isConfigured()) {
-            return ExpressQueryResult(false, errorMessage = "尚未配置快递查询 API Key")
+        val cleanConfig = config.sanitized()
+        if (!cleanConfig.isConfigured()) {
+            return ExpressQueryResult(false, errorMessage = "尚未配置快递查询 API Key 或商户 ID")
         }
         val cleanTracking = trackingNo.trim()
         if (cleanTracking.length < 6) {
             return ExpressQueryResult(false, errorMessage = "运单号格式无效")
         }
-        val carrier = ExpressCarrierDetector.detect(carrierName, cleanTracking)
-            ?: return ExpressQueryResult(false, errorMessage = "暂未识别该运单号对应的快递公司，请先补充快递公司名称")
 
-        return when (config.provider) {
+        val detected = ExpressCarrierDetector.detect(carrierName, cleanTracking)
+            ?: autoDetectCarrierRemote(cleanConfig, cleanTracking)
+            ?: return ExpressQueryResult(false, errorMessage = "暂未识别该运单号对应的快递公司，请先在订单中补充快递公司名称")
+
+        if ((detected.kdniaoCode == "SF" || detected.kuaidi100Code == "shunfeng") &&
+            cleanConfig.effectivePhoneLast4.isBlank()
+        ) {
+            return ExpressQueryResult(
+                false,
+                errorMessage = "顺丰查件需校验手机号后 4 位，请先在设置或手机号查件中填写收件手机号",
+            )
+        }
+
+        return when (cleanConfig.provider) {
             ExpressTrackingProvider.NONE -> ExpressQueryResult(false, errorMessage = "未启用实时 API 查询")
-            ExpressTrackingProvider.KUAIDI100 -> queryKuaidi100(config, carrier, cleanTracking, zoneId)
-            ExpressTrackingProvider.KDNIAO -> queryKdniao(config, carrier, cleanTracking, zoneId)
+            ExpressTrackingProvider.KUAIDI100 -> queryKuaidi100(cleanConfig, detected, cleanTracking, zoneId)
+            ExpressTrackingProvider.KDNIAO -> queryKdniaoWithFallback(cleanConfig, detected, cleanTracking, zoneId)
         }
     }
 
@@ -70,9 +85,13 @@ object ExpressTrackingClient {
             ?: return ExpressQueryResult(false, errorMessage = "快递100返回格式异常")
         val statusCode = root["status"]?.toString().orEmpty()
         val returnCode = root["returnCode"]?.toString().orEmpty()
-        if ((statusCode.isNotEmpty() && statusCode != "200") || (returnCode.isNotEmpty() && returnCode != "200")) {
-            val msg = root["message"]?.toString().orEmpty().ifBlank { "快递100查询失败" }
-            return ExpressQueryResult(false, errorMessage = msg)
+        val okFlag = root["result"]
+        if ((statusCode.isNotEmpty() && statusCode != "200") ||
+            (returnCode.isNotEmpty() && returnCode != "200") ||
+            (okFlag == false && statusCode.isEmpty())
+        ) {
+            val rawMsg = root["message"]?.toString().orEmpty().ifBlank { "快递100查询失败" }
+            return ExpressQueryResult(false, errorMessage = formatKuaidi100Error(returnCode, rawMsg))
         }
 
         val stateCode = root["state"]?.toString().orEmpty()
@@ -121,7 +140,7 @@ object ExpressTrackingClient {
             ?: return ExpressQueryResult(false, errorMessage = "快递鸟返回格式异常")
         if (root["Success"] != true) {
             val reason = root["Reason"]?.toString().orEmpty().ifBlank { "快递鸟查询失败" }
-            return ExpressQueryResult(false, errorMessage = reason)
+            return ExpressQueryResult(false, errorMessage = formatKdniaoError(reason))
         }
 
         val stateCode = root["State"]?.toString().orEmpty()
@@ -158,17 +177,68 @@ object ExpressTrackingClient {
         )
     }
 
+    private fun autoDetectCarrierRemote(
+        config: ExpressTrackingConfig,
+        trackingNo: String,
+    ): CarrierInfo? = runCatching {
+        when (config.provider) {
+            ExpressTrackingProvider.KUAIDI100 -> {
+                val url = "https://www.kuaidi100.com/autonumber/auto?num=${URLEncoder.encode(trackingNo, "UTF-8")}&key=${URLEncoder.encode(config.apiKey, "UTF-8")}"
+                val raw = getText(url)
+                val list = SimpleJson.parseArray(raw).orEmpty()
+                val first = list.firstOrNull() as? Map<*, *> ?: return@runCatching null
+                val comCode = first["comCode"]?.toString()?.trim().orEmpty()
+                if (comCode.isEmpty()) return@runCatching null
+                ExpressCarrierDetector.detect(comCode, trackingNo)
+                    ?: CarrierInfo(
+                        displayName = comCode.uppercase(),
+                        kuaidi100Code = comCode,
+                        kdniaoCode = comCode.uppercase(),
+                    )
+            }
+            ExpressTrackingProvider.KDNIAO -> {
+                val requestData = SimpleJson.stringifyObject(mapOf("LogisticCode" to trackingNo))
+                val dataSign = signKdniao(requestData, config.apiKey)
+                val body = postForm(
+                    endpoint = "https://api.kdniao.com/Ebusiness/EbusinessOrderHandle.aspx",
+                    params = mapOf(
+                        "RequestData" to requestData,
+                        "EBusinessID" to config.customerId,
+                        "RequestType" to "2002",
+                        "DataSign" to dataSign,
+                        "DataType" to "2",
+                    ),
+                )
+                val root = SimpleJson.parseObject(body) ?: return@runCatching null
+                if (root["Success"] != true) return@runCatching null
+                val shippers = root["Shippers"] as? List<*> ?: return@runCatching null
+                val first = shippers.firstOrNull() as? Map<*, *> ?: return@runCatching null
+                val shipperCode = first["ShipperCode"]?.toString()?.trim().orEmpty()
+                val shipperName = first["ShipperName"]?.toString()?.trim().orEmpty()
+                if (shipperCode.isEmpty()) return@runCatching null
+                ExpressCarrierDetector.detect(shipperName.ifBlank { shipperCode }, trackingNo)
+                    ?: CarrierInfo(
+                        displayName = shipperName.ifBlank { shipperCode },
+                        kuaidi100Code = shipperCode.lowercase(),
+                        kdniaoCode = shipperCode,
+                    )
+            }
+            ExpressTrackingProvider.NONE -> null
+        }
+    }.getOrNull()
+
     private fun queryKuaidi100(
         config: ExpressTrackingConfig,
         carrier: CarrierInfo,
         trackingNo: String,
         zoneId: ZoneId,
     ): ExpressQueryResult = runCatching {
+        val phoneLast4 = config.effectivePhoneLast4
         val paramMap = linkedMapOf(
             "com" to carrier.kuaidi100Code,
             "num" to trackingNo,
         ).apply {
-            if (config.phoneLast4.isNotBlank()) put("phone", config.phoneLast4)
+            if (phoneLast4.isNotBlank()) put("phone", phoneLast4)
         }
         val paramJson = SimpleJson.stringifyObject(paramMap)
         val sign = signKuaidi100(paramJson, config.apiKey, config.customerId)
@@ -185,18 +255,43 @@ object ExpressTrackingClient {
         ExpressQueryResult(false, errorMessage = "请求失败：${error.message ?: "网络异常"}")
     }
 
-    private fun queryKdniao(
+    private fun queryKdniaoWithFallback(
         config: ExpressTrackingConfig,
         carrier: CarrierInfo,
         trackingNo: String,
         zoneId: ZoneId,
+    ): ExpressQueryResult {
+        val primaryType = config.kdniaoRequestType
+        val firstResult = queryKdniaoSingle(config, carrier, trackingNo, primaryType, zoneId)
+        if (firstResult.success) return firstResult
+
+        val err = firstResult.errorMessage.orEmpty()
+        val shouldFallback = listOf("权限", "未开通", "不支持", "接口", "RequestType", "套餐").any(err::contains)
+        if (!shouldFallback) return firstResult
+
+        val fallbackType = if (primaryType == ExpressTrackingConfig.DEFAULT_KDNIAO_REQUEST_TYPE) {
+            ExpressTrackingConfig.KDNIAO_FREE_REQUEST_TYPE
+        } else {
+            ExpressTrackingConfig.DEFAULT_KDNIAO_REQUEST_TYPE
+        }
+        val secondResult = queryKdniaoSingle(config, carrier, trackingNo, fallbackType, zoneId)
+        return if (secondResult.success) secondResult else firstResult
+    }
+
+    private fun queryKdniaoSingle(
+        config: ExpressTrackingConfig,
+        carrier: CarrierInfo,
+        trackingNo: String,
+        requestType: String,
+        zoneId: ZoneId,
     ): ExpressQueryResult = runCatching {
+        val phoneLast4 = config.effectivePhoneLast4
         val requestMap = linkedMapOf(
             "ShipperCode" to carrier.kdniaoCode,
             "LogisticCode" to trackingNo,
         ).apply {
-            if (carrier.kdniaoCode == "SF" && config.phoneLast4.isNotBlank()) {
-                put("CustomerName", config.phoneLast4)
+            if (carrier.kdniaoCode in phoneRequiredKdniaoCodes && phoneLast4.isNotBlank()) {
+                put("CustomerName", phoneLast4)
             }
         }
         val requestData = SimpleJson.stringifyObject(requestMap)
@@ -206,7 +301,7 @@ object ExpressTrackingClient {
             params = mapOf(
                 "RequestData" to requestData,
                 "EBusinessID" to config.customerId,
-                "RequestType" to "1002",
+                "RequestType" to requestType,
                 "DataSign" to dataSign,
                 "DataType" to "2",
             ),
@@ -214,6 +309,38 @@ object ExpressTrackingClient {
         parseKdniaoResponse(body, carrier.displayName, trackingNo, zoneId)
     }.getOrElse { error ->
         ExpressQueryResult(false, errorMessage = "请求失败：${error.message ?: "网络异常"}")
+    }
+
+    private fun formatKuaidi100Error(returnCode: String, rawMessage: String): String = when {
+        rawMessage.contains("phone", ignoreCase = true) || rawMessage.contains("手机") ->
+            "$rawMessage（请先设置收件手机号或后 4 位）"
+        returnCode == "501" ->
+            "$rawMessage（请核对 Customer 授权码与 API Key）"
+        returnCode == "400" ->
+            "参数错误：$rawMessage"
+        else -> rawMessage
+    }
+
+    private fun formatKdniaoError(rawReason: String): String = when {
+        rawReason.contains("手机号") || rawReason.contains("CustomerName", ignoreCase = true) ->
+            "$rawReason（请设置收件手机号或后 4 位）"
+        rawReason.contains("1002") || rawReason.contains("8001") ->
+            "$rawReason（可在 API 设置中切换 8001/1002 接口版本）"
+        else -> rawReason
+    }
+
+    private fun getText(endpoint: String): String {
+        val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8_000
+            readTimeout = 10_000
+        }
+        return try {
+            val stream = if (connection.responseCode in 200..299) connection.inputStream else connection.errorStream
+            stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+        } finally {
+            connection.disconnect()
+        }
     }
 
     private fun postForm(endpoint: String, params: Map<String, String>): String {

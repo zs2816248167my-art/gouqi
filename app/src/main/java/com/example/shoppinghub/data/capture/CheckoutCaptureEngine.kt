@@ -2,13 +2,20 @@ package com.example.shoppinghub.data.capture
 
 import com.example.shoppinghub.data.model.OrderItem
 import com.example.shoppinghub.data.model.OrderStatus
+import com.example.shoppinghub.data.model.ShipmentEvent
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.model.parseYuanToFenOrNull
+import com.example.shoppinghub.data.tracking.ExpressCarrierDetector
 import com.example.shoppinghub.data.tracking.ParcelMessageParser
 import java.security.MessageDigest
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 
 data class ScreenBounds(
@@ -45,6 +52,7 @@ data class CapturedCheckoutOrder(
     val trackingNo: String? = null,
     val pickupCode: String? = null,
     val pickupStation: String? = null,
+    val events: List<ShipmentEvent> = emptyList(),
     val imageUrl: String? = null,
     val productImageBounds: ScreenBounds? = null,
     val confidence: Int = 100,
@@ -406,9 +414,14 @@ class CheckoutCaptureEngine(
 
         val extracted = extractOrderItems(textNodes, imageNodes)
         val items = extracted.items
-        val amountFen = extractAmountFen(fullText) ?: 0L
+        val amountFen = extractAmountFen(fullText, lines) ?: 0L
         val parcel = ParcelMessageParser.parse(fullText)
-        if (items.isEmpty() && amountFen <= 0L && parcel?.trackingNo.isNullOrBlank()) {
+        val logisticsEvents = extractLogisticsEvents(lines, now)
+        val resolvedAddress = extractShippingAddress(lines)
+        val hasLogisticsSignal = !parcel?.trackingNo.isNullOrBlank() ||
+            logisticsEvents.isNotEmpty() ||
+            !resolvedAddress.isNullOrBlank()
+        if (items.isEmpty() && amountFen <= 0L && !hasLogisticsSignal) {
             return null
         }
 
@@ -416,7 +429,9 @@ class CheckoutCaptureEngine(
         lastDetailAt = now
         val resolvedTitle = items.firstOrNull()?.title ?: "${platform.label}订单 $orderNumber"
         val resolvedItems = items.ifEmpty { listOf(OrderItem(title = resolvedTitle)) }
-        val resolvedAddress = extractShippingAddress(lines)
+        val resolvedCarrier = parcel?.carrier ?: logisticsEvents.firstNotNullOfOrNull { ev ->
+            ExpressCarrierDetector.detect(ev.description, parcel?.trackingNo.orEmpty())?.displayName
+        }
         val confidence = if (items.isNotEmpty()) extracted.confidence else 60
 
         recordCommittedLocked(platform, orderNumber, null, amountFen, now)
@@ -431,10 +446,11 @@ class CheckoutCaptureEngine(
             status = status,
             createdAt = now,
             shippingAddress = resolvedAddress,
-            carrier = parcel?.carrier,
+            carrier = resolvedCarrier,
             trackingNo = parcel?.trackingNo?.takeIf { it.isNotBlank() },
             pickupCode = parcel?.pickupCode,
             pickupStation = parcel?.pickupStation,
+            events = logisticsEvents,
             productImageBounds = extracted.primaryImageBounds,
             confidence = confidence,
             dedupeKey = orderNumber,
@@ -577,24 +593,61 @@ class CheckoutCaptureEngine(
         return ratio in 0.65f..1.55f
     }
 
-    private fun extractAmountFen(text: String): Long? {
-        for (pattern in AMOUNT_PATTERNS) {
-            val match = pattern.find(text) ?: continue
-            val rawNum = match.groupValues.getOrNull(1).orEmpty()
-            val fen = parseYuanToFenOrNull(rawNum)
-            if (fen != null && fen > 0L) return fen
+    private fun extractAmountFen(text: String, lines: List<String> = emptyList()): Long? {
+        val mergedLinesText = if (lines.isNotEmpty()) mergeSplitPriceLines(lines) else text
+        val searchTexts = if (mergedLinesText != text) listOf(mergedLinesText, text) else listOf(text)
+        for (candidateText in searchTexts) {
+            for (pattern in AMOUNT_PATTERNS) {
+                val match = pattern.find(candidateText) ?: continue
+                val rawNum = match.groupValues.getOrNull(1).orEmpty()
+                val fen = parseYuanToFenOrNull(rawNum)
+                if (fen != null && fen > 0L) return fen
+            }
         }
-        val fallbackPrices = CURRENCY_PRICE_PATTERN.findAll(text)
+        val fallbackPrices = CURRENCY_PRICE_PATTERN.findAll(mergedLinesText)
             .mapNotNull { parseYuanToFenOrNull(it.groupValues[1]) }
             .filter { it in 10L..100_000_000L }
             .toList()
         if (fallbackPrices.isNotEmpty()) return fallbackPrices.maxOrNull()
 
-        val yuanPrices = YUAN_UNIT_PRICE_PATTERN.findAll(text)
+        val yuanPrices = YUAN_UNIT_PRICE_PATTERN.findAll(mergedLinesText)
             .mapNotNull { parseYuanToFenOrNull(it.groupValues[1]) }
             .filter { it in 10L..100_000_000L }
             .toList()
         return yuanPrices.maxOrNull()
+    }
+
+    /** 把电商详情页因大字体/小数点拆成多节点的金额行（如 "实付:" + "¥58" + ".81"）还原为单行 */
+    private fun mergeSplitPriceLines(lines: List<String>): String {
+        val out = mutableListOf<String>()
+        var i = 0
+        while (i < lines.size) {
+            val cur = lines[i].trim()
+            if (SPLIT_PRICE_PREFIX_LINE.matches(cur) && i + 1 < lines.size) {
+                val next1 = lines[i + 1].trim()
+                val next2 = lines.getOrNull(i + 2)?.trim().orEmpty()
+                if (SPLIT_PRICE_BODY_LINE.matches(next1)) {
+                    if (SPLIT_PRICE_FRACTION_LINE.matches(next2)) {
+                        out.add("$cur $next1$next2")
+                        i += 3
+                        continue
+                    }
+                    out.add("$cur $next1")
+                    i += 2
+                    continue
+                }
+            } else if (SPLIT_PRICE_BODY_LINE.matches(cur) && i + 1 < lines.size) {
+                val next1 = lines[i + 1].trim()
+                if (SPLIT_PRICE_FRACTION_LINE.matches(next1)) {
+                    out.add("$cur$next1")
+                    i += 2
+                    continue
+                }
+            }
+            out.add(cur)
+            i++
+        }
+        return out.joinToString("\n")
     }
 
     private fun extractTransactionId(text: String): String? =
@@ -651,7 +704,7 @@ class CheckoutCaptureEngine(
         val candidates = mutableListOf<ScoredCandidate>()
         for (i in textNodes.indices) {
             val node = textNodes[i]
-            val line = node.text
+            val line = stripLeadingProductBadges(node.text)
             if (!isLikelyProductTitle(line)) continue
 
             var variant: String? = null
@@ -679,7 +732,7 @@ class CheckoutCaptureEngine(
                     } else if (QUANTITY_PATTERN.containsMatchIn(next)) {
                         hasQuantityNear = true
                     }
-                    if (variant == null && isLikelyVariantLine(next)) {
+                    if (variant == null && isLikelyVariantLine(next, nearTitle = lookAhead <= i + 3)) {
                         variant = next
                             .removePrefix("规格：").removePrefix("规格:")
                             .removePrefix("颜色分类：").removePrefix("颜色分类:")
@@ -773,31 +826,162 @@ class CheckoutCaptureEngine(
         return true
     }
 
-    private fun isLikelyVariantLine(line: String): Boolean {
+    private fun stripLeadingProductBadges(raw: String): String =
+        raw.replace(LEADING_BADGE_PATTERN, "").trim()
+
+    private fun isLikelyVariantLine(line: String, nearTitle: Boolean = false): Boolean {
         if (line.length < 2 || line.length > 48) return false
         if (PURE_PRICE_LINE.matches(line) || PURE_QUANTITY_LINE.matches(line)) return false
+        if (line.startsWith("¥") || line.startsWith("￥")) return false
+        if (TITLE_NOISE_KEYWORDS.any { line.contains(it) }) return false
         if (line.startsWith("规格") || line.startsWith("颜色") || line.startsWith("尺码") || line.startsWith("已选")) {
             return true
         }
-        return line.contains(";") || line.contains("；")
+        if (line.contains(";") || line.contains("；")) return true
+        return nearTitle && line.length in 4..44 && SPEC_UNIT_PATTERN.containsMatchIn(line)
     }
 
     private fun extractShippingAddress(lines: List<String>): String? {
-        for (line in lines) {
-            val cleaned = line
-                .removePrefix("收货地址：").removePrefix("收货地址:")
-                .removePrefix("配送至：").removePrefix("配送至:")
-                .trim()
-            if (isLikelyAddressLine(cleaned)) return cleaned.take(96)
+        for (i in lines.indices) {
+            val raw = lines[i].trim()
+            if (INVALID_ADDRESS_KEYWORDS.any { raw.contains(it) }) continue
+            if (raw.startsWith("收货地址") || raw.startsWith("配送至")) {
+                val cleaned = raw
+                    .removePrefix("收货地址：").removePrefix("收货地址:")
+                    .removePrefix("配送至：").removePrefix("配送至:")
+                    .trim()
+                if (isLikelyAddressLine(cleaned)) return cleaned.take(120)
+                val next = lines.getOrNull(i + 1)?.trim().orEmpty()
+                val joined = listOf(cleaned, next).filter(String::isNotEmpty).joinToString(" ")
+                if (isLikelyAddressLine(joined)) return joined.take(120)
+            }
+        }
+        for (i in lines.indices) {
+            val cur = lines[i].trim()
+            if (INVALID_ADDRESS_KEYWORDS.any { cur.contains(it) }) continue
+            val phoneMatch = PHONE_PATTERN.find(cur)
+            if (phoneMatch != null) {
+                val next = lines.getOrNull(i + 1)?.trim().orEmpty()
+                    .takeUnless { line -> INVALID_ADDRESS_KEYWORDS.any(line::contains) || isNoiseAddressNeighbor(line) }
+                    .orEmpty()
+                val prev = lines.getOrNull(i - 1)?.trim().orEmpty()
+                    .takeUnless { line -> INVALID_ADDRESS_KEYWORDS.any(line::contains) || isNoiseAddressNeighbor(line) }
+                    .orEmpty()
+                val afterPhone = cur.substring(phoneMatch.range.last + 1).trim()
+                val receiverPrefix = cur.substring(0, phoneMatch.range.first).trim()
+                val receiverDisplay = listOf(receiverPrefix, phoneMatch.value).filter(String::isNotEmpty).joinToString(" ")
+
+                val combinedNext = listOf(afterPhone, next).filter(String::isNotEmpty).joinToString("")
+                if (isLikelyAddressLine(combinedNext)) {
+                    return if (receiverDisplay.isNotEmpty() && !combinedNext.contains(phoneMatch.value)) {
+                        "$combinedNext（$receiverDisplay）".take(120)
+                    } else {
+                        combinedNext.take(120)
+                    }
+                }
+                if (isLikelyAddressLine(prev)) {
+                    return if (receiverDisplay.isNotEmpty()) {
+                        "$prev（$receiverDisplay）".take(120)
+                    } else {
+                        prev.take(120)
+                    }
+                }
+            }
+            if (isLikelyAddressLine(cur) && !isNoiseAddressNeighbor(cur)) {
+                return cur.take(120)
+            }
         }
         return null
     }
 
+    private fun isNoiseAddressNeighbor(line: String): Boolean =
+        line.contains("订单号") || line.contains("订单编号") || line.contains("快件") ||
+            line.contains("快递") || line.contains("专卖店") || line.contains("旗舰店") ||
+            line.startsWith("¥") || line.startsWith("￥")
+
     private fun isLikelyAddressLine(line: String): Boolean {
-        if (line.length < 8 || line.length > 100) return false
+        if (line.length < 6 || line.length > 120) return false
+        if (INVALID_ADDRESS_KEYWORDS.any { line.contains(it) }) return false
         val hasRegionToken = ADDRESS_TOKENS.count { line.contains(it) } >= 2
         val hasExplicitPrefix = line.startsWith("收货地址") || line.startsWith("配送至")
-        return hasRegionToken || (hasExplicitPrefix && line.length >= 8)
+        val hasAdminAndMask = (line.contains("省") || line.contains("市") || line.contains("区") || line.contains("县")) &&
+            (line.contains('*') || line.any(Char::isDigit))
+        return hasRegionToken || (hasExplicitPrefix && line.length >= 6) || (hasAdminAndMask && line.length >= 7)
+    }
+
+    private fun extractLogisticsEvents(lines: List<String>, now: Instant): List<ShipmentEvent> {
+        val zone = ZoneId.systemDefault()
+        val etaHint = lines.firstNotNullOfOrNull { line ->
+            ETA_HINT_PATTERN.find(line)?.value?.trim()?.takeIf { it.length in 4..28 }
+        }
+        val events = mutableListOf<ShipmentEvent>()
+        val seenDesc = linkedSetOf<String>()
+
+        for (i in lines.indices) {
+            val line = lines[i].trim()
+            if (line.length < 6 || line.length > 180) continue
+            if (LOGISTICS_EVENT_EXCLUDE.any { line.contains(it) }) continue
+            val looksLikeTrace = LOGISTICS_TRACE_PATTERN.containsMatchIn(line) ||
+                (line.startsWith("【") && line.contains("】") && line.length >= 8)
+            if (!looksLikeTrace) continue
+
+            val cleanDesc = line.removePrefix("运输中 ").removePrefix("派送中 ").trim()
+            if (cleanDesc.length < 6 || !seenDesc.add(cleanDesc)) continue
+
+            val occurredAt = parseLogisticsTime(line, now, zone)
+                ?: lines.getOrNull(i + 1)?.let { parseLogisticsTime(it, now, zone) }
+                ?: lines.getOrNull(i - 1)?.let { parseLogisticsTime(it, now, zone) }
+                ?: now
+            val location = BRACKET_CITY_PATTERN.find(cleanDesc)?.groupValues?.getOrNull(1)?.trim()
+            val finalDesc = if (events.isEmpty() && etaHint != null && !cleanDesc.contains(etaHint)) {
+                "$cleanDesc（$etaHint）"
+            } else {
+                cleanDesc
+            }
+            events.add(ShipmentEvent(description = finalDesc, location = location, occurredAt = occurredAt))
+            if (events.size >= 10) break
+        }
+        if (events.isEmpty() && etaHint != null) {
+            events.add(ShipmentEvent(description = etaHint, occurredAt = now))
+        }
+        return events.sortedByDescending(ShipmentEvent::occurredAt)
+    }
+
+    private fun parseLogisticsTime(raw: String, now: Instant, zone: ZoneId): Instant? {
+        val text = raw.trim()
+        FULL_TRACE_TIME_PATTERN.find(text)?.let { match ->
+            val v = match.groupValues
+            return runCatching {
+                val dt = LocalDateTime.of(
+                    v[1].toInt(),
+                    v[2].toInt(),
+                    v[3].toInt(),
+                    v[4].toInt(),
+                    v[5].toInt(),
+                    v[6].ifBlank { "0" }.toInt(),
+                )
+                dt.atZone(zone).toInstant()
+            }.getOrNull()
+        }
+        REL_TRACE_TIME_PATTERN.find(text)?.let { match ->
+            val v = match.groupValues
+            return runCatching {
+                val baseDate = LocalDate.ofInstant(now, zone)
+                val date = if (v[1] == "昨天") baseDate.minusDays(1) else baseDate
+                val time = LocalTime.of(v[2].toInt(), v[3].toInt(), v[4].ifBlank { "0" }.toInt())
+                LocalDateTime.of(date, time).atZone(zone).toInstant()
+            }.getOrNull()
+        }
+        SHORT_TRACE_TIME_PATTERN.find(text)?.let { match ->
+            val v = match.groupValues
+            return runCatching {
+                val baseDate = LocalDate.ofInstant(now, zone)
+                val date = LocalDate.of(baseDate.year, v[1].toInt(), v[2].toInt())
+                val time = LocalTime.of(v[3].toInt(), v[4].toInt(), v[5].ifBlank { "0" }.toInt())
+                LocalDateTime.of(date, time).atZone(zone).toInstant()
+            }.getOrNull()
+        }
+        return null
     }
 
     private fun extractNotificationGoodsTitle(text: String): String? {
@@ -859,8 +1043,10 @@ class CheckoutCaptureEngine(
             "验证码", "退款", "失败", "撤销", "红包", "转账",
         )
         private val DETAIL_ANCHOR_KEYWORDS = listOf(
-            "订单详情", "订单编号", "订单号", "实付款", "实付金额", "应付", "商品总价",
+            "订单详情", "订单编号", "订单号", "实付款", "实付金额", "实付", "应付", "商品总价",
             "下单时间", "成交时间", "付款时间", "物流", "收货地址", "配送",
+            "中通", "顺丰", "圆通", "申通", "韵达", "极兔", "邮政", "京东物流", "德邦",
+            "快件", "派送", "发往", "收货地",
         )
         private val RECOMMENDATION_SECTION_MARKERS = listOf(
             "猜你喜欢", "为你推荐", "相似推荐", "大家都在买", "看了又看", "精选推荐", "更多好物", "发现好物",
@@ -868,11 +1054,14 @@ class CheckoutCaptureEngine(
 
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val CJK_PATTERN = Regex("[\\u4e00-\\u9fff]")
-        private val PHONE_PATTERN = Regex("1[3-9]\\d\\*{4}\\d{4}|(?<!\\d)1[3-9]\\d{9}(?!\\d)")
+        private val PHONE_PATTERN = Regex("1[3-9]\\d\\*{2,4}\\d{3,4}|(?<!\\d)1[3-9]\\d{9}(?!\\d)")
         private val AMOUNT_NUMBER = "((?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d{1,2})?)"
         private val AMOUNT_PATTERNS = listOf(
-            Regex("(?:实付款|实付金额|付款金额|合计|应付|共计|需付款|总计|支付金额|订单金额|成功付款|成功支付)\\s*[:：]?\\s*[¥￥]?\\s*$AMOUNT_NUMBER\\s*元?"),
+            Regex("(?:实付款|实付金额|实付|付款金额|合计|应付|共计|需付款|总计|支付金额|订单金额|成功付款|成功支付)\\s*[:：]?\\s*[¥￥]?\\s*$AMOUNT_NUMBER\\s*元?"),
         )
+        private val SPLIT_PRICE_PREFIX_LINE = Regex("^(?:实付款|实付金额|实付|付款金额|合计|应付|共计|需付款|总计|支付金额)\\s*[:：]?$")
+        private val SPLIT_PRICE_BODY_LINE = Regex("^[¥￥]?\\s*(?:\\d{1,3}(?:,\\d{3})+|\\d+)$")
+        private val SPLIT_PRICE_FRACTION_LINE = Regex("^\\.\\d{1,2}$")
         private val CURRENCY_PRICE_PATTERN = Regex("[¥￥]\\s*((?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d{1,2})?)")
         private val YUAN_UNIT_PRICE_PATTERN = Regex("((?:\\d{1,3}(?:,\\d{3})+|\\d+)\\.\\d{1,2})\\s*元")
         private val ORDER_ID_PATTERN = Regex("(?:订单编号|订单号|订单ID)\\s*[:：]?\\s*([A-Za-z0-9-]{8,36})")
@@ -880,30 +1069,41 @@ class CheckoutCaptureEngine(
         private val QUANTITY_PATTERN = Regex("(?:^|\\s)(?:[x×X*]\\s*(\\d{1,3})|数量\\s*[:：]?\\s*(\\d{1,3})|共\\s*(\\d{1,3})\\s*件)")
         private val PURE_PRICE_LINE = Regex("^[¥￥]?\\s*(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d{1,2})?\\s*元?$")
         private val PURE_QUANTITY_LINE = Regex("^(?:[x×X*]\\s*\\d+|共\\s*\\d+\\s*件(?:商品)?|数量\\s*[:：]?\\s*\\d+)$")
-        private val ADDRESS_TOKENS = listOf("省", "市", "区", "县", "街道", "路", "镇", "号", "栋", "单元", "室")
+        private val ADDRESS_TOKENS = listOf("省", "市", "区", "县", "街道", "路", "街", "道", "镇", "乡", "村", "号", "栋", "单元", "室", "苑", "园", "小区", "广场", "大厦")
+        private val INVALID_ADDRESS_KEYWORDS = listOf("退货地址", "寄件地址", "商家地址", "售后地址", "卖家地址", "营业执照")
+        private val LEADING_BADGE_PATTERN = Regex("^(?:百亿补贴|品牌|黑标|官方|自营|秒杀|热卖|限时|拼团|立减|\\s)+")
+        private val SPEC_UNIT_PATTERN = Regex("(?:\\d+\\s*(?:g|kg|ml|L|盒|提|包|袋|瓶|支|片|只|个|斤|两|寸|码|cm|mm)|[\\*×])", RegexOption.IGNORE_CASE)
+        private val ETA_HINT_PATTERN = Regex("(?:承诺|预计)[^\\n，。]{2,18}(?:送达|到达|内到[^\\s>›]{0,8})")
+        private val LOGISTICS_TRACE_PATTERN = Regex("(?:快件|包裹|快递|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:已签收|派送中|正在派送|已揽收|已发出)")
+        private val LOGISTICS_EVENT_EXCLUDE = listOf("若送达延迟赔付", "承诺达保障中", "超时赔付", "7天价保", "坏了包赔", "物流服务")
+        private val BRACKET_CITY_PATTERN = Regex("^【([^】]{2,24})】")
+        private val FULL_TRACE_TIME_PATTERN = Regex("(20\\d{2})[-/](\\d{1,2})[-/](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
+        private val REL_TRACE_TIME_PATTERN = Regex("(今天|昨天)\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
+        private val SHORT_TRACE_TIME_PATTERN = Regex("(?<!\\d)(\\d{1,2})[-/](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
         private val BRACKET_GOODS_PATTERN = Regex("[「【\\[《]([^」】\\]》]{2,40})[」】\\]》]")
         private val QUOTED_GOODS_PATTERN = Regex("(?:购买的|您购买的|商品)\\s*[:：]?\\s*[「【\"']?([^，。,！!\\n]{2,36})")
         private val LEADING_PUNCTUATION_PATTERN = Regex("^[,，、·.。!！?？:：;；~～\\-—]+")
         private val COLLOQUIAL_MARKETING_PATTERN = Regex("(?:哦|呀|呢|啦|吧|！)$|^[\\s\\S]*[，,][\\s\\S]*(?:一起|赶紧|快来|必赔|包赔)")
 
         private val TITLE_NOISE_PREFIXES = listOf(
-            "确认订单", "提交订单", "订单编号", "订单号", "订单状态", "实付款", "合计", "应付",
+            "确认订单", "提交订单", "订单编号", "订单号", "订单状态", "实付款", "实付", "合计", "应付",
             "共", "配送", "运费", "优惠", "支付方式", "微信支付", "支付宝", "收货人", "收货地址",
             "买家留言", "订单备注", "发票", "客服", "联系卖家", "店铺", "发起了拼单", "去拼单", "发起拼单",
         )
-        private val TITLE_NOISE_SUFFIXES = listOf("旗舰店", "专卖店", "自营店", "官方店", "小店")
+        private val TITLE_NOISE_SUFFIXES = listOf("旗舰店", "专卖店", "专营店", "自营店", "官方店", "小店")
         private val TITLE_NOISE_KEYWORDS = listOf(
             "立即支付", "去支付", "提交订单", "确认订单", "免密支付", "极速支付", "支付成功", "付款成功",
             "拼单成功", "发起了拼单", "等你一起拼", "一起拼", "去拼单", "发起拼单", "邀请好友",
             "万人评价", "人评价", "好评率", "回头客", "复购", "下单最快", "最快明天达", "最快明日达",
-            "未送达必赔", "晚发必赔", "坏果包赔", "天内热销", "已拼", "全网低价", "百亿补贴",
+            "未送达必赔", "晚发必赔", "坏果包赔", "天内热销", "已拼", "全网低价",
             "先享后付", "退货包运费", "退换无忧", "假一赔", "正品险", "官方正品", "顺丰包邮",
             "极速发货", "小时内发货", "店铺评分", "物流服务", "服务态度", "商品描述",
             "运费险", "优惠券", "立减", "满减", "包邮", "7天无理由", "极速退款",
             "先用后付", "支付宝", "微信支付", "京东支付", "多多支付", "抖音支付", "花呗", "白条",
             "查看订单", "返回首页", "再来一单", "修改地址", "默认地址", "公司", "家", "学校",
             "平台优惠", "商品总价", "实付金额", "付款方式", "创建时间", "付款时间", "成交时间",
-            "店铺优惠", "订单详情", "申请售后", "查看物流", "延长收货",
+            "店铺优惠", "订单详情", "申请售后", "查看物流", "延长收货", "7天价保", "坏了包赔",
+            "分享商品", "联系商家", "申请退款", "确认收货", "再次拼单", "商品快照",
         )
         private val TITLE_NOISE_PATTERNS = listOf(
             Regex("^\\d+(?:\\.\\d+)?万?人.*"),

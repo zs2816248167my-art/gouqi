@@ -64,8 +64,13 @@ object WebOrderPageParser {
     private val maskedPhonePattern = Regex("1\\d{2}\\*{2,4}\\d{3,4}|1[3-9]\\d{9}")
     private val avifWithFormatSuffix = Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE)
     private val plainAvifSuffix = Regex("\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE)
+    private val jdDpgWithFormatSuffix = Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.dpg(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE)
+    private val plainDpgSuffix = Regex("\\.dpg(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE)
+    private val jdQualityParamSuffix = Regex("!q\\d+(?:\\.dpg)?(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE)
     private val jdRelativeJfsPath = Regex("^(?:/)?(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE)
     private val placeholderImagePattern = Regex("^(?:done|null|undefined)$|blank\\.gif|spacer\\.gif|placeholder|loading\\.gif", RegexOption.IGNORE_CASE)
+    private val invalidAddressKeywords = listOf("退货地址", "寄件地址", "商家地址", "售后地址", "卖家地址", "发票抬头", "营业执照")
+    private val municipalityPattern = Regex("^(?:北京|上海|天津|重庆)")
 
     private val statusKeywordsForTitleFilter = listOf(
         "已退款", "退款成功", "退货退款成功", "极速退款成功", "退款完成", "退货完成", "售后完成",
@@ -274,17 +279,23 @@ object WebOrderPageParser {
         val cleaned = withHost
             .replace(avifWithFormatSuffix, ".$1")
             .replace(plainAvifSuffix, "")
+            .replace(jdDpgWithFormatSuffix, ".$1")
+            .replace(plainDpgSuffix, "")
+            .replace(jdQualityParamSuffix, "")
         return cleaned.take(512)
     }
 
     internal fun isValidShippingAddress(raw: String): Boolean {
         val text = raw.replace(Regex("\\s+"), " ").trim()
         if (text.length < 6) return false
+        if (invalidAddressKeywords.any(text::contains)) return false
         val tokenHits = addressTokens.count { text.contains(it) }
         if (tokenHits >= 2) return true
-        val hasAdminDivision = text.contains("省") || text.contains("市") || text.contains("区") || text.contains("县")
-        val hasNumberOrPhone = maskedPhonePattern.containsMatchIn(text) || text.any(Char::isDigit)
-        return hasAdminDivision && hasNumberOrPhone && text.length >= 8
+        val hasAdminDivision = text.contains("省") || text.contains("市") || text.contains("区") || text.contains("县") ||
+            municipalityPattern.containsMatchIn(text)
+        val hasNumberOrMask = maskedPhonePattern.containsMatchIn(text) || text.any(Char::isDigit) || text.contains('*')
+        if (hasAdminDivision && hasNumberOrMask && text.length >= 7) return true
+        return text.contains('*') && tokenHits >= 1 && text.length >= 8
     }
 
     private fun normalizeAmount(raw: String): String? {

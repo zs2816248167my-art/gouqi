@@ -57,6 +57,7 @@ import com.example.shoppinghub.data.model.DashboardMetrics
 import com.example.shoppinghub.data.model.PlatformBreakdown
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.model.toYuan
+import com.example.shoppinghub.data.tracking.ExpressPhoneLookup
 import com.example.shoppinghub.data.tracking.ExpressTrackingConfig
 import com.example.shoppinghub.data.tracking.ExpressTrackingProvider
 import com.example.shoppinghub.ui.components.AppleIconBadge
@@ -100,6 +101,7 @@ fun SettingsScreen(
     lastAccessibilityCapture: String,
     accessibilityCaptureCount: Int,
     trackingConfig: ExpressTrackingConfig,
+    latestSampleTrackingNo: String = "",
     bottomOverlayPadding: Dp = 16.dp,
     onImport: () -> Unit,
     onExportOrders: () -> Unit,
@@ -119,6 +121,10 @@ fun SettingsScreen(
     onCaptureFromClipboard: () -> Unit,
     onCaptureFromText: (String) -> Unit,
     onSaveTrackingConfig: (ExpressTrackingConfig) -> Unit,
+    onTestTrackingConfig: (ExpressTrackingConfig, String, String, (Boolean, String) -> Unit) -> Unit = { _, _, _, cb ->
+        cb(false, "暂不支持测试")
+    },
+    onOpenPhoneLookup: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LinearTheme.colors
@@ -634,21 +640,52 @@ fun SettingsScreen(
         val trackingAndDataPanel: @Composable (Modifier) -> Unit = { panelModifier ->
             Column(modifier = panelModifier, verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 DashboardPanel(
+                    title = "个人手机号与各大快递查件",
+                    subtitle = if (trackingConfig.userPhone.length >= 4) {
+                        "已绑定 ${ExpressPhoneLookup.maskPhone(trackingConfig.userPhone)} · 联动顺丰/中通/京东尾号校验"
+                    } else {
+                        "绑定手机号后，可一键打开十大快递公司查名下快件"
+                    },
+                ) {
+                    Text(
+                        "设置个人常用收件手机号后，可直达菜鸟裹裹、快递100、顺丰、京东物流、中通、圆通、申通、韵达、极兔、邮政官网查件页并自动预填号码提取运单。",
+                        color = colors.mutedInk,
+                        fontSize = 12.sp,
+                    )
+                    LinearButton(onClick = onOpenPhoneLookup, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            if (trackingConfig.userPhone.isNotBlank()) "打开手机号查快递工作台" else "设置手机号并查各大快递",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+
+                DashboardPanel(
                     title = "快递物流查询接口（可选）",
                     subtitle = trackingConfig.provider.label,
                 ) {
                     Text(
                         if (trackingConfig.isConfigured()) {
-                            "已配置（ID：${trackingConfig.customerId.take(6)}…），可在首页或订单详情一键刷新物流轨迹。"
+                            val extra = buildString {
+                                if (trackingConfig.provider == ExpressTrackingProvider.KDNIAO) {
+                                    append(" · 接口 ${trackingConfig.kdniaoRequestType}")
+                                }
+                                if (trackingConfig.effectivePhoneLast4.isNotBlank()) {
+                                    append(" · 尾号 ${trackingConfig.effectivePhoneLast4}")
+                                }
+                            }
+                            "已配置（ID：${trackingConfig.customerId.take(6)}…$extra）。点击首页“刷新物流进度”或订单详情“实时查件”即可按运单号拉取最新轨迹。"
                         } else {
-                            "未配置第三方 API Key 时，点击订单详情“实时查件”仍可通过内置网页直接查询运单轨迹。"
+                            "配置快递100或快递鸟企业/个人密钥后可批量按单号查轨迹（支持弹窗内一键测试连接）；未配置时点击订单详情“实时查件”仍可直接打开内置网页查单。"
                         },
                         color = colors.mutedInk,
                         fontSize = 12.sp,
                     )
                     LinearGhostButton(onClick = { showTrackingConfigDialog = true }) {
                         Text(
-                            if (trackingConfig.isConfigured()) "修改快递 API 配置" else "配置快递100 / 快递鸟 Key",
+                            if (trackingConfig.isConfigured()) "修改 / 测试快递 API 配置" else "配置快递100 / 快递鸟 Key",
                             color = colors.ink,
                             fontSize = 12.sp,
                         )
@@ -805,7 +842,9 @@ fun SettingsScreen(
     if (showTrackingConfigDialog) {
         TrackingConfigDialog(
             initial = trackingConfig,
+            defaultTestTrackingNo = latestSampleTrackingNo,
             onDismiss = { showTrackingConfigDialog = false },
+            onTest = onTestTrackingConfig,
             onSave = { updated ->
                 onSaveTrackingConfig(updated)
                 showTrackingConfigDialog = false
@@ -897,7 +936,9 @@ private fun SystemStatusTile(
 @Composable
 private fun TrackingConfigDialog(
     initial: ExpressTrackingConfig,
+    defaultTestTrackingNo: String = "",
     onDismiss: () -> Unit,
+    onTest: (ExpressTrackingConfig, String, String, (Boolean, String) -> Unit) -> Unit,
     onSave: (ExpressTrackingConfig) -> Unit,
 ) {
     val colors = LinearTheme.colors
@@ -905,7 +946,24 @@ private fun TrackingConfigDialog(
     var provider by remember { mutableStateOf(initial.provider) }
     var customerId by remember { mutableStateOf(initial.customerId) }
     var apiKey by remember { mutableStateOf(initial.apiKey) }
-    var phoneLast4 by remember { mutableStateOf(initial.phoneLast4) }
+    var phoneLast4 by remember { mutableStateOf(initial.effectivePhoneLast4) }
+    var kdniaoRequestType by remember { mutableStateOf(initial.kdniaoRequestType) }
+    var testTrackingNo by remember { mutableStateOf(defaultTestTrackingNo) }
+    var isTesting by remember { mutableStateOf(false) }
+    var testResult by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+    val buildDraftConfig = {
+        val inputDigits = phoneLast4.filter(Char::isDigit)
+        val resolvedUserPhone = if (inputDigits.length == 11) inputDigits else initial.userPhone
+        ExpressTrackingConfig(
+            provider = provider,
+            customerId = customerId,
+            apiKey = apiKey,
+            phoneLast4 = inputDigits.takeLast(4),
+            userPhone = resolvedUserPhone,
+            kdniaoRequestType = kdniaoRequestType,
+        ).sanitized()
+    }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedTextColor = colors.ink,
@@ -929,23 +987,38 @@ private fun TrackingConfigDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("选择服务商", color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Text("1. 选择服务商", color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     ExpressTrackingProvider.entries.forEach { option ->
                         LinearFilterPill(
                             label = option.label,
                             selected = provider == option,
                             accentColor = colors.accentBright,
-                            onClick = { provider = option },
+                            onClick = {
+                                provider = option
+                                testResult = null
+                            },
                         )
                     }
                 }
                 if (provider != ExpressTrackingProvider.NONE) {
+                    Text(
+                        if (provider == ExpressTrackingProvider.KUAIDI100) {
+                            "说明：在快递100开放平台控制台获取 Customer（授权码）与 Key（API 密钥）；将用于首页与详情页“按运单号实时查轨迹”。"
+                        } else {
+                            "说明：在快递鸟控制台获取 用户ID（EBusinessID）与 API Key；顺丰/中通/京东等需传入收件手机后 4 位。若 8001/1002 权限不匹配会自动切换重试。"
+                        },
+                        color = colors.mutedInk,
+                        fontSize = 11.sp,
+                    )
                     OutlinedTextField(
                         value = customerId,
-                        onValueChange = { customerId = it },
+                        onValueChange = {
+                            customerId = it
+                            testResult = null
+                        },
                         label = {
-                            Text(if (provider == ExpressTrackingProvider.KUAIDI100) "Customer 授权码" else "EBusinessID 商户ID")
+                            Text(if (provider == ExpressTrackingProvider.KUAIDI100) "Customer 授权码" else "EBusinessID 用户ID")
                         },
                         singleLine = true,
                         colors = fieldColors,
@@ -954,39 +1027,114 @@ private fun TrackingConfigDialog(
                     )
                     OutlinedTextField(
                         value = apiKey,
-                        onValueChange = { apiKey = it },
+                        onValueChange = {
+                            apiKey = it
+                            testResult = null
+                        },
                         label = {
-                            Text(if (provider == ExpressTrackingProvider.KUAIDI100) "API Key" else "AppKey")
+                            Text(if (provider == ExpressTrackingProvider.KUAIDI100) "API Key 密钥" else "AppKey 密钥")
                         },
                         singleLine = true,
                         colors = fieldColors,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (provider == ExpressTrackingProvider.KDNIAO) {
+                        Text("接口版本（RequestType）", color = colors.ink, fontWeight = FontWeight.Medium, fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            LinearFilterPill(
+                                label = "8001 全量即时查询(推荐)",
+                                selected = kdniaoRequestType == ExpressTrackingConfig.DEFAULT_KDNIAO_REQUEST_TYPE,
+                                accentColor = colors.accentBright,
+                                onClick = {
+                                    kdniaoRequestType = ExpressTrackingConfig.DEFAULT_KDNIAO_REQUEST_TYPE
+                                    testResult = null
+                                },
+                            )
+                            LinearFilterPill(
+                                label = "1002 免费基础版",
+                                selected = kdniaoRequestType == ExpressTrackingConfig.KDNIAO_FREE_REQUEST_TYPE,
+                                accentColor = colors.accentBright,
+                                onClick = {
+                                    kdniaoRequestType = ExpressTrackingConfig.KDNIAO_FREE_REQUEST_TYPE
+                                    testResult = null
+                                },
+                            )
+                        }
+                    }
                     OutlinedTextField(
                         value = phoneLast4,
-                        onValueChange = { phoneLast4 = it.take(11) },
-                        label = { Text("收件手机号或后4位（顺丰查件需要）") },
+                        onValueChange = {
+                            phoneLast4 = it.filter(Char::isDigit).take(11)
+                            testResult = null
+                        },
+                        label = { Text("收件手机号后4位（顺丰/中通/京东查件用）") },
                         singleLine = true,
                         colors = fieldColors,
                         shape = RoundedCornerShape(12.dp),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth(),
                     )
+
+                    HorizontalDivider(color = colors.divider)
+                    Text("2. 测试接口可用性", color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = testTrackingNo,
+                            onValueChange = {
+                                testTrackingNo = it
+                                testResult = null
+                            },
+                            label = { Text("输入测试运单号") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        )
+                        LinearGhostButton(
+                            enabled = !isTesting,
+                            onClick = {
+                                LinearHaptics.tick(view)
+                                isTesting = true
+                                testResult = null
+                                onTest(buildDraftConfig(), testTrackingNo, "") { ok, msg ->
+                                    isTesting = false
+                                    testResult = ok to msg
+                                }
+                            },
+                        ) {
+                            Text(
+                                if (isTesting) "测试中…" else "测试查单",
+                                color = colors.accentBright,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                    testResult?.let { (ok, msg) ->
+                        val detail = if (!ok && msg.contains("签名")) {
+                            "$msg（请检查授权码/ID 与 Key 是否填反或有误）"
+                        } else {
+                            msg
+                        }
+                        Text(
+                            text = if (ok) "测试成功 · $detail" else "测试失败 · $detail",
+                            color = if (ok) colors.mint else colors.rose,
+                            fontSize = 11.sp,
+                        )
+                    }
                 }
             }
         },
         confirmButton = {
             TextButton(onClick = {
                 LinearHaptics.confirm(view)
-                onSave(
-                    ExpressTrackingConfig(
-                        provider = provider,
-                        customerId = customerId,
-                        apiKey = apiKey,
-                        phoneLast4 = phoneLast4,
-                    ),
-                )
-            }) { Text("保存", color = colors.accentBright, fontWeight = FontWeight.SemiBold) }
+                onSave(buildDraftConfig())
+            }) { Text("保存配置", color = colors.accentBright, fontWeight = FontWeight.SemiBold) }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消", color = colors.mutedInk) }

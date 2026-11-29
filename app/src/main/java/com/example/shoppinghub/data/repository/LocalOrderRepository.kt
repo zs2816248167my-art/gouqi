@@ -12,6 +12,8 @@ import com.example.shoppinghub.data.model.Shipment
 import com.example.shoppinghub.data.model.ShipmentEvent
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.tracking.CapturedParcel
+import com.example.shoppinghub.data.tracking.ExpressCarrierDetector
+import com.example.shoppinghub.data.tracking.ParcelMessageParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,6 +37,8 @@ data class OrderDetailPatch(
     val imageUrl: String? = null,
     val pickupCode: String? = null,
     val pickupStation: String? = null,
+    val events: List<ShipmentEvent> = emptyList(),
+    val etaHint: String? = null,
 )
 
 class LocalOrderRepository internal constructor(
@@ -140,7 +144,12 @@ class LocalOrderRepository internal constructor(
                         val existingImg = prevItem?.imageUrl
                         val existingVariant = prevItem?.variant
                         val preferredImg = when {
-                            item.imageUrl?.startsWith("https://", ignoreCase = true) == true -> item.imageUrl
+                            item.imageUrl?.startsWith("https://", ignoreCase = true) == true &&
+                                !item.imageUrl.contains(".avif", ignoreCase = true) &&
+                                !item.imageUrl.contains(".dpg", ignoreCase = true) -> item.imageUrl
+                            item.imageUrl?.startsWith("https://", ignoreCase = true) == true &&
+                                (existingImg.isNullOrBlank() || existingImg.startsWith("file://", ignoreCase = true) ||
+                                    existingImg.contains(".avif", ignoreCase = true) || existingImg.contains(".dpg", ignoreCase = true)) -> item.imageUrl
                             item.imageUrl.isNullOrBlank() && !existingImg.isNullOrBlank() -> existingImg
                             else -> item.imageUrl ?: existingImg
                         }
@@ -277,7 +286,10 @@ class LocalOrderRepository internal constructor(
         true
     }
 
-    fun upsertCapturedOrder(captured: CapturedCheckoutOrder): Order = synchronized(lock) {
+    fun upsertCapturedOrder(captured: CapturedCheckoutOrder): Order =
+        upsertCapturedOrderWithMeta(captured).first
+
+    fun upsertCapturedOrderWithMeta(captured: CapturedCheckoutOrder): Pair<Order, Boolean> = synchronized(lock) {
         ensureLoadedLocked()
         val current = orders.value.associateByTo(linkedMapOf()) { it.id }
         val normalizedOrderNo = captured.orderNumber?.trim()?.takeIf(String::isNotEmpty)
@@ -318,21 +330,26 @@ class LocalOrderRepository internal constructor(
             }
         }
 
+        val isNewlyCreated = baseOrder == null
         val resolvedId = if (normalizedOrderNo != null) {
             targetId
         } else {
             baseOrder?.id ?: targetId
         }
 
+        val incomingEvents = captured.events
         val incomingShipment = if (
             !captured.trackingNo.isNullOrBlank() ||
             !captured.pickupCode.isNullOrBlank() ||
-            !captured.pickupStation.isNullOrBlank()
+            !captured.pickupStation.isNullOrBlank() ||
+            incomingEvents.isNotEmpty() ||
+            !captured.carrier.isNullOrBlank()
         ) {
             Shipment(
                 company = captured.carrier?.takeIf { it.isNotBlank() } ?: PLACEHOLDER_CARRIER,
                 trackingNo = captured.trackingNo.orEmpty(),
                 state = captured.status.label,
+                events = incomingEvents,
                 pickupCode = captured.pickupCode,
                 pickupStation = captured.pickupStation,
             )
@@ -423,7 +440,7 @@ class LocalOrderRepository internal constructor(
         val updated = current.values.sortedByDescending(Order::createdAt)
         orders.value = updated
         saveOrders(updated)
-        resultOrder
+        resultOrder to isNewlyCreated
     }
 
     fun upsertCapturedParcel(parcel: CapturedParcel): Order = synchronized(lock) {
@@ -533,7 +550,7 @@ class LocalOrderRepository internal constructor(
             .toSet()
     }
 
-    /** 返回近期缺少收货地址、运输中缺少运单号或京东缺少有效商品图的订单纯订单号列表 */
+    /** 返回近期缺少收货地址、运输中缺少运单号/轨迹或京东缺少有效商品图的订单纯订单号列表 */
     fun findOrdersMissingDetails(platform: ShoppingPlatform, limit: Int = 8): List<String> = synchronized(lock) {
         ensureLoadedLocked()
         if (limit <= 0) return@synchronized emptyList()
@@ -543,17 +560,21 @@ class LocalOrderRepository internal constructor(
             .filter { order ->
                 val missingAddress = order.shippingAddress.isNullOrBlank()
                 val missingTracking = order.status == OrderStatus.SHIPPING && order.shipment?.trackingNo.isNullOrBlank()
+                val missingShipmentEvents = order.status == OrderStatus.SHIPPING && order.shipment?.events.isNullOrEmpty()
                 val firstImg = order.items.firstOrNull()?.imageUrl
                 val missingJdImage = platform == ShoppingPlatform.JD &&
-                    (firstImg.isNullOrBlank() || firstImg.contains(".avif", ignoreCase = true))
-                missingAddress || missingTracking || missingJdImage
+                    (firstImg.isNullOrBlank() ||
+                        firstImg.contains(".avif", ignoreCase = true) ||
+                        firstImg.contains(".dpg", ignoreCase = true))
+                missingAddress || missingTracking || missingShipmentEvents || missingJdImage
             }
             .sortedWith(
                 compareBy<Order>(
                     { order ->
                         val missingAddress = order.shippingAddress.isNullOrBlank()
                         val missingTracking = order.status == OrderStatus.SHIPPING && order.shipment?.trackingNo.isNullOrBlank()
-                        if (missingAddress || missingTracking) 0 else 1
+                        val missingEvents = order.status == OrderStatus.SHIPPING && order.shipment?.events.isNullOrEmpty()
+                        if (missingAddress || missingTracking || missingEvents) 0 else 1
                     },
                 ).thenByDescending(Order::createdAt),
             )
@@ -588,19 +609,45 @@ class LocalOrderRepository internal constructor(
                 existing.shippingAddress
             }
 
-            val patchCarrier = patch.carrier?.trim()?.takeIf { it.isNotBlank() && it != PLACEHOLDER_CARRIER }
             val patchTracking = patch.trackingNo?.trim()?.takeIf { it.isNotBlank() }
+            val patchCarrier = patch.carrier?.trim()?.takeIf { it.isNotBlank() && it != PLACEHOLDER_CARRIER }
+                ?: patchTracking?.let { ExpressCarrierDetector.detect("", it)?.displayName }
+            val patchEtaHint = patch.etaHint?.trim()?.takeIf { it.isNotBlank() }
+            val rawPatchEvents = patch.events.filter { it.description.isNotBlank() }
+            val effectivePatchEvents = when {
+                rawPatchEvents.isNotEmpty() && patchEtaHint != null &&
+                    !rawPatchEvents.first().description.contains(patchEtaHint) -> {
+                    val first = rawPatchEvents.first()
+                    listOf(first.copy(description = "${first.description}（$patchEtaHint）")) + rawPatchEvents.drop(1)
+                }
+                rawPatchEvents.isNotEmpty() -> rawPatchEvents
+                patchEtaHint != null -> listOf(
+                    ShipmentEvent(description = patchEtaHint, occurredAt = Instant.now()),
+                )
+                else -> emptyList()
+            }
+            val extractedPickup = if (effectivePatchEvents.isNotEmpty()) {
+                ParcelMessageParser.extractPickupInfo(
+                    effectivePatchEvents,
+                    isDelivered = existing.status == OrderStatus.DELIVERED,
+                )
+            } else {
+                null
+            }
             val patchPickupCode = patch.pickupCode?.trim()?.takeIf { it.isNotBlank() }
+                ?: extractedPickup?.pickupCode
             val patchPickupStation = patch.pickupStation?.trim()?.takeIf { it.isNotBlank() }?.take(80)
+                ?: extractedPickup?.pickupStation
             val currentShipment = existing.shipment
             val newShipment = when {
                 currentShipment == null && (
                     patchCarrier != null || patchTracking != null ||
-                        patchPickupCode != null || patchPickupStation != null
+                        patchPickupCode != null || patchPickupStation != null || effectivePatchEvents.isNotEmpty()
                     ) -> Shipment(
                     company = patchCarrier ?: PLACEHOLDER_CARRIER,
                     trackingNo = patchTracking.orEmpty(),
                     state = existing.status.label,
+                    events = effectivePatchEvents.sortedByDescending(ShipmentEvent::occurredAt),
                     pickupCode = if (existing.status == OrderStatus.DELIVERED) null else patchPickupCode,
                     pickupStation = patchPickupStation,
                 )
@@ -613,17 +660,26 @@ class LocalOrderRepository internal constructor(
                         else -> patchPickupCode
                     }
                     val resolvedStation = selectMoreSpecificStation(currentShipment.pickupStation, patchPickupStation)
+                    val mergedEvents = if (effectivePatchEvents.isNotEmpty()) {
+                        (effectivePatchEvents + currentShipment.events)
+                            .distinctBy { it.description.trim() }
+                            .sortedByDescending(ShipmentEvent::occurredAt)
+                    } else {
+                        currentShipment.events
+                    }
                     if (
                         resolvedCarrier != currentShipment.company ||
                         resolvedTracking != currentShipment.trackingNo ||
                         resolvedPickupCode != currentShipment.pickupCode ||
-                        resolvedStation != currentShipment.pickupStation
+                        resolvedStation != currentShipment.pickupStation ||
+                        mergedEvents != currentShipment.events
                     ) {
                         currentShipment.copy(
                             company = resolvedCarrier,
                             trackingNo = resolvedTracking,
                             pickupCode = resolvedPickupCode,
                             pickupStation = resolvedStation,
+                            events = mergedEvents,
                         )
                     } else {
                         currentShipment
@@ -638,18 +694,24 @@ class LocalOrderRepository internal constructor(
                     raw.startsWith("https://", ignoreCase = true) -> raw
                     raw.startsWith("http://", ignoreCase = true) -> "https://${raw.substring(7)}"
                     raw.startsWith("//") -> "https:$raw"
+                    Regex("^(?:/)?(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE).containsMatchIn(raw) ->
+                        "https://img10.360buyimg.com/n1/${raw.removePrefix("/")}"
                     else -> null
                 }
                 withScheme
                     ?.replace(Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE), ".$1")
                     ?.replace(Regex("\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE), "")
+                    ?.replace(Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.dpg(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE), ".$1")
+                    ?.replace(Regex("\\.dpg(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE), "")
+                    ?.replace(Regex("!q\\d+(?:\\.dpg)?(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE), "")
             }
             val newItems = if (existing.items.isNotEmpty() && (patchVariant != null || patchImage != null || newTitle != existing.title)) {
                 val first = existing.items.first()
                 val canReplaceImage = patchImage != null && (
                     first.imageUrl.isNullOrBlank() ||
                         first.imageUrl.startsWith("file://", ignoreCase = true) ||
-                        first.imageUrl.contains(".avif", ignoreCase = true)
+                        first.imageUrl.contains(".avif", ignoreCase = true) ||
+                        first.imageUrl.contains(".dpg", ignoreCase = true)
                     )
                 val updatedFirst = first.copy(
                     title = if (isPlaceholderTitle && patchTitle != null) patchTitle else first.title,

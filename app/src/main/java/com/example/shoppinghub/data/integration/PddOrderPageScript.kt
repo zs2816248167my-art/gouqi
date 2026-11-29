@@ -16,24 +16,31 @@ object PddOrderPageScript {
           const cleanText = (value, limit) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, limit);
           const pickAddress = (order) => {
             const addrObj = order.addressInfo ?? order.address_info ?? order.receiveAddress ?? order.receive_address ??
+              order.shippingInfo ?? order.shipping_info ?? order.orderAddress ?? order.order_address ??
+              order.receiveAddressInfo ?? order.receive_address_info ?? order.userAddress ?? order.user_address ??
               order.consignee ?? order.receiverInfo ?? order.receiver_info ?? order;
             const rawStr = typeof addrObj === 'string' ? addrObj : '';
-            const region = rawStr || [
-              addrObj.provinceName ?? addrObj.province_name ?? addrObj.province ?? order.provinceName ?? order.province_name,
-              addrObj.cityName ?? addrObj.city_name ?? addrObj.city ?? order.cityName ?? order.city_name,
-              addrObj.districtName ?? addrObj.district_name ?? addrObj.district ?? addrObj.area ?? order.districtName ?? order.district_name,
-              addrObj.streetName ?? addrObj.street_name ?? addrObj.townName ?? addrObj.town_name ?? addrObj.town,
-              addrObj.shippingAddress ?? addrObj.shipping_address ?? addrObj.fullAddress ?? addrObj.full_address ??
-                addrObj.address ?? addrObj.detailAddress ?? addrObj.detail_address ?? addrObj.receiveAddress ?? addrObj.receive_address ??
-                order.shippingAddress ?? order.shipping_address ?? order.receiveAddress ?? order.receive_address ?? order.address,
-            ].filter(Boolean).join('');
+            const prov = addrObj.provinceName ?? addrObj.province_name ?? addrObj.province ?? order.provinceName ?? order.province_name;
+            const city = addrObj.cityName ?? addrObj.city_name ?? addrObj.city ?? order.cityName ?? order.city_name;
+            const dist = addrObj.districtName ?? addrObj.district_name ?? addrObj.district ?? addrObj.area ?? order.districtName ?? order.district_name;
+            const street = addrObj.streetName ?? addrObj.street_name ?? addrObj.townName ?? addrObj.town_name ?? addrObj.town;
+            const detail = addrObj.shippingAddress ?? addrObj.shipping_address ?? addrObj.fullAddress ?? addrObj.full_address ??
+              addrObj.addressContent ?? addrObj.address_content ?? addrObj.addressText ?? addrObj.address_text ??
+              addrObj.receiveAddress ?? addrObj.receive_address ?? addrObj.address ?? addrObj.detailAddress ?? addrObj.detail_address ??
+              order.shippingAddress ?? order.shipping_address ?? order.receiveAddress ?? order.receive_address ?? order.address;
+            const detailStr = typeof detail === 'string' ? detail.trim() : '';
+            const prefix = [prov, city, dist, street].filter(Boolean).join('');
+            const region = rawStr || (detailStr && prefix && (detailStr.startsWith(String(prov || '')) || detailStr.startsWith(String(city || '')))
+              ? detailStr
+              : [prov, city, dist, street, detailStr].filter(Boolean).join(''));
             const receiver = [
               addrObj.receiveName ?? addrObj.receive_name ?? addrObj.receiverName ?? addrObj.receiver_name ?? addrObj.name ??
                 order.receiveName ?? order.receive_name ?? order.receiverName ?? order.receiver_name,
               addrObj.mobile ?? addrObj.phone ?? addrObj.receiveMobile ?? addrObj.receive_mobile ?? addrObj.receiverMobile ?? addrObj.receiver_mobile ??
                 order.mobile ?? order.receiveMobile ?? order.receive_mobile,
             ].filter(Boolean).join(' ');
-            return cleanText(receiver ? (region ? region + '（' + receiver + '）' : receiver) : region, 120);
+            if (/退货地址|寄件地址|商家地址|售后地址|卖家地址/.test(region)) return '';
+            return cleanText(receiver && !region.includes(receiver) ? (region ? region + '（' + receiver + '）' : receiver) : region, 120);
           };
           const extractStructuredOrders = () => {
             const store = window.rawData?.ordersStore;
