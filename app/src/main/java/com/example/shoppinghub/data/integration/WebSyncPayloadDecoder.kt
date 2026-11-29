@@ -43,6 +43,7 @@ internal object WebSyncPayloadDecoder {
                     location = obj.optString("location"),
                     imageUrl = obj.optString("imageUrl"),
                     shippingAddress = obj.optString("shippingAddress"),
+                    detailUrl = obj.optString("detailUrl"),
                 )
             }.getOrNull()
         }

@@ -34,26 +34,8 @@ class OrderSyncJobService : JobService() {
         fun scheduleOrCancel(context: Context) {
             val appContext = context.applicationContext
             val scheduler = appContext.getSystemService(JobScheduler::class.java) ?: return
-            val hasConnected = PlatformSessionStore.connectedPlatforms(appContext).isNotEmpty()
-            val enabled = PlatformSessionStore.isBackgroundSyncEnabled(appContext)
-
-            if (!hasConnected || !enabled) {
-                scheduler.cancel(JOB_ID)
-                return
-            }
-
-            if (scheduler.getPendingJob(JOB_ID) != null) return
-
-            val jobInfo = JobInfo.Builder(
-                JOB_ID,
-                ComponentName(appContext, OrderSyncJobService::class.java),
-            )
-                .setPeriodic(PERIODIC_INTERVAL_MS)
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPersisted(false)
-                .build()
-
-            runCatching { scheduler.schedule(jobInfo) }
+            // 已改为进入购齐软件时触发扫描，取消系统周期性后台任务
+            scheduler.cancel(JOB_ID)
         }
     }
 }

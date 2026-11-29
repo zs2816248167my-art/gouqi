@@ -533,7 +533,7 @@ class LocalOrderRepository internal constructor(
             .toSet()
     }
 
-    /** 返回近期缺少收货地址或运输中缺少运单号的订单纯订单号列表 */
+    /** 返回近期缺少收货地址、运输中缺少运单号或京东缺少有效商品图的订单纯订单号列表 */
     fun findOrdersMissingDetails(platform: ShoppingPlatform, limit: Int = 8): List<String> = synchronized(lock) {
         ensureLoadedLocked()
         if (limit <= 0) return@synchronized emptyList()
@@ -543,9 +543,20 @@ class LocalOrderRepository internal constructor(
             .filter { order ->
                 val missingAddress = order.shippingAddress.isNullOrBlank()
                 val missingTracking = order.status == OrderStatus.SHIPPING && order.shipment?.trackingNo.isNullOrBlank()
-                missingAddress || missingTracking
+                val firstImg = order.items.firstOrNull()?.imageUrl
+                val missingJdImage = platform == ShoppingPlatform.JD &&
+                    (firstImg.isNullOrBlank() || firstImg.contains(".avif", ignoreCase = true))
+                missingAddress || missingTracking || missingJdImage
             }
-            .sortedByDescending(Order::createdAt)
+            .sortedWith(
+                compareBy<Order>(
+                    { order ->
+                        val missingAddress = order.shippingAddress.isNullOrBlank()
+                        val missingTracking = order.status == OrderStatus.SHIPPING && order.shipment?.trackingNo.isNullOrBlank()
+                        if (missingAddress || missingTracking) 0 else 1
+                    },
+                ).thenByDescending(Order::createdAt),
+            )
             .map { it.displayOrderNumber() }
             .filter { it.isNotBlank() && !it.startsWith("AUTO-") && !it.startsWith("TRACK-") && !it.startsWith("PICKUP-") }
             .distinct()
@@ -623,16 +634,23 @@ class LocalOrderRepository internal constructor(
 
             val patchVariant = patch.variant?.trim()?.takeIf { it.isNotBlank() }?.take(60)
             val patchImage = patch.imageUrl?.trim()?.let { raw ->
-                when {
+                val withScheme = when {
                     raw.startsWith("https://", ignoreCase = true) -> raw
                     raw.startsWith("http://", ignoreCase = true) -> "https://${raw.substring(7)}"
+                    raw.startsWith("//") -> "https:$raw"
                     else -> null
                 }
+                withScheme
+                    ?.replace(Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE), ".$1")
+                    ?.replace(Regex("\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE), "")
             }
             val newItems = if (existing.items.isNotEmpty() && (patchVariant != null || patchImage != null || newTitle != existing.title)) {
                 val first = existing.items.first()
-                val canReplaceImage = patchImage != null &&
-                    (first.imageUrl.isNullOrBlank() || first.imageUrl.startsWith("file://", ignoreCase = true))
+                val canReplaceImage = patchImage != null && (
+                    first.imageUrl.isNullOrBlank() ||
+                        first.imageUrl.startsWith("file://", ignoreCase = true) ||
+                        first.imageUrl.contains(".avif", ignoreCase = true)
+                    )
                 val updatedFirst = first.copy(
                     title = if (isPlaceholderTitle && patchTitle != null) patchTitle else first.title,
                     variant = if (first.variant.isNullOrBlank() && patchVariant != null) patchVariant else first.variant,

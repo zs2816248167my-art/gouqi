@@ -106,20 +106,28 @@ private object ThumbnailCache {
         val cacheDir = File(appContext.cacheDir, "product_thumbs")
         val diskFile = File(cacheDir, sha256(url))
 
-        val bytes = if (diskFile.exists() && diskFile.length() in 32..2_000_000) {
-            runCatching { diskFile.readBytes() }.getOrNull()
-        } else {
-            downloadBytes(url)?.also { downloaded ->
-                runCatching {
-                    cacheDir.mkdirs()
-                    diskFile.writeBytes(downloaded)
-                }
+        if (diskFile.exists() && diskFile.length() in 32..2_000_000) {
+            val cachedBytes = runCatching { diskFile.readBytes() }.getOrNull()
+            val cachedBitmap = cachedBytes?.let(::decodeSampledBitmap)
+            if (cachedBitmap != null) {
+                memory.put(url, cachedBitmap)
+                return cachedBitmap
             }
-        } ?: return null
-
-        return decodeSampledBitmap(bytes)?.also { bitmap ->
-            memory.put(url, bitmap)
+            // 旧版若误存了不可解码字节（如 AVIF），立即清理并按候选地址重新拉取
+            runCatching { diskFile.delete() }
         }
+
+        for (candidate in buildCandidateUrls(url)) {
+            val downloaded = downloadBytes(candidate) ?: continue
+            val bitmap = decodeSampledBitmap(downloaded) ?: continue
+            runCatching {
+                cacheDir.mkdirs()
+                diskFile.writeBytes(downloaded)
+            }
+            memory.put(url, bitmap)
+            return bitmap
+        }
+        return null
     }
 
     private fun loadVerifiedLocalFileBytes(appContext: Context, fileUrl: String): ByteArray? = runCatching {
@@ -135,11 +143,44 @@ private object ThumbnailCache {
 
     private fun normalizeUrl(raw: String): String? {
         val trimmed = raw.trim()
+        if (trimmed.isEmpty() ||
+            trimmed.equals("done", ignoreCase = true) ||
+            trimmed.equals("null", ignoreCase = true) ||
+            trimmed.equals("undefined", ignoreCase = true)
+        ) {
+            return null
+        }
         return when {
             trimmed.startsWith("//") -> "https:$trimmed"
             trimmed.startsWith("http://", ignoreCase = true) -> "https://${trimmed.substring(7)}"
             trimmed.startsWith("https://", ignoreCase = true) -> trimmed
             trimmed.startsWith("file://", ignoreCase = true) -> trimmed
+            Regex("^(?:/)?(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE).containsMatchIn(trimmed) ->
+                "https://img10.360buyimg.com/n1/${trimmed.removePrefix("/")}"
+            else -> null
+        }
+    }
+
+    private fun buildCandidateUrls(url: String): List<String> {
+        val strippedAvif = url
+            .replace(Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE), ".$1")
+            .replace(Regex("\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE), "")
+        val strippedCrop = strippedAvif.replace(Regex("![^/?#]+(?=$|[?#])"), "")
+        return listOf(strippedAvif, strippedCrop, url)
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+
+    private fun refererForUrl(urlString: String): String? {
+        val host = runCatching { URL(urlString).host.lowercase() }.getOrNull() ?: return null
+        return when {
+            host.contains("360buyimg.com") || host.contains("jd.com") -> "https://order.jd.com/"
+            host.contains("alicdn.com") || host.contains("taobao.com") || host.contains("tmall.com") ->
+                "https://buyertrade.taobao.com/"
+            host.contains("pddpic.com") || host.contains("yangkeduo.com") || host.contains("pinduoduo.com") ->
+                "https://yangkeduo.com/"
+            host.contains("byteimg.com") || host.contains("douyinpic.com") || host.contains("douyin.com") ->
+                "https://www.douyin.com/"
             else -> null
         }
     }
@@ -153,6 +194,8 @@ private object ThumbnailCache {
                 "User-Agent",
                 "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36",
             )
+            setRequestProperty("Accept", "image/jpeg,image/png,image/webp,*/*;q=0.8")
+            refererForUrl(urlString)?.let { setRequestProperty("Referer", it) }
         }
         try {
             if (connection.responseCode !in 200..299) return@runCatching null

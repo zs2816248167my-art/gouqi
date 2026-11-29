@@ -36,7 +36,7 @@ object PlatformSessionStore {
         preferences(context).edit()
             .putBoolean(connectedKey(platform), true)
             .putBoolean(needsReloginKey(platform), false)
-            .putString(lastStatusKey(platform), "已连接，后台自动同步中")
+            .putString(lastStatusKey(platform), "已连接，进入软件时自动扫描")
             .apply()
     }
 

@@ -23,11 +23,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.shoppinghub.data.integration.PlatformSessionStore
 import com.example.shoppinghub.data.model.DashboardMetrics
 import com.example.shoppinghub.data.model.Order
 import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.ui.components.BentoKpiGrid
+import com.example.shoppinghub.ui.components.DashboardTimeRangeBar
 import com.example.shoppinghub.ui.components.EmptyOrders
 import com.example.shoppinghub.ui.components.FulfillmentAndQuickControlPanel
 import com.example.shoppinghub.ui.components.LinearGhostButton
@@ -52,9 +54,11 @@ fun DashboardScreen(
     platformNeedsRelogin: Set<ShoppingPlatform> = emptySet(),
     activeSyncPlatforms: Set<ShoppingPlatform> = emptySet(),
     backgroundSyncEnabled: Boolean = true,
+    orderMaxAgeDays: Int = PlatformSessionStore.DEFAULT_ORDER_MAX_AGE_DAYS,
     bottomOverlayPadding: Dp = 16.dp,
     onPlatformSelected: (ShoppingPlatform?) -> Unit,
     onStatusSelected: (OrderStatus?) -> Unit,
+    onSelectOrderMaxAgeDays: (Int) -> Unit = {},
     onImport: () -> Unit,
     onCaptureClipboard: () -> Unit,
     onRefreshAllTracking: () -> Unit,
@@ -84,6 +88,12 @@ fun DashboardScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        item(key = "time_range_bar") {
+            DashboardTimeRangeBar(
+                selectedDays = orderMaxAgeDays,
+                onSelectDays = onSelectOrderMaxAgeDays,
+            )
+        }
         if (isExpanded) {
             item(key = "hero_kpi_row") {
                 StaggeredReveal(index = 0) {
@@ -96,6 +106,7 @@ fun DashboardScreen(
                             connectedCount = connectedPlatforms.size,
                             activeSyncPlatforms = activeSyncPlatforms,
                             backgroundSyncEnabled = backgroundSyncEnabled,
+                            orderMaxAgeDays = orderMaxAgeDays,
                             onResetFilters = {
                                 onPlatformSelected(null)
                                 onStatusSelected(null)
@@ -117,16 +128,17 @@ fun DashboardScreen(
         } else {
             item(key = "hero_banner") {
                 StaggeredReveal(index = 0) {
-                    SpendingHeroBanner(
-                        metrics = metrics,
-                        connectedCount = connectedPlatforms.size,
-                        activeSyncPlatforms = activeSyncPlatforms,
-                        backgroundSyncEnabled = backgroundSyncEnabled,
-                        onResetFilters = {
-                            onPlatformSelected(null)
-                            onStatusSelected(null)
-                        },
-                    )
+                        SpendingHeroBanner(
+                            metrics = metrics,
+                            connectedCount = connectedPlatforms.size,
+                            activeSyncPlatforms = activeSyncPlatforms,
+                            backgroundSyncEnabled = backgroundSyncEnabled,
+                            orderMaxAgeDays = orderMaxAgeDays,
+                            onResetFilters = {
+                                onPlatformSelected(null)
+                                onStatusSelected(null)
+                            },
+                        )
                 }
             }
             item(key = "bento_kpi") {

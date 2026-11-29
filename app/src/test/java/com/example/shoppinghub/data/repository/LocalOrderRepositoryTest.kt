@@ -328,4 +328,63 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
         assertEquals("3-2-108", upgraded.shipment?.pickupCode)
         assertEquals("杭州市西湖区文三路100号菜鸟驿站", upgraded.shipment?.pickupStation)
     }
+
+    @Test
+    fun findOrdersMissingDetailsIgnoresCanceledIncludesMissingJdImageAndUpgradesAvifPatch() = runBlocking {
+        val storageFile = File(tempFolder.root, "jd_img_address.json")
+        var persistedOrders = listOf(
+            Order(
+                id = "ORDER-JD-JD_CANCELED",
+                platform = ShoppingPlatform.JD,
+                title = "已取消商品",
+                items = listOf(OrderItem("已取消商品")),
+                totalAmountFen = 5000,
+                status = OrderStatus.CANCELED,
+                createdAt = Instant.parse("2026-11-29T05:00:00Z"),
+                shippingAddress = null,
+            ),
+            Order(
+                id = "ORDER-JD-JD_AVIF",
+                platform = ShoppingPlatform.JD,
+                title = "AVIF图商品",
+                items = listOf(OrderItem("AVIF图商品", imageUrl = "https://img10.360buyimg.com/n1/jfs/t1/old.jpg.avif")),
+                totalAmountFen = 6000,
+                status = OrderStatus.DELIVERED,
+                createdAt = Instant.parse("2026-11-29T04:00:00Z"),
+                shippingAddress = "北京市海淀区中关村大街1号",
+            ),
+            Order(
+                id = "ORDER-JD-JD_NO_ADDR",
+                platform = ShoppingPlatform.JD,
+                title = "缺地址商品",
+                items = listOf(OrderItem("缺地址商品", imageUrl = "https://img10.360buyimg.com/n1/jfs/t1/ok.jpg")),
+                totalAmountFen = 7000,
+                status = OrderStatus.TO_SHIP,
+                createdAt = Instant.parse("2026-11-29T03:00:00Z"),
+                shippingAddress = null,
+            ),
+        )
+        val repository = LocalOrderRepository(
+            storageFile = storageFile,
+            asyncPreload = false,
+            readOrdersOverride = { persistedOrders },
+            writeOrdersOverride = { persistedOrders = it },
+        )
+
+        val candidates = repository.findOrdersMissingDetails(ShoppingPlatform.JD, limit = 10)
+        // 忽略已取消订单；缺地址订单优先于仅需升级 AVIF 图的订单
+        assertEquals(listOf("JD_NO_ADDR", "JD_AVIF"), candidates)
+
+        repository.applyDetailPatches(
+            platform = ShoppingPlatform.JD,
+            patches = listOf(
+                OrderDetailPatch(
+                    orderNumber = "JD_AVIF",
+                    imageUrl = "https://img10.360buyimg.com/n1/jfs/t1/old.jpg.avif",
+                ),
+            ),
+        )
+        val upgraded = repository.observeOrders().first().first { it.id == "ORDER-JD-JD_AVIF" }
+        assertEquals("https://img10.360buyimg.com/n1/jfs/t1/old.jpg", upgraded.items.single().imageUrl)
+    }
 }

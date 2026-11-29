@@ -48,6 +48,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     private val interactiveLoginActive: Boolean
         get() = activeLoginTokens.isNotEmpty()
     private val lastNotificationSyncAt = mutableMapOf<ShoppingPlatform, Long>()
+    private var lastAppResumeScanAtMs = 0L
     private val oneShotCallbacks = mutableListOf<() -> Unit>()
 
     private val _state = MutableStateFlow(loadInitialState())
@@ -98,12 +99,8 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     }
 
     fun startPeriodicLoop() {
-        runOnMain {
-            if (periodicLoopActive) return@runOnMain
-            periodicLoopActive = true
-            mainHandler.removeCallbacks(periodicTickRunnable)
-            mainHandler.postDelayed(periodicTickRunnable, _state.value.syncIntervalMs)
-        }
+        // 同步策略已调整为“每次进入购齐软件时自动扫描”，不再启动后台常驻定时轮询
+        stopPeriodicLoop()
     }
 
     fun stopPeriodicLoop() {
@@ -117,7 +114,6 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         PlatformSessionStore.markConnected(appContext, platform)
         refreshFromStore()
         OrderAutoSyncService.syncServiceState(appContext)
-        startPeriodicLoop()
         if (immediateFullSync) {
             syncPlatformNow(platform, forceFull = true)
         }
@@ -144,13 +140,12 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         PlatformSessionStore.setBackgroundSyncEnabled(appContext, enabled)
         _state.update { it.copy(backgroundSyncEnabled = enabled) }
         runOnMain {
+            stopPeriodicLoop()
             if (!enabled) {
-                stopPeriodicLoop()
                 pauseAllWorkersLocked()
                 _state.update { it.copy(activePlatforms = emptySet()) }
-            } else if (_state.value.connectedPlatforms.isNotEmpty()) {
-                startPeriodicLoop()
-                triggerDueSyncs(forceImmediate = false)
+            } else if (_state.value.connectedPlatforms.isNotEmpty() && !interactiveLoginActive) {
+                syncAllConnectedNow(forceFull = false, prioritize = false)
             }
         }
         OrderAutoSyncService.syncServiceState(appContext)
@@ -160,21 +155,18 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         PlatformSessionStore.setSyncIntervalMs(appContext, intervalMs)
         val saved = PlatformSessionStore.syncIntervalMs(appContext)
         _state.update { it.copy(syncIntervalMs = saved) }
-        runOnMain {
-            if (periodicLoopActive) {
-                mainHandler.removeCallbacks(periodicTickRunnable)
-                mainHandler.postDelayed(periodicTickRunnable, saved)
-            }
-        }
     }
 
     fun onAppResumed() {
         refreshFromStore()
+        OrderAutoSyncService.syncServiceState(appContext)
         val snapshot = _state.value
-        if (snapshot.connectedPlatforms.isNotEmpty() && snapshot.backgroundSyncEnabled) {
-            OrderAutoSyncService.syncServiceState(appContext)
-            startPeriodicLoop()
-            triggerDueSyncs(forceImmediate = false)
+        if (snapshot.connectedPlatforms.isNotEmpty() && snapshot.backgroundSyncEnabled && !interactiveLoginActive) {
+            val now = System.currentTimeMillis()
+            if (now - lastAppResumeScanAtMs >= APP_RESUME_SCAN_DEBOUNCE_MS) {
+                lastAppResumeScanAtMs = now
+                syncAllConnectedNow(forceFull = false, prioritize = false)
+            }
         }
     }
 
@@ -194,7 +186,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         }
     }
 
-    fun syncAllConnectedNow(forceFull: Boolean = false) {
+    fun syncAllConnectedNow(forceFull: Boolean = false, prioritize: Boolean = true) {
         runOnMain {
             if (interactiveLoginActive) return@runOnMain
             val connected = PlatformSessionStore.connectedPlatforms(appContext)
@@ -212,7 +204,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                     )
                     platform to mode
                 }
-            launchParallelBatch(targets)
+            launchParallelBatch(targets, prioritize = prioritize)
         }
     }
 
@@ -259,18 +251,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     }
 
     fun onOrderNotificationCaptured(platform: ShoppingPlatform) {
-        runOnMain {
-            if (interactiveLoginActive) return@runOnMain
-            if (!PlatformSessionStore.isBackgroundSyncEnabled(appContext)) return@runOnMain
-            if (!PlatformSessionStore.isConnected(appContext, platform)) return@runOnMain
-            if (PlatformSessionStore.needsRelogin(appContext, platform)) return@runOnMain
-
-            val now = System.currentTimeMillis()
-            val lastTrigger = lastNotificationSyncAt[platform] ?: 0L
-            if (now - lastTrigger < SyncPolicy.NOTIFICATION_SYNC_DEBOUNCE_MS) return@runOnMain
-            lastNotificationSyncAt[platform] = now
-            syncPlatformNow(platform, forceFull = false)
-        }
+        // 同步策略已改为每次进入购齐软件时扫描同步，不在后台监听通知时拉起无头 WebView 扫描
     }
 
     fun runOneShotBackgroundSync(onComplete: () -> Unit) {
@@ -309,14 +290,17 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         }
     }
 
-    private fun launchParallelBatch(targets: List<Pair<ShoppingPlatform, SyncMode>>) {
+    private fun launchParallelBatch(
+        targets: List<Pair<ShoppingPlatform, SyncMode>>,
+        prioritize: Boolean = false,
+    ) {
         if (targets.isEmpty()) return
         val hasTaobao = targets.any { it.first == ShoppingPlatform.TAOBAO } ||
             ShoppingPlatform.TAOBAO in _state.value.activePlatforms
         targets.forEach { (platform, mode) ->
             // 淘宝与天猫共用 buyertrade.taobao.com，若同时发起同步，天猫轻微错峰 1.8 秒避免风控并发拦截
             val delayMs = if (platform == ShoppingPlatform.TMALL && hasTaobao) ALIBABA_STAGGER_DELAY_MS else 0L
-            launchWorkerSync(platform, mode, prioritize = false, delayMs = delayMs)
+            launchWorkerSync(platform, mode, prioritize = prioritize, delayMs = delayMs)
         }
     }
 
@@ -326,6 +310,9 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         prioritize: Boolean,
         delayMs: Long,
     ) {
+        if (!prioritize && (syncWorkers[platform]?.isBusy() == true || platform in pendingStaggerRunnables)) {
+            return
+        }
         cancelStagger(platform)
         _state.update { it.copy(activePlatforms = it.activePlatforms + platform) }
         if (delayMs <= 0L) {
@@ -366,7 +353,6 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
             repository = repository,
             onStatusChanged = { target, status ->
                 updatePlatformStatus(target, status)
-                _state.update { it.copy(activePlatforms = it.activePlatforms + target) }
             },
             onAuthExpired = { target ->
                 _state.update { current ->
@@ -433,7 +419,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                 platform !in connected -> "未连接"
                 platform in needsRelogin -> "登录态已过期，请重新登录一次"
                 else -> PlatformSessionStore.lastStatus(appContext, platform)
-                    .ifBlank { "已连接，后台自动同步中" }
+                    .ifBlank { "已连接，进入软件时自动扫描" }
             }
         }
         val lastSync = ShoppingPlatform.entries.associateWith { platform ->
@@ -469,6 +455,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     companion object {
         private const val ONE_SHOT_TIMEOUT_MS = 65_000L
         private const val ALIBABA_STAGGER_DELAY_MS = 1_800L
+        private const val APP_RESUME_SCAN_DEBOUNCE_MS = 10_000L
 
         @Volatile
         private var instance: BackgroundOrderSyncManager? = null

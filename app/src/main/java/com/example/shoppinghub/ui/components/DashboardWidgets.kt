@@ -22,6 +22,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +37,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -75,6 +77,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.shoppinghub.data.integration.PlatformSessionStore
 import com.example.shoppinghub.data.model.DashboardMetrics
 import com.example.shoppinghub.data.model.Order
 import com.example.shoppinghub.data.model.OrderStatus
@@ -123,6 +126,64 @@ fun DashboardPanel(
     }
 }
 
+private fun orderAgeRangeLabel(days: Int): String = when (days) {
+    7 -> "近 7 天"
+    30 -> "近 30 天"
+    90 -> "近 3 个月"
+    180 -> "近半年"
+    365 -> "近 1 年"
+    0 -> "全部时间"
+    else -> "近 $days 天"
+}
+
+/** 主页概览时间窗口快捷切换条，支持近7天至全部时间并持久化同步到设置。 */
+@Composable
+fun DashboardTimeRangeBar(
+    selectedDays: Int,
+    onSelectDays: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LinearTheme.colors
+    val options = remember {
+        listOf(
+            7 to "近7天",
+            30 to "近30天",
+            90 to "近3个月",
+            180 to "近半年",
+            365 to "近1年",
+            0 to "全部",
+        )
+    }
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "查看范围",
+            color = colors.mutedInk,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            options.forEach { (days, label) ->
+                LinearFilterPill(
+                    label = label,
+                    selected = selectedDays == days,
+                    accentColor = colors.accentBright,
+                    onClick = { onSelectDays(days) },
+                )
+            }
+        }
+    }
+}
+
 /** Apple Wallet 质感 × Linear 流光消费驾驶舱卡片，含点阵网格、斜向镜面高光与大小字号分离金额。 */
 @Composable
 fun SpendingHeroBanner(
@@ -130,6 +191,7 @@ fun SpendingHeroBanner(
     connectedCount: Int,
     activeSyncPlatforms: Set<ShoppingPlatform>,
     backgroundSyncEnabled: Boolean,
+    orderMaxAgeDays: Int = PlatformSessionStore.DEFAULT_ORDER_MAX_AGE_DAYS,
     onResetFilters: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -239,16 +301,22 @@ fun SpendingHeroBanner(
             }
 
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(15.dp)) {
+                val rangeLabel = orderAgeRangeLabel(orderMaxAgeDays)
+                val subtitleText = if (orderMaxAgeDays == 30 || orderMaxAgeDays == 7) {
+                    "共 ${metrics.totalCount} 笔有效订单"
+                } else {
+                    "近 30 天 ${metrics.recent30DaysCount} 笔 · 共 ${metrics.totalCount} 笔"
+                }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            "近 30 天消费概览",
+                            "${rangeLabel}消费概览",
                             color = Color(0xFFD6DCFF),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                         )
                         Text(
-                            "${metrics.recent30DaysCount} 笔近月订单 · 共 ${metrics.totalCount} 笔",
+                            subtitleText,
                             color = Color(0xFF94A3B8),
                             fontSize = 11.sp,
                             style = TabularNumberStyle,
@@ -303,7 +371,7 @@ fun SpendingHeroBanner(
                     )
                     Spacer(Modifier.width(4.dp))
                     AnimatedSplitCurrencyText(
-                        amountFen = metrics.recent30DaysAmountFen,
+                        amountFen = metrics.totalAmountFen,
                         color = Color.White,
                         integerFontSize = 38.sp,
                         fractionFontSize = 22.sp,
@@ -320,8 +388,8 @@ fun SpendingHeroBanner(
                         modifier = Modifier.weight(1f),
                     )
                     HeroMiniStat(
-                        label = "累计消费",
-                        amountFen = metrics.totalAmountFen,
+                        label = "近 30 天",
+                        amountFen = metrics.recent30DaysAmountFen,
                         modifier = Modifier.weight(1f),
                     )
                     HeroMiniStat(
@@ -990,8 +1058,8 @@ fun FulfillmentAndQuickControlPanel(
                     "正在并行同步 ${activeSyncPlatforms.joinToString("、") { it.label }}…"
                 activeSyncPlatforms.size == 1 ->
                     "正在同步 ${activeSyncPlatforms.first().label} 订单…"
-                !backgroundSyncEnabled -> "后台自动同步已暂停 · 已连 ${connectedPlatforms.size} 个平台"
-                else -> "后台实时同步运行中 · 已连 ${connectedPlatforms.size} 个平台"
+                !backgroundSyncEnabled -> "进店自动扫描已暂停 · 可手动点击同步"
+                else -> "进入应用自动扫描 · 已连 ${connectedPlatforms.size} 个平台"
             }
             val syncTint = if (isSyncing) colors.blue else if (backgroundSyncEnabled) colors.mint else colors.mutedInk
 

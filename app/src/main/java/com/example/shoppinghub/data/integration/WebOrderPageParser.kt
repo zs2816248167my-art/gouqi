@@ -24,6 +24,7 @@ data class StructuredWebOrder(
     val location: String = "",
     val imageUrl: String = "",
     val shippingAddress: String = "",
+    val detailUrl: String = "",
 )
 
 data class WebOrderParseResult(
@@ -56,7 +57,15 @@ object WebOrderPageParser {
     private val pureQuantityLinePattern = Regex("^(?:[x×X*]\\s*\\d+|共\\s*\\d+\\s*件(?:商品)?|数量\\s*[:：]?\\s*\\d+)$")
     private val purePriceLinePattern = Regex("^[¥￥]?\\s*(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d{1,2})?\\s*元?$")
     private val cjkPattern = Regex("[\\u4e00-\\u9fff]")
-    private val addressTokens = listOf("省", "市", "区", "县", "街道", "路", "镇", "号", "栋", "单元", "室")
+    private val addressTokens = listOf(
+        "省", "市", "区", "县", "镇", "乡", "村", "路", "街", "道", "巷", "弄",
+        "号", "栋", "楼", "单元", "室", "园", "苑", "小区", "广场", "大厦", "座", "层",
+    )
+    private val maskedPhonePattern = Regex("1\\d{2}\\*{2,4}\\d{3,4}|1[3-9]\\d{9}")
+    private val avifWithFormatSuffix = Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE)
+    private val plainAvifSuffix = Regex("\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE)
+    private val jdRelativeJfsPath = Regex("^(?:/)?(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE)
+    private val placeholderImagePattern = Regex("^(?:done|null|undefined)$|blank\\.gif|spacer\\.gif|placeholder|loading\\.gif", RegexOption.IGNORE_CASE)
 
     private val statusKeywordsForTitleFilter = listOf(
         "已退款", "退款成功", "退货退款成功", "极速退款成功", "退款完成", "退货完成", "售后完成",
@@ -166,7 +175,8 @@ object WebOrderPageParser {
             val event = order.event.replace(Regex("\\s+"), " ").trim().take(120)
             val location = order.location.trim().take(40)
             val imageUrl = normalizeImageUrl(order.imageUrl)
-            val shippingAddress = order.shippingAddress.replace(Regex("\\s+"), " ").trim().take(120)
+            val rawAddress = order.shippingAddress.replace(Regex("\\s+"), " ").trim().take(120)
+            val shippingAddress = if (isValidShippingAddress(rawAddress)) rawAddress else ""
 
             rows[orderId] = listOf(
                 platform.name,
@@ -216,7 +226,8 @@ object WebOrderPageParser {
                 .firstNotNullOfOrNull { explicitImagePattern.find(it)?.groupValues?.getOrNull(1) }
                 ?.let(::normalizeImageUrl)
                 .orEmpty()
-            val shippingAddress = extractDomShippingAddress(block, orderId, trackingNo)
+            val rawDomAddress = extractDomShippingAddress(block, orderId, trackingNo)
+            val shippingAddress = if (isValidShippingAddress(rawDomAddress)) rawDomAddress else ""
             val quantity = extractDomQuantity(block)
 
             rows[orderId] = listOf(
@@ -244,16 +255,36 @@ object WebOrderPageParser {
         return WebOrderParseResult(csv, rows.size, skipped, previews.take(5))
     }
 
-    private fun normalizeImageUrl(raw: String): String {
+    internal fun normalizeImageUrl(raw: String): String {
         val trimmed = raw.trim()
-        if (trimmed.isEmpty() || trimmed.startsWith("data:", ignoreCase = true)) return ""
-        val normalized = when {
+        if (trimmed.isEmpty() ||
+            trimmed.startsWith("data:", ignoreCase = true) ||
+            placeholderImagePattern.containsMatchIn(trimmed)
+        ) {
+            return ""
+        }
+        val withHost = when {
             trimmed.startsWith("//") -> "https:$trimmed"
             trimmed.startsWith("http://", ignoreCase = true) -> "https://${trimmed.substring(7)}"
             trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            jdRelativeJfsPath.containsMatchIn(trimmed) ->
+                "https://img10.360buyimg.com/n1/${trimmed.removePrefix("/")}"
             else -> return ""
         }
-        return normalized.take(512)
+        val cleaned = withHost
+            .replace(avifWithFormatSuffix, ".$1")
+            .replace(plainAvifSuffix, "")
+        return cleaned.take(512)
+    }
+
+    internal fun isValidShippingAddress(raw: String): Boolean {
+        val text = raw.replace(Regex("\\s+"), " ").trim()
+        if (text.length < 6) return false
+        val tokenHits = addressTokens.count { text.contains(it) }
+        if (tokenHits >= 2) return true
+        val hasAdminDivision = text.contains("省") || text.contains("市") || text.contains("区") || text.contains("县")
+        val hasNumberOrPhone = maskedPhonePattern.containsMatchIn(text) || text.any(Char::isDigit)
+        return hasAdminDivision && hasNumberOrPhone && text.length >= 8
     }
 
     private fun normalizeAmount(raw: String): String? {

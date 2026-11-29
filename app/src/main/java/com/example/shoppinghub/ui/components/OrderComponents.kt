@@ -140,18 +140,20 @@ fun StatusFilterRow(
             accentColor = colors.accentBright,
             onClick = { onSelected(null) },
         )
-        OrderStatus.entries.forEach { status ->
-            val accent = statusColor(status, colors)
-            LinearFilterPill(
-                label = status.label,
-                selected = selectedStatus == status,
-                accentColor = accent,
-                leadingContent = {
-                    LinearStatusIcon(status = status, color = accent, size = 12.dp)
-                },
-                onClick = { onSelected(if (selectedStatus == status) null else status) },
-            )
-        }
+        OrderStatus.entries
+            .filterNot { it == OrderStatus.CANCELED }
+            .forEach { status ->
+                val accent = statusColor(status, colors)
+                LinearFilterPill(
+                    label = status.label,
+                    selected = selectedStatus == status,
+                    accentColor = accent,
+                    leadingContent = {
+                        LinearStatusIcon(status = status, color = accent, size = 12.dp)
+                    },
+                    onClick = { onSelected(if (selectedStatus == status) null else status) },
+                )
+            }
     }
 }
 

@@ -162,5 +162,17 @@ class OrderAnalyticsTest {
 
         val windowed = OrderAnalytics.applyDisplayWindow(orders, maxAgeDays = 7, maxCount = 2, now = now)
         assertEquals(listOf("ORDER-PDD-5005", "ORDER-JD-1001"), windowed.map { it.id })
+
+        // 默认隐藏已取消订单；显式传 includeCanceled = true 时保留
+        val defaultVisible = OrderAnalytics.applyDisplayWindow(orders, maxAgeDays = 0, maxCount = 0, now = now)
+        assertEquals(false, defaultVisible.any { it.id == "ORDER-JD-6006" })
+        val withCanceled = OrderAnalytics.applyDisplayWindow(
+            orders = orders,
+            maxAgeDays = 0,
+            maxCount = 0,
+            now = now,
+            includeCanceled = true,
+        )
+        assertEquals(true, withCanceled.any { it.id == "ORDER-JD-6006" })
     }
 }

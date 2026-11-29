@@ -271,4 +271,46 @@ x2
         assertEquals("移动端 H5 无线鼠标", order.title)
         assertEquals(Instant.parse("2026-11-28T08:00:00Z"), order.createdAt)
     }
+
+    @Test
+    fun normalizesJdRelativeAndAvifImagesAndFiltersInvalidShortAddress() {
+        val structured = listOf(
+            StructuredWebOrder(
+                orderId = "JD20261129001",
+                title = "京东测试商品A",
+                amount = "¥59.00",
+                status = "待收货",
+                createdAt = "2026-11-29 10:00:00",
+                imageUrl = "jfs/t1/123/456/789.jpg.avif",
+                shippingAddress = "张三",
+            ),
+            StructuredWebOrder(
+                orderId = "JD20261129002",
+                title = "京东测试商品B",
+                amount = "¥89.00",
+                status = "待发货",
+                createdAt = "2026-11-29 09:00:00",
+                imageUrl = "https://img12.360buyimg.com/n1/s120x120_jfs/t1/test.png!cc_100x100.avif",
+                shippingAddress = "北京市海淀区中关村大街1号（张三）",
+            ),
+            StructuredWebOrder(
+                orderId = "JD20261129003",
+                title = "京东测试商品C",
+                amount = "¥19.00",
+                status = "已完成",
+                createdAt = "2026-11-29 08:00:00",
+                imageUrl = "done",
+                shippingAddress = "",
+            ),
+        )
+
+        val result = WebOrderPageParser.parseCombined(ShoppingPlatform.JD, structured, emptyList(), zone)
+        assertEquals(3, result.parsedCount)
+        val orders = OrderCsvImporter.parse(result.csv, zone).orders
+        assertEquals("https://img10.360buyimg.com/n1/jfs/t1/123/456/789.jpg", orders[0].items.single().imageUrl)
+        assertEquals(null, orders[0].shippingAddress)
+        assertEquals("https://img12.360buyimg.com/n1/s120x120_jfs/t1/test.png", orders[1].items.single().imageUrl)
+        assertEquals("北京市海淀区中关村大街1号（张三）", orders[1].shippingAddress)
+        assertEquals(null, orders[2].items.single().imageUrl)
+    }
 }

@@ -42,8 +42,10 @@ object OrderAnalytics {
         maxAgeDays: Int,
         maxCount: Int,
         now: Instant = Instant.now(),
+        includeCanceled: Boolean = false,
     ): List<Order> {
-        val sorted = orders.sortedByDescending(Order::createdAt)
+        val base = if (includeCanceled) orders else orders.filterNot { it.status == OrderStatus.CANCELED }
+        val sorted = base.sortedByDescending(Order::createdAt)
         val timeFiltered = if (maxAgeDays > 0) {
             val cutoff = now.minus(maxAgeDays.toLong(), ChronoUnit.DAYS)
             sorted.filter { !it.createdAt.isBefore(cutoff) }

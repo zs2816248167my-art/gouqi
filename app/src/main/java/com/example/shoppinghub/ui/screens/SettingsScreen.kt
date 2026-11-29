@@ -346,7 +346,7 @@ fun SettingsScreen(
         val syncMatrixPanel: @Composable (Modifier) -> Unit = { panelModifier ->
             DashboardPanel(
                 title = "网页登录同步历史订单",
-                subtitle = "多平台并行同步 · 登录电商网页版自动同步订单与物流",
+                subtitle = "进入应用自动扫描 · 打开购齐时并行扫描已连接平台订单与物流",
                 action = {
                     Switch(
                         checked = backgroundSyncEnabled,
@@ -359,14 +359,6 @@ fun SettingsScreen(
                 },
                 modifier = panelModifier,
             ) {
-                // Apple 液态玻璃分段滑块控制同步频率
-                AppleSegmentedControl(
-                    items = PlatformSessionStore.SUPPORTED_INTERVALS_MS,
-                    selectedItem = syncIntervalMs,
-                    labelProvider = { interval -> "${(interval / 60_000L).toInt()}分钟" },
-                    onSelect = onSelectSyncInterval,
-                    enabled = backgroundSyncEnabled,
-                )
                 if (connectedPlatforms.isNotEmpty()) {
                     LinearGhostButton(
                         onClick = onSyncAllNow,
@@ -404,7 +396,7 @@ fun SettingsScreen(
                         val realCount = realStats?.orderCount ?: 0
                         val realAmountFen = realStats?.totalAmountFen ?: 0L
                         val statusText = platformSyncStatuses[platform]
-                            ?: if (connected) "已连接，后台自动同步中" else "未连接"
+                            ?: if (connected) "已连接，进入软件时自动扫描" else "未连接"
                         val statusColor = when {
                             needsRelogin -> colors.amber
                             isSyncing -> colors.blue

@@ -184,7 +184,7 @@ class PlatformWebActivity : ComponentActivity() {
             text = when {
                 inspectOnly -> "正在加载物流查询页面…"
                 platform == ShoppingPlatform.PDD -> "当前为网页浏览器模式（避免挤掉手机端拼多多），可登录或导入浏览器 Cookie…"
-                else -> "请完成${platform.label}登录，登录后将自动开启后台实时同步…"
+                else -> "请完成${platform.label}登录，登录后每次进入购齐将自动扫描同步…"
             }
             textSize = 12f
             setTextColor(mutedColor)
@@ -508,9 +508,9 @@ class PlatformWebActivity : ComponentActivity() {
             },
         )
         val message = if (immediateCount > 0) {
-            "${platform.label}已连接（先导入 $immediateCount 笔），后台正在自动实时同步"
+            "${platform.label}已连接（先导入 $immediateCount 笔），进入软件时将自动扫描同步"
         } else {
-            "${platform.label}已连接，后台正在自动实时同步订单"
+            "${platform.label}已连接，每次进入软件将自动扫描同步订单"
         }
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
         finish()

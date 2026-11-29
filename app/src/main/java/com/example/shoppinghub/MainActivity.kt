@@ -225,7 +225,7 @@ private fun ShoppingHubApp(
         if (connectedPlatform != null) {
             viewModel.markPlatformConnected(connectedPlatform)
             scope.launch {
-                snackbarHostState.showSnackbar("${connectedPlatform.label}已连接，后台正在实时自动同步")
+                snackbarHostState.showSnackbar("${connectedPlatform.label}已连接，正在扫描最新订单并开启进入应用自动同步")
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 !requestedNotificationPerm &&
@@ -318,11 +318,11 @@ private fun ShoppingHubApp(
         uiState.platformNeedsRelogin.isNotEmpty() -> "${uiState.platformNeedsRelogin.size} 个平台需重新登录"
         uiState.metrics.pendingPickupCount > 0 -> "${uiState.metrics.pendingPickupCount} 个驿站包裹待取"
         uiState.connectedPlatforms.isNotEmpty() && uiState.backgroundSyncEnabled && instantCaptureActive ->
-            "自动导入与实时同步运行中"
+            "自动导入与进店扫描已开启"
         uiState.connectedPlatforms.isNotEmpty() && uiState.backgroundSyncEnabled ->
-            "实时同步运行中（${uiState.connectedPlatforms.size} 平台）"
+            "进入应用自动扫描（${uiState.connectedPlatforms.size} 平台）"
         instantCaptureActive -> "下单自动导入已开启"
-        uiState.connectedPlatforms.isNotEmpty() -> "后台同步已暂停"
+        uiState.connectedPlatforms.isNotEmpty() -> "进店自动扫描已暂停"
         else -> "多平台订单与物流聚合"
     }
 
@@ -432,9 +432,11 @@ private fun ShoppingHubApp(
                                 platformNeedsRelogin = uiState.platformNeedsRelogin,
                                 activeSyncPlatforms = uiState.activeSyncPlatforms,
                                 backgroundSyncEnabled = uiState.backgroundSyncEnabled,
+                                orderMaxAgeDays = uiState.orderMaxAgeDays,
                                 bottomOverlayPadding = bottomOverlayPadding,
                                 onPlatformSelected = viewModel::setDashboardPlatform,
                                 onStatusSelected = viewModel::setDashboardStatus,
+                                onSelectOrderMaxAgeDays = viewModel::setOrderMaxAgeDays,
                                 onImport = { importPicker.launch(CSV_MIME_TYPES) },
                                 onCaptureClipboard = captureFromClipboardAction,
                                 onRefreshAllTracking = {

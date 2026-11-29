@@ -23,6 +23,7 @@ import com.example.shoppinghub.data.integration.WebOrderPageParser
 import com.example.shoppinghub.data.integration.WebOrderScanAccumulator
 import com.example.shoppinghub.data.integration.WebSyncPayloadDecoder
 import com.example.shoppinghub.data.model.Order
+import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.repository.LocalOrderRepository
 import com.example.shoppinghub.data.repository.OrderDetailPatch
@@ -83,6 +84,7 @@ class PlatformAutoSyncWebView(
     private var autoNavAttempts = 0
     private var lastAutoNavAtMs = 0L
     private var emptyPageChecks = 0
+    private var progressWaitTicks = 0
     private var genericScanTicks = 0
     private var pddPaginationSteps = 0
 
@@ -93,6 +95,7 @@ class PlatformAutoSyncWebView(
 
     private val preferredStructuredOrderIds = mutableSetOf<String>()
     private val structuredOrdersById = linkedMapOf<String, StructuredWebOrder>()
+    private val detailUrlsByOrderId = ConcurrentHashMap<String, String>()
     private val flushedGenericHashes = mutableMapOf<String, Int>()
     private val flushedPddHashes = mutableMapOf<String, Int>()
     private val liveImportedOrderIds = ConcurrentHashMap.newKeySet<String>()
@@ -118,7 +121,8 @@ class PlatformAutoSyncWebView(
                 mainFrameLoadFailed = false
                 if (!syncEnabled || !isSyncing || url == "about:blank") return
                 if (detailNavActive) {
-                    cancelDetailNavPollsOnly()
+                    // 仅清理轮询定时器，保留 detailNavStepTimeoutRunnable 以防慢加载或风控页面无限卡死
+                    cancelDetailNavPollOnly()
                     view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
                     return
                 }
@@ -210,6 +214,7 @@ class PlatformAutoSyncWebView(
         autoNavAttempts = 0
         lastAutoNavAtMs = 0L
         consecutiveAuthFailures = 0
+        progressWaitTicks = 0
         resetDetailNavState()
         loadPlatformOrderPage()
     }
@@ -276,12 +281,12 @@ class PlatformAutoSyncWebView(
         handler.removeCallbacks(scanRunnable)
 
         val importedCount = liveImportedOrderIds.size
+        PlatformSessionStore.recordSync(context, platform, System.currentTimeMillis())
         if (importedCount > 0) {
-            PlatformSessionStore.recordSync(context, platform, System.currentTimeMillis())
-            onStatusChanged(platform, "已同步 $importedCount 笔最新${platform.label}订单")
+            onStatusChanged(platform, "已扫描更新 $importedCount 笔${platform.label}订单")
             onSyncFinished(platform, true)
         } else {
-            onStatusChanged(platform, "${platform.label}同步超时，稍后将自动重试")
+            onStatusChanged(platform, "${platform.label}扫描超时，下次进入将重试")
             onSyncFinished(platform, false)
         }
         transitionToIdle()
@@ -337,21 +342,24 @@ class PlatformAutoSyncWebView(
         discoveredOrderIds.clear()
         unimportableOrderCount = 0
         emptyPageChecks = 0
+        progressWaitTicks = 0
         genericScanTicks = 0
         pddPaginationSteps = 0
         evaluationPending = false
         scanCycleActive = true
-        onStatusChanged(platform, "正在同步${platform.label}订单…")
+        onStatusChanged(platform, "正在扫描${platform.label}订单…")
         handler.removeCallbacks(scanRunnable)
         handler.postDelayed(scanRunnable, INITIAL_SCAN_DELAY_MS)
     }
 
     private fun scanCurrentPlatform() {
         if (!syncEnabled || !isSyncing || !scanCycleActive || evaluationPending) return
-        if (progress < 100) {
+        if (progress < 100 && progressWaitTicks < MAX_PROGRESS_WAIT_TICKS) {
+            progressWaitTicks++
             scheduleScan(PAGE_POLL_DELAY_MS)
             return
         }
+        progressWaitTicks = 0
 
         val scanGeneration = generation
         evaluationPending = true
@@ -410,7 +418,13 @@ class PlatformAutoSyncWebView(
         val isOrderPage = payload.optBoolean("orderPage")
         val authenticated = payload.optBoolean("authenticated")
         val loggedIn = payload.optBoolean("loggedIn")
+        val riskChallenge = payload.optBoolean("riskChallenge")
         val hasCookie = PlatformWebConfig.hasPlatformSessionCookie(platform)
+
+        if (riskChallenge) {
+            handleRiskChallenge()
+            return
+        }
 
         if (!isOrderPage && !loginRequired && !isLoginPage && (loggedIn || hasCookie)) {
             val now = System.currentTimeMillis()
@@ -480,14 +494,17 @@ class PlatformAutoSyncWebView(
             flushedPddHashes[id] = hash
             true
         }
-        val eval = evaluateBatchAndFilter(
-            parsedOrders = if (changedBlocks.isNotEmpty()) {
-                val parsed = WebOrderPageParser.parse(ShoppingPlatform.PDD, changedBlocks, localZone)
-                if (parsed.parsedCount > 0) OrderCsvImporter.parse(parsed.csv, localZone).orders else emptyList()
-            } else {
-                emptyList()
-            },
-        )
+        val parsedBatchOrders = if (changedBlocks.isNotEmpty()) {
+            val parsed = WebOrderPageParser.parse(ShoppingPlatform.PDD, changedBlocks, localZone)
+            if (parsed.parsedCount > 0) OrderCsvImporter.parse(parsed.csv, localZone).orders else emptyList()
+        } else {
+            emptyList()
+        }
+        val canceledBatchIds = parsedBatchOrders
+            .filter { it.status == OrderStatus.CANCELED }
+            .map { it.displayOrderNumber() }
+            .toSet()
+        val eval = evaluateBatchAndFilter(parsedOrders = parsedBatchOrders)
 
         val validIds = if (eval.filteredCsv != null) {
             OrderCsvImporter.parse(eval.filteredCsv, localZone).orders.map { it.displayOrderNumber() }.toSet()
@@ -503,7 +520,9 @@ class PlatformAutoSyncWebView(
             blocks
         }
         blocksToAccumulate.forEach { block ->
-            PddOrderBlockMerger.orderId(block)?.let { discoveredOrderIds.add(it) }
+            PddOrderBlockMerger.orderId(block)?.let { id ->
+                if (id !in canceledBatchIds) discoveredOrderIds.add(id)
+            }
         }
 
         val loading = payload.optBoolean("loading") || payload.optBoolean("paginationTriggered")
@@ -558,7 +577,13 @@ class PlatformAutoSyncWebView(
         val isOrderPage = payload.optBoolean("orderPage")
         val authenticated = payload.optBoolean("authenticated")
         val loggedIn = payload.optBoolean("loggedIn")
+        val riskChallenge = payload.optBoolean("riskChallenge")
         val hasCookie = PlatformWebConfig.hasPlatformSessionCookie(platform)
+
+        if (riskChallenge) {
+            handleRiskChallenge()
+            return
+        }
 
         if (!isOrderPage && !loginRequired && !isLoginPage && (loggedIn || hasCookie)) {
             val now = System.currentTimeMillis()
@@ -607,7 +632,12 @@ class PlatformAutoSyncWebView(
 
         val localZone = ZoneId.systemDefault()
         val structuredBatch = WebSyncPayloadDecoder.readStructuredOrders(payload)
-        structuredBatch.forEach { structuredOrdersById[it.orderId] = it }
+        structuredBatch.forEach {
+            structuredOrdersById[it.orderId] = it
+            if (it.detailUrl.isNotBlank()) {
+                detailUrlsByOrderId[it.orderId] = it.detailUrl
+            }
+        }
         val domBlocks = WebSyncPayloadDecoder.readStringArray(payload, "blocks")
 
         val changedStructured = structuredBatch.filter { order ->
@@ -638,7 +668,7 @@ class PlatformAutoSyncWebView(
         val eval = evaluateBatchAndFilter(batchOrders)
 
         batchOrders.forEach { order ->
-            if (cutoffInstant == null || !order.createdAt.isBefore(cutoffInstant)) {
+            if (order.status != OrderStatus.CANCELED && (cutoffInstant == null || !order.createdAt.isBefore(cutoffInstant))) {
                 discoveredOrderIds.add(order.displayOrderNumber())
             }
         }
@@ -741,6 +771,18 @@ class PlatformAutoSyncWebView(
                 post { finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed) }
                 return@execute
             }
+            // 京东/淘宝/天猫详情页存在跨域或反爬限制，直接进入无头详情页导航提取地址与图片
+            if (platform != ShoppingPlatform.PDD) {
+                post {
+                    continueWithDetailPageNavigationOrFinish(
+                        attemptedOrderIds = candidates,
+                        scanGeneration = scanGeneration,
+                        reachedLimit = reachedLimit,
+                        paginationFailed = paginationFailed,
+                    )
+                }
+                return@execute
+            }
             post {
                 if (!syncEnabled || !isSyncing || scanGeneration != generation) return@post
                 onStatusChanged(platform, "正在补全${platform.label}收货地址与物流详情…")
@@ -835,7 +877,7 @@ class PlatformAutoSyncWebView(
         parserExecutor.execute {
             if (!syncEnabled || !isSyncing || scanGeneration != generation) return@execute
             val stillMissing = repository.findOrdersMissingDetails(platform, limit = DETAIL_ENRICH_MAX_ORDERS)
-                .filter { id -> id in attemptedOrderIds && PlatformOrderPageScript.detailUrlFor(platform, id) != null }
+                .filter { id -> id in attemptedOrderIds && resolveDetailUrl(id) != null }
                 .take(DETAIL_NAV_MAX_ORDERS)
             if (stillMissing.isEmpty()) {
                 val failUntil = System.currentTimeMillis() + ENRICH_FAIL_COOLDOWN_MS
@@ -876,13 +918,13 @@ class PlatformAutoSyncWebView(
 
     private fun advanceDetailNavQueue() {
         if (!syncEnabled || !isSyncing || !detailNavActive || detailNavGeneration != generation) return
-        cancelDetailNavPollsOnly()
+        cancelDetailNavAllTimers()
         val nextId = detailNavQueue.removeFirstOrNull()
         if (nextId == null) {
             finishDetailPageNavigation()
             return
         }
-        val url = PlatformOrderPageScript.detailUrlFor(platform, nextId)
+        val url = resolveDetailUrl(nextId)
         if (url == null) {
             advanceDetailNavQueue()
             return
@@ -973,9 +1015,17 @@ class PlatformAutoSyncWebView(
         finalizeSyncSuccess(gen, reached, pagFailed)
     }
 
-    private fun cancelDetailNavPollsOnly() {
+    private fun resolveDetailUrl(orderId: String): String? =
+        detailUrlsByOrderId[orderId]?.takeIf(String::isNotBlank)
+            ?: PlatformOrderPageScript.detailUrlFor(platform, orderId)
+
+    private fun cancelDetailNavPollOnly() {
         detailNavPollRunnable?.let { handler.removeCallbacks(it) }
         detailNavPollRunnable = null
+    }
+
+    private fun cancelDetailNavAllTimers() {
+        cancelDetailNavPollOnly()
         detailNavStepTimeoutRunnable?.let { handler.removeCallbacks(it) }
         detailNavStepTimeoutRunnable = null
     }
@@ -984,7 +1034,7 @@ class PlatformAutoSyncWebView(
         detailNavActive = false
         currentDetailOrderId = null
         detailNavQueue.clear()
-        cancelDetailNavPollsOnly()
+        cancelDetailNavAllTimers()
     }
 
     private fun parseDetailPatches(array: JSONArray?): List<OrderDetailPatch> {
@@ -1016,14 +1066,12 @@ class PlatformAutoSyncWebView(
         handler.removeCallbacks(timeoutRunnable)
         val count = liveImportedOrderIds.size
         val discovered = discoveredOrderIds.size
-        if (count > 0 || discovered == 0) {
-            PlatformSessionStore.recordSync(context, platform, System.currentTimeMillis())
-        }
+        PlatformSessionStore.recordSync(context, platform, System.currentTimeMillis())
         val status = when {
-            count == 0 && discovered == 0 -> "后台自动同步中 · 暂无${platform.label}新订单"
-            count == 0 -> "已读取${platform.label}订单页，暂无可识别新数据"
-            reachedLimit -> "已同步 $count 笔最新${platform.label}订单（达到设置上限）"
-            else -> "后台自动同步 · 已更新 $count 笔${platform.label}订单"
+            count == 0 && discovered == 0 -> "本次扫描暂无${platform.label}新订单"
+            count == 0 -> "已扫描${platform.label}订单页，暂无新增数据"
+            reachedLimit -> "已扫描 $count 笔最新${platform.label}订单（达到设置上限）"
+            else -> "已扫描更新 $count 笔${platform.label}订单"
         }
         onStatusChanged(
             platform,
@@ -1034,6 +1082,17 @@ class PlatformAutoSyncWebView(
             },
         )
         onSyncFinished(platform, true)
+        transitionToIdle()
+    }
+
+    private fun handleRiskChallenge() {
+        scanCycleActive = false
+        handler.removeCallbacks(scanRunnable)
+        handler.removeCallbacks(timeoutRunnable)
+        PlatformSessionStore.setNeedsRelogin(context, platform, true)
+        onStatusChanged(platform, "${platform.label}触发安全验证，请点击重新登录完成验证")
+        onAuthExpired(platform)
+        onSyncFinished(platform, false)
         transitionToIdle()
     }
 
@@ -1102,9 +1161,10 @@ class PlatformAutoSyncWebView(
         const val VIRTUAL_HEIGHT_PX = 1920
         const val INITIAL_SCAN_DELAY_MS = 750L
         const val PAGE_POLL_DELAY_MS = 750L
+        const val MAX_PROGRESS_WAIT_TICKS = 4
         const val ACK_CALLBACK_TIMEOUT_MS = 5_000L
         const val EVAL_CALLBACK_TIMEOUT_MS = 6_000L
-        const val PLATFORM_SYNC_TIMEOUT_MS = 90_000L
+        const val PLATFORM_SYNC_TIMEOUT_MS = 45_000L
         const val EMPTY_PAGE_CHECK_LIMIT = 40
         const val GENERIC_FULL_MAX_TICKS = 14
         const val GENERIC_INCREMENTAL_MAX_TICKS = 4
@@ -1116,11 +1176,11 @@ class PlatformAutoSyncWebView(
 
         const val DETAIL_ENRICH_MAX_ORDERS = 8
         const val DETAIL_ENRICH_POLL_MS = 500L
-        const val DETAIL_ENRICH_MAX_POLLS = 24
-        const val DETAIL_NAV_MAX_ORDERS = 4
-        const val DETAIL_NAV_POLL_MS = 900L
-        const val DETAIL_NAV_MAX_POLLS = 5
-        const val DETAIL_NAV_STEP_TIMEOUT_MS = 7_000L
+        const val DETAIL_ENRICH_MAX_POLLS = 10
+        const val DETAIL_NAV_MAX_ORDERS = 5
+        const val DETAIL_NAV_POLL_MS = 850L
+        const val DETAIL_NAV_MAX_POLLS = 4
+        const val DETAIL_NAV_STEP_TIMEOUT_MS = 6_500L
         const val ENRICH_FAIL_COOLDOWN_MS = 10 * 60_000L
     }
 }

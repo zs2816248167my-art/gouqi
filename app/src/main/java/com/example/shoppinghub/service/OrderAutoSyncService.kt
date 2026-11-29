@@ -161,19 +161,10 @@ class OrderAutoSyncService : Service() {
 
         fun syncServiceState(context: Context) {
             val appContext = context.applicationContext
-            val hasConnected = PlatformSessionStore.connectedPlatforms(appContext).isNotEmpty()
-            val enabled = PlatformSessionStore.isBackgroundSyncEnabled(appContext)
             OrderSyncJobService.scheduleOrCancel(appContext)
-
-            val serviceIntent = Intent(appContext, OrderAutoSyncService::class.java)
-            if (hasConnected && enabled) {
-                runCatching {
-                    ContextCompat.startForegroundService(appContext, serviceIntent)
-                }
-            } else {
-                runCatching {
-                    appContext.stopService(serviceIntent)
-                }
+            // 同步已调整为“每次进入购齐软件时扫描同步”，停止常驻前台服务
+            runCatching {
+                appContext.stopService(Intent(appContext, OrderAutoSyncService::class.java))
             }
         }
     }

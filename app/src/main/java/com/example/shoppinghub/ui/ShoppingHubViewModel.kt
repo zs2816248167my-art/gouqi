@@ -104,32 +104,34 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
             maxAgeDays = settings.orderMaxAgeDays,
             maxCount = settings.orderMaxCount,
         )
+        val effectiveDashboardStatus = filters.dashboardStatus.takeUnless { it == OrderStatus.CANCELED }
+        val effectiveOrdersStatus = filters.ordersStatus.takeUnless { it == OrderStatus.CANCELED }
         val metrics = OrderAnalytics.computeDashboardMetrics(visibleOrders)
         val dashboardFiltered = OrderAnalytics.filterAndSort(
             orders = visibleOrders,
             platform = filters.dashboardPlatform,
-            status = filters.dashboardStatus,
+            status = effectiveDashboardStatus,
         )
         val ordersFiltered = OrderAnalytics.filterAndSort(
             orders = visibleOrders,
             query = filters.ordersSearchQuery,
             platform = filters.ordersPlatform,
-            status = filters.ordersStatus,
+            status = effectiveOrdersStatus,
             sortOption = filters.ordersSort,
         )
         val ordersFilteredAmountFen = ordersFiltered.sumOf { it.totalAmountFen }
         ShoppingHubUiState(
             orders = visibleOrders,
-            totalStoredOrderCount = orders.size,
+            totalStoredOrderCount = orders.count { it.status != OrderStatus.CANCELED },
             metrics = metrics,
             dashboardFilteredOrders = dashboardFiltered,
             ordersFilteredList = ordersFiltered,
             ordersFilteredAmountFen = ordersFilteredAmountFen,
             dashboardPlatform = filters.dashboardPlatform,
-            dashboardStatus = filters.dashboardStatus,
+            dashboardStatus = effectiveDashboardStatus,
             ordersSearchQuery = filters.ordersSearchQuery,
             ordersPlatform = filters.ordersPlatform,
-            ordersStatus = filters.ordersStatus,
+            ordersStatus = effectiveOrdersStatus,
             ordersSort = filters.ordersSort,
             connectedPlatforms = sync.connectedPlatforms,
             platformSyncStatuses = sync.syncStatuses,
