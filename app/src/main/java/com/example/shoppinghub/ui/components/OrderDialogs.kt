@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -57,6 +58,8 @@ import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.model.parseYuanToFenOrNull
 import com.example.shoppinghub.data.model.toYuan
 import com.example.shoppinghub.data.tracking.ExpressCarrierDetector
+import com.example.shoppinghub.data.tracking.ExpressLookupChannel
+import com.example.shoppinghub.data.tracking.ExpressPhoneLookup
 import com.example.shoppinghub.ui.theme.LinearHaptics
 import com.example.shoppinghub.ui.theme.LinearTheme
 import com.example.shoppinghub.ui.theme.LinearTokens
@@ -264,8 +267,9 @@ fun OrderDetailDialog(
                     }
                 }
 
-                order.shipment?.let { shipment ->
-                    if (!shipment.pickupCode.isNullOrBlank()) {
+                val activeShipment = order.shipment
+                if (activeShipment != null || order.status == OrderStatus.SHIPPING || order.status == OrderStatus.TO_SHIP) {
+                    if (!activeShipment?.pickupCode.isNullOrBlank()) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -277,19 +281,19 @@ fun OrderDetailDialog(
                         ) {
                             Column(Modifier.weight(1f)) {
                                 Text(
-                                    "取件码：${shipment.pickupCode}",
+                                    "取件码：${activeShipment!!.pickupCode}",
                                     color = colors.amber,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 16.sp,
                                     style = TabularNumberStyle,
                                 )
-                                shipment.pickupStation?.let { station ->
+                                activeShipment.pickupStation?.let { station ->
                                     Text(station, color = colors.mutedInk, fontSize = 12.sp)
                                 }
                             }
                             CopyActionButton(
                                 onCopy = {
-                                    context.copyPlainText(shipment.pickupCode)
+                                    context.copyPlainText(activeShipment!!.pickupCode!!)
                                     onCopied("已复制取件码")
                                 },
                             )
@@ -307,32 +311,40 @@ fun OrderDetailDialog(
                     ) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text("物流轨迹", color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                            if (shipment.trackingNo.isNotBlank()) {
-                                TextButton(onClick = {
-                                    LinearHaptics.tick(view)
-                                    onRefreshTracking()
-                                }) {
-                                    Text("实时查件", color = colors.accentBright, fontSize = 12.sp)
-                                }
+                            TextButton(onClick = {
+                                LinearHaptics.tick(view)
+                                onRefreshTracking()
+                            }) {
+                                Text(
+                                    if (!activeShipment?.trackingNo.isNullOrBlank()) "实时查件" else "同步平台物流",
+                                    color = colors.accentBright,
+                                    fontSize = 12.sp,
+                                )
                             }
                         }
-                        if (shipment.trackingNo.isNotBlank()) {
+                        if (!activeShipment?.trackingNo.isNullOrBlank()) {
                             CopyableFieldRow(
                                 label = "运单号",
-                                value = listOfNotNull(shipment.displayCarrier, shipment.trackingNo).joinToString(" · "),
+                                value = listOfNotNull(activeShipment!!.displayCarrier, activeShipment.trackingNo).joinToString(" · "),
                                 onCopy = {
-                                    context.copyPlainText(shipment.trackingNo)
+                                    context.copyPlainText(activeShipment.trackingNo)
                                     onCopied("已复制运单号")
                                 },
                             )
                         } else {
-                            Text(shipment.company.ifBlank { PLACEHOLDER_CARRIER }, color = colors.mutedInk, fontSize = 12.sp)
+                            Text(
+                                activeShipment?.company?.takeIf { it.isNotBlank() && it != PLACEHOLDER_CARRIER }
+                                    ?: "暂未获取运单号（点击右侧可从平台同步）",
+                                color = colors.mutedInk,
+                                fontSize = 12.sp,
+                            )
                         }
-                        if (shipment.events.isEmpty()) {
+                        val events = activeShipment?.events.orEmpty()
+                        if (events.isEmpty()) {
                             Text("暂无详细物流节点", color = colors.mutedInk, fontSize = 12.sp)
                         } else {
-                            val sortedEvents = remember(shipment.events) {
-                                shipment.events.sortedByDescending { it.occurredAt }
+                            val sortedEvents = remember(events) {
+                                events.sortedByDescending { it.occurredAt }
                             }
                             sortedEvents.forEachIndexed { index, event ->
                                 Row(verticalAlignment = Alignment.Top) {
@@ -776,4 +788,157 @@ fun OrderEditorDialog(
             }
         }
     }
+}
+
+/** 个人手机号绑定与各大运输公司实时查件工作台弹窗 */
+@Composable
+fun PhoneExpressLookupDialog(
+    initialPhone: String,
+    activeShipmentCount: Int,
+    apiConfigured: Boolean,
+    onDismiss: () -> Unit,
+    onSavePhone: (String) -> Unit,
+    onRefreshApiAll: () -> Unit,
+    onOpenChannel: (ExpressLookupChannel, String) -> Unit,
+) {
+    val colors = LinearTheme.colors
+    val view = LocalView.current
+    var phoneInput by remember(initialPhone) { mutableStateOf(initialPhone) }
+    val cleanPhone = remember(phoneInput) { phoneInput.filter(Char::isDigit).take(11) }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = colors.ink,
+        unfocusedTextColor = colors.ink,
+        focusedBorderColor = colors.accentBright,
+        unfocusedBorderColor = colors.borderStrong,
+        focusedLabelColor = colors.accentBright,
+        unfocusedLabelColor = colors.mutedInk,
+        cursorColor = colors.accentBright,
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.sheetBg,
+        titleContentColor = colors.ink,
+        textContentColor = colors.secondaryInk,
+        shape = RoundedCornerShape(22.dp),
+        title = { Text("手机号查询各大快递快件", fontWeight = FontWeight.SemiBold, fontSize = 17.sp) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "绑定个人常用收件手机号后，会自动同步尾号至顺丰/中通/京东查件接口，并在打开各快递官方查件页时自动预填号码、提取快件回写购齐。",
+                    color = colors.mutedInk,
+                    fontSize = 12.sp,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = phoneInput,
+                        onValueChange = { phoneInput = it.filter(Char::isDigit).take(11) },
+                        label = { Text("收件手机号（11位）") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        shape = RoundedCornerShape(12.dp),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                        modifier = Modifier.weight(1f),
+                    )
+                    LinearButton(
+                        onClick = {
+                            LinearHaptics.confirm(view)
+                            onSavePhone(cleanPhone)
+                        },
+                        enabled = cleanPhone.length >= 4,
+                    ) {
+                        Text("保存", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (cleanPhone.length == 11) {
+                    Text(
+                        "当前号段：${ExpressPhoneLookup.maskPhone(cleanPhone)}（后4位 ${cleanPhone.takeLast(4)} 已联动快递查询）",
+                        color = colors.mint,
+                        fontSize = 11.sp,
+                    )
+                }
+
+                LinearGhostButton(
+                    onClick = {
+                        LinearHaptics.tick(view)
+                        if (cleanPhone.length >= 4) onSavePhone(cleanPhone)
+                        onRefreshApiAll()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        if (apiConfigured) {
+                            "用 API 实时刷新本机 $activeShipmentCount 笔在途快件"
+                        } else {
+                            "刷新本机在途快件（点击各运输公司查全网新包裹）"
+                        },
+                        color = colors.ink,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+
+                HorizontalDivider(color = colors.divider)
+                Text("各大运输公司官方查件（内置网页自动填号与提取）", color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+
+                ExpressPhoneLookup.channels.chunked(2).forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        pair.forEach { channel ->
+                            LinearCard(
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = {
+                                    LinearHaptics.tick(view)
+                                    if (cleanPhone.length >= 4) onSavePhone(cleanPhone)
+                                    onOpenChannel(channel, cleanPhone)
+                                },
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        channel.name,
+                                        color = colors.ink,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        channel.shortLabel,
+                                        color = colors.mutedInk,
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                        if (pair.size == 1) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", color = colors.accentBright, fontWeight = FontWeight.SemiBold)
+            }
+        },
+    )
 }

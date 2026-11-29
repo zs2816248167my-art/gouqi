@@ -956,32 +956,25 @@ class PlatformAutoSyncWebView(
                 val track = json?.optString("trackingNo").orEmpty().trim()
                 val pCode = json?.optString("pickupCode").orEmpty().trim()
                 val pStation = json?.optString("pickupStation").orEmpty().trim()
-                val hasUsefulData = addr.isNotEmpty() || track.isNotEmpty() || pCode.isNotEmpty() || pStation.isNotEmpty()
+                val imgUrl = json?.optString("imageUrl").orEmpty().trim()
+                val eventsArray = json?.optJSONArray("events")
+                val hasEvents = eventsArray != null && eventsArray.length() > 0
+                val hasUsefulData = addr.isNotEmpty() || track.isNotEmpty() || pCode.isNotEmpty() ||
+                    pStation.isNotEmpty() || imgUrl.isNotEmpty() || hasEvents
                 if (!hasUsefulData && (!ready || attempt + 1 < DETAIL_NAV_MAX_POLLS)) {
                     if (attempt + 1 < DETAIL_NAV_MAX_POLLS) {
                         scheduleDetailNavPoll(attempt + 1, expectedGen)
                         return@evaluateJavascript
                     }
                 }
-                val patch = json?.let {
-                    OrderDetailPatch(
-                        orderNumber = orderId,
-                        title = it.optString("title").takeIf(String::isNotBlank),
-                        shippingAddress = addr.takeIf(String::isNotBlank),
-                        carrier = it.optString("carrier").takeIf(String::isNotBlank),
-                        trackingNo = track.takeIf(String::isNotBlank),
-                        variant = it.optString("variant").takeIf(String::isNotBlank),
-                        imageUrl = it.optString("imageUrl").takeIf(String::isNotBlank),
-                        pickupCode = pCode.takeIf(String::isNotBlank),
-                        pickupStation = pStation.takeIf(String::isNotBlank),
-                    )
-                }
+                val patch = json?.let { WebSyncPayloadDecoder.parseDetailPatch(it, fallbackOrderNumber = orderId) }
                 if (patch != null && (
                         patch.shippingAddress != null || patch.trackingNo != null ||
-                            patch.imageUrl != null || patch.pickupCode != null || patch.pickupStation != null
+                            patch.imageUrl != null || patch.pickupCode != null ||
+                            patch.pickupStation != null || patch.events.isNotEmpty() || patch.etaHint != null
                         )
                 ) {
-                    if (patch.shippingAddress != null) {
+                    if (patch.shippingAddress != null && (patch.trackingNo != null || patch.events.isNotEmpty())) {
                         enrichCooldownUntilMs.remove(orderId)
                     } else {
                         enrichCooldownUntilMs[orderId] = System.currentTimeMillis() + ENRICH_FAIL_COOLDOWN_MS
@@ -1015,9 +1008,18 @@ class PlatformAutoSyncWebView(
         finalizeSyncSuccess(gen, reached, pagFailed)
     }
 
-    private fun resolveDetailUrl(orderId: String): String? =
-        detailUrlsByOrderId[orderId]?.takeIf(String::isNotBlank)
+    private fun resolveDetailUrl(orderId: String): String? {
+        val structured = structuredOrdersById[orderId]
+        val isShipping = structured?.status?.let {
+            WebOrderPageParser.normalizeStatusText(it) == OrderStatus.SHIPPING.label
+        } == true
+        val missingTrackingOrEvent = structured == null || structured.trackingNo.isBlank() || structured.event.isBlank()
+        if (isShipping && missingTrackingOrEvent) {
+            PlatformOrderPageScript.logisticsUrlFor(platform, orderId)?.let { return it }
+        }
+        return detailUrlsByOrderId[orderId]?.takeIf(String::isNotBlank)
             ?: PlatformOrderPageScript.detailUrlFor(platform, orderId)
+    }
 
     private fun cancelDetailNavPollOnly() {
         detailNavPollRunnable?.let { handler.removeCallbacks(it) }
@@ -1041,19 +1043,7 @@ class PlatformAutoSyncWebView(
         if (array == null || array.length() == 0) return emptyList()
         return (0 until array.length()).mapNotNull { idx ->
             val obj = array.optJSONObject(idx) ?: return@mapNotNull null
-            val number = obj.optString("orderNumber").trim()
-            if (number.isEmpty()) return@mapNotNull null
-            OrderDetailPatch(
-                orderNumber = number,
-                title = obj.optString("title").takeIf(String::isNotBlank),
-                shippingAddress = obj.optString("shippingAddress").takeIf(String::isNotBlank),
-                carrier = obj.optString("carrier").takeIf(String::isNotBlank),
-                trackingNo = obj.optString("trackingNo").takeIf(String::isNotBlank),
-                variant = obj.optString("variant").takeIf(String::isNotBlank),
-                imageUrl = obj.optString("imageUrl").takeIf(String::isNotBlank),
-                pickupCode = obj.optString("pickupCode").takeIf(String::isNotBlank),
-                pickupStation = obj.optString("pickupStation").takeIf(String::isNotBlank),
-            )
+            WebSyncPayloadDecoder.parseDetailPatch(obj)
         }
     }
 
@@ -1164,7 +1154,7 @@ class PlatformAutoSyncWebView(
         const val MAX_PROGRESS_WAIT_TICKS = 4
         const val ACK_CALLBACK_TIMEOUT_MS = 5_000L
         const val EVAL_CALLBACK_TIMEOUT_MS = 6_000L
-        const val PLATFORM_SYNC_TIMEOUT_MS = 45_000L
+        const val PLATFORM_SYNC_TIMEOUT_MS = 60_000L
         const val EMPTY_PAGE_CHECK_LIMIT = 40
         const val GENERIC_FULL_MAX_TICKS = 14
         const val GENERIC_INCREMENTAL_MAX_TICKS = 4
@@ -1177,10 +1167,10 @@ class PlatformAutoSyncWebView(
         const val DETAIL_ENRICH_MAX_ORDERS = 8
         const val DETAIL_ENRICH_POLL_MS = 500L
         const val DETAIL_ENRICH_MAX_POLLS = 10
-        const val DETAIL_NAV_MAX_ORDERS = 5
-        const val DETAIL_NAV_POLL_MS = 850L
-        const val DETAIL_NAV_MAX_POLLS = 4
-        const val DETAIL_NAV_STEP_TIMEOUT_MS = 6_500L
+        const val DETAIL_NAV_MAX_ORDERS = 6
+        const val DETAIL_NAV_POLL_MS = 950L
+        const val DETAIL_NAV_MAX_POLLS = 6
+        const val DETAIL_NAV_STEP_TIMEOUT_MS = 9_000L
         const val ENRICH_FAIL_COOLDOWN_MS = 10 * 60_000L
     }
 }

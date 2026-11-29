@@ -118,7 +118,9 @@ private object ThumbnailCache {
         }
 
         for (candidate in buildCandidateUrls(url)) {
-            val downloaded = downloadBytes(candidate) ?: continue
+            val downloaded = downloadBytes(candidate, sendReferer = true)
+                ?: downloadBytes(candidate, sendReferer = false)
+                ?: continue
             val bitmap = decodeSampledBitmap(downloaded) ?: continue
             runCatching {
                 cacheDir.mkdirs()
@@ -162,11 +164,18 @@ private object ThumbnailCache {
     }
 
     private fun buildCandidateUrls(url: String): List<String> {
-        val strippedAvif = url
+        val strippedFormat = url
             .replace(Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE), ".$1")
             .replace(Regex("\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE), "")
-        val strippedCrop = strippedAvif.replace(Regex("![^/?#]+(?=$|[?#])"), "")
-        return listOf(strippedAvif, strippedCrop, url)
+            .replace(Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.dpg(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE), ".$1")
+            .replace(Regex("\\.dpg(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("!q\\d+(?:\\.dpg)?(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE), "")
+        val strippedCrop = strippedFormat.replace(Regex("![^/?#]+(?=$|[?#])"), "")
+        val jdFullSize = strippedCrop.replace(
+            Regex("(https?://[^/]*360buyimg\\.com/)[^/]+/s\\d+x\\d+_jfs/", RegexOption.IGNORE_CASE),
+            "$1n1/jfs/",
+        )
+        return listOf(strippedFormat, strippedCrop, jdFullSize, url)
             .filter { it.isNotBlank() }
             .distinct()
     }
@@ -185,17 +194,19 @@ private object ThumbnailCache {
         }
     }
 
-    private fun downloadBytes(urlString: String): ByteArray? = runCatching {
+    private fun downloadBytes(urlString: String, sendReferer: Boolean): ByteArray? = runCatching {
         val connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
             connectTimeout = 6_000
             readTimeout = 8_000
             instanceFollowRedirects = true
             setRequestProperty(
                 "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36",
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
             )
             setRequestProperty("Accept", "image/jpeg,image/png,image/webp,*/*;q=0.8")
-            refererForUrl(urlString)?.let { setRequestProperty("Referer", it) }
+            if (sendReferer) {
+                refererForUrl(urlString)?.let { setRequestProperty("Referer", it) }
+            }
         }
         try {
             if (connection.responseCode !in 200..299) return@runCatching null

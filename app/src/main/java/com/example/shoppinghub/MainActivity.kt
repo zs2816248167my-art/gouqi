@@ -92,6 +92,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.shoppinghub.data.importer.OrderCsvImporter
 import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.ShoppingPlatform
+import com.example.shoppinghub.data.tracking.ExpressPhoneLookup
 import com.example.shoppinghub.ui.ShoppingHubViewModel
 import com.example.shoppinghub.ui.components.DynamicStatusPill
 import com.example.shoppinghub.ui.components.FloatingGlassBottomBar
@@ -100,6 +101,7 @@ import com.example.shoppinghub.ui.components.LinearSideNavRail
 import com.example.shoppinghub.ui.components.LivePulseDot
 import com.example.shoppinghub.ui.components.OrderDetailDialog
 import com.example.shoppinghub.ui.components.OrderEditorDialog
+import com.example.shoppinghub.ui.components.PhoneExpressLookupDialog
 import com.example.shoppinghub.ui.components.linearPressScale
 import com.example.shoppinghub.ui.components.readPlainClipboard
 import com.example.shoppinghub.ui.screens.DashboardScreen
@@ -142,6 +144,7 @@ private fun ShoppingHubApp(
     var selectedOrderId by rememberSaveable { mutableStateOf<String?>(null) }
     var editorOrderId by rememberSaveable { mutableStateOf<String?>(null) }
     var showOrderEditor by rememberSaveable { mutableStateOf(false) }
+    var showPhoneLookupDialog by rememberSaveable { mutableStateOf(false) }
     var pendingDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var requestedNotificationPerm by rememberSaveable { mutableStateOf(false) }
 
@@ -425,6 +428,8 @@ private fun ShoppingHubApp(
                         when (tab) {
                             0 -> DashboardScreen(
                                 metrics = uiState.metrics,
+                                viewMetrics = uiState.dashboardViewMetrics,
+                                platformOrderCounts = uiState.platformOrderCounts,
                                 filteredOrders = uiState.dashboardFilteredOrders,
                                 selectedPlatform = uiState.dashboardPlatform,
                                 selectedStatus = uiState.dashboardStatus,
@@ -433,6 +438,7 @@ private fun ShoppingHubApp(
                                 activeSyncPlatforms = uiState.activeSyncPlatforms,
                                 backgroundSyncEnabled = uiState.backgroundSyncEnabled,
                                 orderMaxAgeDays = uiState.orderMaxAgeDays,
+                                userPhone = uiState.trackingConfig.userPhone,
                                 bottomOverlayPadding = bottomOverlayPadding,
                                 onPlatformSelected = viewModel::setDashboardPlatform,
                                 onStatusSelected = viewModel::setDashboardStatus,
@@ -452,6 +458,7 @@ private fun ShoppingHubApp(
                                     webOrderReader.launch(PlatformWebActivity.createIntent(context, platform))
                                 },
                                 onOpenSyncSettings = { selectedTab = 2 },
+                                onOpenPhoneLookup = { showPhoneLookupDialog = true },
                                 onNavigateToOrders = {
                                     viewModel.navigateFilterToOrders(uiState.dashboardPlatform, uiState.dashboardStatus)
                                     selectedTab = 1
@@ -509,6 +516,9 @@ private fun ShoppingHubApp(
                                 lastAccessibilityCapture = uiState.lastAccessibilityCapture,
                                 accessibilityCaptureCount = uiState.accessibilityCaptureCount,
                                 trackingConfig = uiState.trackingConfig,
+                                latestSampleTrackingNo = uiState.orders.firstNotNullOfOrNull {
+                                    it.shipment?.trackingNo?.takeIf(String::isNotBlank)
+                                }.orEmpty(),
                                 bottomOverlayPadding = bottomOverlayPadding,
                                 onImport = { importPicker.launch(CSV_MIME_TYPES) },
                                 onExportOrders = { ordersExporter.launch("购齐订单导出.csv") },
@@ -558,6 +568,10 @@ private fun ShoppingHubApp(
                                     viewModel.saveTrackingConfig(config)
                                     scope.launch { snackbarHostState.showSnackbar("快递查询 API 配置已保存") }
                                 },
+                                onTestTrackingConfig = { config, trackingNo, carrierName, cb ->
+                                    viewModel.testTrackingConfig(config, trackingNo, carrierName, cb)
+                                },
+                                onOpenPhoneLookup = { showPhoneLookupDialog = true },
                             )
                         }
                     }
@@ -653,11 +667,17 @@ private fun ShoppingHubApp(
                     viewModel.refreshOrderTracking(order) { success, message ->
                         if (!success && message == "NO_API_CONFIG") {
                             val trackingNo = order.shipment?.trackingNo.orEmpty()
-                            if (trackingNo.isNotBlank()) {
-                                context.startActivity(
-                                    PlatformWebActivity.createTrackingLookupIntent(context, order.platform, trackingNo),
-                                )
-                            }
+                            val carrier = order.shipment?.displayCarrier.orEmpty()
+                            context.startActivity(
+                                PlatformWebActivity.createPlatformOrderLogisticsIntent(
+                                    context = context,
+                                    platform = order.platform,
+                                    orderId = order.id,
+                                    orderNumber = order.displayOrderNumber(),
+                                    trackingNo = trackingNo,
+                                    carrier = carrier,
+                                ),
+                            )
                         } else {
                             scope.launch {
                                 snackbarHostState.showSnackbar(
@@ -684,6 +704,40 @@ private fun ShoppingHubApp(
                         showOrderEditor = false
                         scope.launch { snackbarHostState.showSnackbar("订单已保存") }
                     }
+                },
+            )
+        }
+
+        if (showPhoneLookupDialog) {
+            val activeShipmentCount = remember(uiState.orders) {
+                uiState.orders.count { it.status != OrderStatus.DELIVERED && !it.shipment?.trackingNo.isNullOrBlank() }
+            }
+            PhoneExpressLookupDialog(
+                initialPhone = uiState.trackingConfig.userPhone,
+                activeShipmentCount = activeShipmentCount,
+                apiConfigured = uiState.trackingConfig.isConfigured(),
+                onDismiss = { showPhoneLookupDialog = false },
+                onSavePhone = { phone ->
+                    viewModel.saveUserPhone(phone)
+                    val tail = if (phone.length >= 4) "（已同步尾号 ${phone.takeLast(4)}）" else ""
+                    scope.launch { snackbarHostState.showSnackbar("个人手机号已保存$tail") }
+                },
+                onRefreshApiAll = {
+                    showPhoneLookupDialog = false
+                    viewModel.refreshAllShippingTracking { message ->
+                        scope.launch { snackbarHostState.showSnackbar(message) }
+                    }
+                },
+                onOpenChannel = { channel, phone ->
+                    showPhoneLookupDialog = false
+                    context.startActivity(
+                        PlatformWebActivity.createPhoneCarrierLookupIntent(
+                            context = context,
+                            carrierName = channel.name,
+                            lookupUrl = channel.url,
+                            userPhone = phone.ifBlank { uiState.trackingConfig.userPhone },
+                        ),
+                    )
                 },
             )
         }

@@ -34,6 +34,8 @@ data class ShoppingHubUiState(
     val orders: List<Order> = emptyList(),
     val totalStoredOrderCount: Int = 0,
     val metrics: DashboardMetrics = OrderAnalytics.computeDashboardMetrics(emptyList()),
+    val dashboardViewMetrics: DashboardMetrics = OrderAnalytics.computeDashboardMetrics(emptyList()),
+    val platformOrderCounts: Map<ShoppingPlatform, Int> = emptyMap(),
     val dashboardFilteredOrders: List<Order> = emptyList(),
     val ordersFilteredList: List<Order> = emptyList(),
     val ordersFilteredAmountFen: Long = 0L,
@@ -107,6 +109,17 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
         val effectiveDashboardStatus = filters.dashboardStatus.takeUnless { it == OrderStatus.CANCELED }
         val effectiveOrdersStatus = filters.ordersStatus.takeUnless { it == OrderStatus.CANCELED }
         val metrics = OrderAnalytics.computeDashboardMetrics(visibleOrders)
+        val dashboardPlatformOrders = filters.dashboardPlatform?.let { selected ->
+            visibleOrders.filter { it.platform == selected }
+        } ?: visibleOrders
+        val dashboardViewMetrics = if (filters.dashboardPlatform == null) {
+            metrics
+        } else {
+            OrderAnalytics.computeDashboardMetrics(dashboardPlatformOrders)
+        }
+        val platformOrderCounts = ShoppingPlatform.entries.associateWith { platform ->
+            visibleOrders.count { it.platform == platform }
+        }
         val dashboardFiltered = OrderAnalytics.filterAndSort(
             orders = visibleOrders,
             platform = filters.dashboardPlatform,
@@ -124,6 +137,8 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
             orders = visibleOrders,
             totalStoredOrderCount = orders.count { it.status != OrderStatus.CANCELED },
             metrics = metrics,
+            dashboardViewMetrics = dashboardViewMetrics,
+            platformOrderCounts = platformOrderCounts,
             dashboardFilteredOrders = dashboardFiltered,
             ordersFilteredList = ordersFiltered,
             ordersFilteredAmountFen = ordersFilteredAmountFen,
@@ -294,8 +309,49 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
 
     fun saveTrackingConfig(config: ExpressTrackingConfig) {
         val app = getApplication<Application>()
-        ExpressTrackingConfigStore.save(app, config)
-        localSettingsState.update { it.copy(trackingConfig = config) }
+        val sanitized = config.sanitized()
+        ExpressTrackingConfigStore.save(app, sanitized)
+        localSettingsState.update { it.copy(trackingConfig = sanitized) }
+    }
+
+    fun saveUserPhone(phone: String) {
+        val app = getApplication<Application>()
+        val updated = ExpressTrackingConfigStore.saveUserPhone(app, phone)
+        localSettingsState.update { it.copy(trackingConfig = updated) }
+    }
+
+    fun testTrackingConfig(
+        config: ExpressTrackingConfig,
+        trackingNo: String,
+        carrierName: String = "",
+        onResult: (Boolean, String) -> Unit,
+    ) {
+        val cleanNo = trackingNo.trim()
+        if (cleanNo.length < 6) {
+            onResult(false, "请输入至少 6 位测试运单号")
+            return
+        }
+        val cleanConfig = config.sanitized()
+        if (!cleanConfig.isConfigured()) {
+            onResult(false, "请先填写完整的授权 ID / EBusinessID 与 Key")
+            return
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                ExpressTrackingClient.query(
+                    config = cleanConfig,
+                    carrierName = carrierName.trim(),
+                    trackingNo = cleanNo,
+                )
+            }
+            if (result.success && result.shipment != null) {
+                val latest = result.shipment.events.firstOrNull()?.description
+                    ?: "接口返回正常（状态：${result.shipment.state}）"
+                onResult(true, "${result.shipment.company}：$latest")
+            } else {
+                onResult(false, result.errorMessage ?: "查询失败，请核对配置")
+            }
+        }
     }
 
     fun captureFromText(
@@ -364,20 +420,37 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
 
     fun refreshAllShippingTracking(onResult: (String) -> Unit) {
         val config = localSettingsState.value.trackingConfig
-        if (!config.isConfigured()) {
-            onResult("请先在设置页配置快递100或快递鸟 API，或点击具体订单使用内置网页查件")
-            return
-        }
+        val connectedPlatforms = syncManager.state.value.connectedPlatforms
         val targets = uiState.value.orders.filter {
             it.status != OrderStatus.DELIVERED && !it.shipment?.trackingNo.isNullOrBlank()
         }
+
+        if (connectedPlatforms.isNotEmpty()) {
+            syncManager.syncAllConnectedNow(forceFull = false, prioritize = true)
+        }
+
+        if (!config.isConfigured()) {
+            val msg = if (connectedPlatforms.isNotEmpty()) {
+                "正在从已连接的购物平台同步最新物流与地址…"
+            } else {
+                "请先连接购物平台网页同步，或点击具体订单使用实时查件"
+            }
+            onResult(msg)
+            return
+        }
         if (targets.isEmpty()) {
-            onResult("当前没有待签收且含运单号的在途包裹")
+            val msg = if (connectedPlatforms.isNotEmpty()) {
+                "已触发平台同步；当前暂无含运单号的 API 待刷新包裹"
+            } else {
+                "当前没有待签收且含运单号的在途包裹"
+            }
+            onResult(msg)
             return
         }
         viewModelScope.launch {
             var successCount = 0
             var failCount = 0
+            var firstError: String? = null
             withContext(Dispatchers.IO) {
                 targets.forEach { order ->
                     val trackingNo = order.shipment?.trackingNo.orEmpty()
@@ -391,10 +464,19 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
                         successCount++
                     } else {
                         failCount++
+                        if (firstError == null && !result.errorMessage.isNullOrBlank()) {
+                            firstError = result.errorMessage
+                        }
                     }
                 }
             }
-            onResult("物流刷新完成：成功 $successCount 笔" + if (failCount > 0) "，失败 $failCount 笔" else "")
+            val failNote = if (failCount > 0) {
+                val reason = firstError?.let { "（$it）" }.orEmpty()
+                "，失败 $failCount 笔$reason"
+            } else {
+                ""
+            }
+            onResult("物流刷新完成：成功 $successCount 笔$failNote")
         }
     }
 

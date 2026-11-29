@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentPasteSearch
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Payment
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
@@ -184,6 +185,57 @@ fun DashboardTimeRangeBar(
     }
 }
 
+/** 主页购物 App 选择条，支持按淘宝、天猫、京东、拼多多、抖音或全部平台实时切换查看。 */
+@Composable
+fun DashboardPlatformBar(
+    selectedPlatform: ShoppingPlatform?,
+    platformOrderCounts: Map<ShoppingPlatform, Int>,
+    onSelectPlatform: (ShoppingPlatform?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LinearTheme.colors
+    val totalCount = remember(platformOrderCounts) { platformOrderCounts.values.sum() }
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "购物软件",
+            color = colors.mutedInk,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LinearFilterPill(
+                label = if (totalCount > 0) "全部 ($totalCount)" else "全部",
+                selected = selectedPlatform == null,
+                accentColor = colors.accentBright,
+                onClick = { onSelectPlatform(null) },
+            )
+            ShoppingPlatform.entries.forEach { platform ->
+                val accent = platformColor(platform, colors.isDark)
+                val count = platformOrderCounts[platform] ?: 0
+                LinearFilterPill(
+                    label = if (count > 0) "${platform.label} ($count)" else platform.label,
+                    selected = selectedPlatform == platform,
+                    accentColor = accent,
+                    leadingDotColor = accent,
+                    onClick = {
+                        onSelectPlatform(if (selectedPlatform == platform) null else platform)
+                    },
+                )
+            }
+        }
+    }
+}
+
 /** Apple Wallet 质感 × Linear 流光消费驾驶舱卡片，含点阵网格、斜向镜面高光与大小字号分离金额。 */
 @Composable
 fun SpendingHeroBanner(
@@ -192,6 +244,7 @@ fun SpendingHeroBanner(
     activeSyncPlatforms: Set<ShoppingPlatform>,
     backgroundSyncEnabled: Boolean,
     orderMaxAgeDays: Int = PlatformSessionStore.DEFAULT_ORDER_MAX_AGE_DAYS,
+    selectedPlatform: ShoppingPlatform? = null,
     onResetFilters: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -302,6 +355,7 @@ fun SpendingHeroBanner(
 
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(15.dp)) {
                 val rangeLabel = orderAgeRangeLabel(orderMaxAgeDays)
+                val platformSuffix = selectedPlatform?.let { " · ${it.label}" }.orEmpty()
                 val subtitleText = if (orderMaxAgeDays == 30 || orderMaxAgeDays == 7) {
                     "共 ${metrics.totalCount} 笔有效订单"
                 } else {
@@ -310,7 +364,7 @@ fun SpendingHeroBanner(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            "${rangeLabel}消费概览",
+                            "${rangeLabel}消费概览$platformSuffix",
                             color = Color(0xFFD6DCFF),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
@@ -938,12 +992,14 @@ fun FulfillmentAndQuickControlPanel(
     platformNeedsRelogin: Set<ShoppingPlatform>,
     activeSyncPlatforms: Set<ShoppingPlatform>,
     backgroundSyncEnabled: Boolean,
+    userPhone: String = "",
     onCaptureClipboard: () -> Unit,
     onRefreshAllTracking: () -> Unit,
     onSyncAllNow: () -> Unit,
     onImport: () -> Unit,
     onConnectPlatform: (ShoppingPlatform) -> Unit,
     onOpenSyncSettings: () -> Unit = {},
+    onOpenPhoneLookup: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LinearTheme.colors
@@ -1122,6 +1178,17 @@ fun FulfillmentAndQuickControlPanel(
                     modifier = Modifier.weight(1f),
                 )
             }
+            QuickControlButton(
+                icon = Icons.Filled.PhoneAndroid,
+                label = if (userPhone.length >= 4) {
+                    "手机号查各大快递（尾号 ${userPhone.takeLast(4)}）"
+                } else {
+                    "设置手机号 · 实时查各大快递"
+                },
+                accent = colors.blue,
+                onClick = onOpenPhoneLookup,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }

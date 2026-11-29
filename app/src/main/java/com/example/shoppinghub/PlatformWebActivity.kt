@@ -40,7 +40,9 @@ import com.example.shoppinghub.data.model.Shipment
 import com.example.shoppinghub.data.model.ShipmentEvent
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.repository.LocalOrderRepository
+import com.example.shoppinghub.data.tracking.CapturedParcel
 import com.example.shoppinghub.data.tracking.ExpressCarrierDetector
+import com.example.shoppinghub.data.tracking.ExpressPhoneLookup
 import com.example.shoppinghub.data.tracking.ParcelMessageParser
 import com.example.shoppinghub.service.BackgroundOrderSyncManager
 import com.example.shoppinghub.ui.theme.LinearThemePrefs
@@ -60,10 +62,17 @@ class PlatformWebActivity : ComponentActivity() {
     private lateinit var startUrl: String
     private var inspectOnly: Boolean = false
     private var inspectOrderId: String? = null
+    private var inspectOrderNumber: String? = null
     private var inspectTrackingNo: String? = null
     private var inspectCarrier: String = ""
+    private var platformLogisticsInspect: Boolean = false
+    private var phoneLookup: Boolean = false
+    private var userPhone: String = ""
+    private var lookupTitle: String = ""
     private var inspectExtracted: Boolean = false
     private var inspectExtractRunnable: Runnable? = null
+    private var phoneExtractRunnable: Runnable? = null
+    private val capturedTrackingNumbers = linkedSetOf<String>()
     private lateinit var webView: WebView
     private lateinit var addressInput: EditText
     private lateinit var pageStatus: TextView
@@ -92,9 +101,14 @@ class PlatformWebActivity : ComponentActivity() {
             ?: "https://www.douyin.com/"
         inspectOnly = intent.getBooleanExtra(EXTRA_INSPECT_ONLY, false)
         inspectOrderId = intent.getStringExtra(EXTRA_ORDER_ID)?.takeIf(String::isNotBlank)
+        inspectOrderNumber = intent.getStringExtra(EXTRA_ORDER_NUMBER)?.takeIf(String::isNotBlank)
         inspectTrackingNo = intent.getStringExtra(EXTRA_TRACKING_NO)?.takeIf(String::isNotBlank)
         inspectCarrier = intent.getStringExtra(EXTRA_CARRIER).orEmpty().trim()
-        desktopUaMode = PlatformSessionStore.isDesktopUaPreferred(this, platform)
+        platformLogisticsInspect = intent.getBooleanExtra(EXTRA_PLATFORM_ORDER_LOGISTICS, false)
+        phoneLookup = intent.getBooleanExtra(EXTRA_PHONE_LOOKUP, false)
+        userPhone = intent.getStringExtra(EXTRA_USER_PHONE).orEmpty().filter(Char::isDigit).take(11)
+        lookupTitle = intent.getStringExtra(EXTRA_LOOKUP_TITLE).orEmpty().trim()
+        desktopUaMode = if (phoneLookup) false else PlatformSessionStore.isDesktopUaPreferred(this, platform)
 
         if (!inspectOnly) {
             BackgroundOrderSyncManager.getInstance(applicationContext).acquireInteractiveLogin(loginSessionToken)
@@ -139,7 +153,11 @@ class PlatformWebActivity : ComponentActivity() {
             setOnClickListener { finish() }
         }, LinearLayout.LayoutParams(dp(72), dp(40)))
         header.addView(TextView(this).apply {
-            text = if (inspectOnly) "实时快递查询" else "${platform.label}登录授权"
+            text = when {
+                phoneLookup && lookupTitle.isNotBlank() -> "$lookupTitle · 手机号查件"
+                inspectOnly -> "实时快递查询"
+                else -> "${platform.label}登录授权"
+            }
             textSize = 17f
             setTextColor(inkColor)
             typeface = Typeface.DEFAULT_BOLD
@@ -182,6 +200,9 @@ class PlatformWebActivity : ComponentActivity() {
 
         pageStatus = TextView(this).apply {
             text = when {
+                phoneLookup && userPhone.isNotBlank() ->
+                    "正在加载$lookupTitle · 将自动预填手机号 ${ExpressPhoneLookup.maskPhone(userPhone)}，登录后自动同步快件"
+                phoneLookup -> "正在加载$lookupTitle · 登录后可点击下方“提取快件”同步到购齐"
                 inspectOnly -> "正在加载物流查询页面…"
                 platform == ShoppingPlatform.PDD -> "当前为网页浏览器模式（避免挤掉手机端拼多多），可登录或导入浏览器 Cookie…"
                 else -> "请完成${platform.label}登录，登录后每次进入购齐将自动扫描同步…"
@@ -207,6 +228,8 @@ class PlatformWebActivity : ComponentActivity() {
                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                     addressInput.setText(url)
                     pageStatus.text = "正在加载页面…"
+                    inspectExtractRunnable?.let { scanHandler.removeCallbacks(it) }
+                    phoneExtractRunnable?.let { scanHandler.removeCallbacks(it) }
                     if (!inspectOnly) {
                         if (url != "about:blank") {
                             scanGeneration++
@@ -215,6 +238,8 @@ class PlatformWebActivity : ComponentActivity() {
                                 scheduleScan()
                             }
                         }
+                        view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
+                    } else if (platformLogisticsInspect && url != "about:blank") {
                         view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
                     }
                 }
@@ -230,7 +255,15 @@ class PlatformWebActivity : ComponentActivity() {
                         }
                     } else {
                         pageStatus.text = if (host.isBlank()) "页面已加载" else "页面已加载 · $host"
-                        if (!inspectExtracted && !inspectOrderId.isNullOrBlank() && !inspectTrackingNo.isNullOrBlank()) {
+                        if (phoneLookup) {
+                            if (userPhone.isNotBlank()) {
+                                view.evaluateJavascript(ExpressPhoneLookup.buildPhoneAutofillScript(userPhone), null)
+                            }
+                            schedulePhoneParcelExtraction()
+                        } else if (platformLogisticsInspect) {
+                            view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
+                            schedulePlatformLogisticsExtraction(0)
+                        } else if (!inspectExtracted && !inspectOrderId.isNullOrBlank() && !inspectTrackingNo.isNullOrBlank()) {
                             scheduleInspectExtraction(0)
                         }
                     }
@@ -271,9 +304,26 @@ class PlatformWebActivity : ComponentActivity() {
             setOnClickListener { webView.reload() }
         }, controlParams())
         controls.addView(styleControlButton(Button(this)).apply {
-            text = "订单页"
+            text = if (inspectOnly) "查件页" else "订单页"
             setOnClickListener { webView.loadUrl(startUrl) }
         }, controlParams())
+        if (phoneLookup) {
+            if (userPhone.isNotBlank()) {
+                controls.addView(styleControlButton(Button(this)).apply {
+                    text = "填手机号"
+                    setOnClickListener {
+                        webView.evaluateJavascript(ExpressPhoneLookup.buildPhoneAutofillScript(userPhone)) { result ->
+                            val msg = if (result?.trim() == "true") "已填入手机号" else "当前页未找到手机号输入框，可手动输入"
+                            Toast.makeText(this@PlatformWebActivity, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }, LinearLayout.LayoutParams(0, dp(40), 0.95f).apply { leftMargin = dp(4) })
+            }
+            controls.addView(styleControlButton(Button(this), accent = true).apply {
+                text = "提取快件"
+                setOnClickListener { extractPhoneParcelsFromPage(showEmptyToast = true) }
+            }, LinearLayout.LayoutParams(0, dp(40), 0.95f).apply { leftMargin = dp(4) })
+        }
         if (!inspectOnly) {
             controls.addView(styleControlButton(Button(this)).apply {
                 text = if (desktopUaMode) "网页版" else "触屏版"
@@ -516,6 +566,57 @@ class PlatformWebActivity : ComponentActivity() {
         finish()
     }
 
+    private fun schedulePlatformLogisticsExtraction(attempt: Int) {
+        if (!platformLogisticsInspect || inspectExtracted || isFinishing || isDestroyed) return
+        if (attempt >= INSPECT_EXTRACT_MAX_ATTEMPTS) return
+        inspectExtractRunnable?.let { scanHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            if (!platformLogisticsInspect || inspectExtracted || isFinishing || isDestroyed || !::webView.isInitialized) {
+                return@Runnable
+            }
+            val orderNo = inspectOrderNumber ?: return@Runnable
+            webView.evaluateJavascript(PlatformOrderPageScript.EXTRACT_ACTIVE_DETAIL_PAGE_SCRIPT) { encoded ->
+                if (!platformLogisticsInspect || inspectExtracted || isFinishing || isDestroyed) return@evaluateJavascript
+                val json = WebSyncPayloadDecoder.parsePayload(encoded)
+                val patch = json?.let { WebSyncPayloadDecoder.parseDetailPatch(it, fallbackOrderNumber = orderNo) }
+                val hasUseful = patch != null && (
+                    !patch.shippingAddress.isNullOrBlank() ||
+                        !patch.trackingNo.isNullOrBlank() ||
+                        patch.events.isNotEmpty() ||
+                        !patch.etaHint.isNullOrBlank() ||
+                        !patch.pickupCode.isNullOrBlank()
+                    )
+                if (!hasUseful || (patch?.trackingNo.isNullOrBlank() && patch?.events.isNullOrEmpty() && attempt + 1 < 4)) {
+                    schedulePlatformLogisticsExtraction(attempt + 1)
+                    if (!hasUseful) return@evaluateJavascript
+                } else {
+                    inspectExtracted = true
+                }
+                val validPatch = patch ?: return@evaluateJavascript
+                cookieFlushExecutor.execute {
+                    val updated = runCatching {
+                        LocalOrderRepository.getInstance(applicationContext)
+                            .applyDetailPatches(platform, listOf(validPatch))
+                    }.getOrDefault(0)
+                    if (updated > 0) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                pageStatus.text = buildString {
+                                    append("已从${platform.label}同步最新信息")
+                                    validPatch.trackingNo?.let { append(" · 单号 $it") }
+                                    if (validPatch.events.isNotEmpty()) append(" · ${validPatch.events.size} 条轨迹")
+                                    if (!validPatch.shippingAddress.isNullOrBlank()) append(" · 已更新地址")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        inspectExtractRunnable = runnable
+        scanHandler.postDelayed(runnable, INSPECT_EXTRACT_INTERVAL_MS)
+    }
+
     private fun scheduleInspectExtraction(attempt: Int) {
         if (!inspectOnly || inspectExtracted || isFinishing || isDestroyed) return
         if (attempt >= INSPECT_EXTRACT_MAX_ATTEMPTS) return
@@ -613,6 +714,95 @@ class PlatformWebActivity : ComponentActivity() {
         return Instant.now()
     }
 
+    private fun schedulePhoneParcelExtraction() {
+        if (!phoneLookup || isFinishing || isDestroyed) return
+        phoneExtractRunnable?.let { scanHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            if (!phoneLookup || isFinishing || isDestroyed || !::webView.isInitialized) return@Runnable
+            extractPhoneParcelsFromPage(showEmptyToast = false) {
+                schedulePhoneParcelExtraction()
+            }
+        }
+        phoneExtractRunnable = runnable
+        scanHandler.postDelayed(runnable, PHONE_EXTRACT_INTERVAL_MS)
+    }
+
+    private fun extractPhoneParcelsFromPage(
+        showEmptyToast: Boolean,
+        onComplete: (Int) -> Unit = {},
+    ) {
+        if (!::webView.isInitialized || isFinishing || isDestroyed) return
+        val carrierHint = inspectCarrier.ifBlank { lookupTitle }
+        webView.evaluateJavascript(ExpressPhoneLookup.buildParcelExtractScript(carrierHint, userPhone)) { encoded ->
+            if (isFinishing || isDestroyed) return@evaluateJavascript
+            val payload = WebSyncPayloadDecoder.parsePayload(encoded)
+            val items = payload?.optJSONArray("items")
+            if (items == null || items.length() == 0) {
+                if (showEmptyToast) {
+                    Toast.makeText(this, "当前页暂未发现快件单号，请先完成登录验证", Toast.LENGTH_SHORT).show()
+                }
+                onComplete(0)
+                return@evaluateJavascript
+            }
+
+            val parsedParcels = (0 until items.length()).mapNotNull { idx ->
+                val obj = items.optJSONObject(idx) ?: return@mapNotNull null
+                val trackingNo = obj.optString("trackingNo").trim().uppercase()
+                if (trackingNo.length < 10 || trackingNo in capturedTrackingNumbers) return@mapNotNull null
+                val snippet = obj.optString("snippet").trim()
+                val rawCarrier = obj.optString("carrier").trim().ifBlank { carrierHint }
+                val resolvedCarrier = ExpressCarrierDetector.detect(rawCarrier, trackingNo)?.displayName
+                    ?: rawCarrier.ifBlank { PLACEHOLDER_CARRIER }
+                val inferredPlatform = when {
+                    resolvedCarrier.contains("京东") || snippet.contains("京东") -> ShoppingPlatform.JD
+                    snippet.contains("拼多多") -> ShoppingPlatform.PDD
+                    snippet.contains("抖音") -> ShoppingPlatform.DOUYIN
+                    snippet.contains("天猫") -> ShoppingPlatform.TMALL
+                    else -> ShoppingPlatform.TAOBAO
+                }
+                val pickupCode = obj.optString("pickupCode").trim().takeIf(String::isNotEmpty)
+                val pickupStation = obj.optString("pickupStation").trim().takeIf(String::isNotEmpty)
+                val isDelivered = pickupCode == null && !ParcelMessageParser.isProxyPickupDelivered(snippet) &&
+                    listOf("已签收", "签收人", "已取件", "已取出").any(snippet::contains)
+                val status = if (isDelivered) OrderStatus.DELIVERED else OrderStatus.SHIPPING
+                capturedTrackingNumbers.add(trackingNo)
+                CapturedParcel(
+                    platform = inferredPlatform,
+                    title = "${resolvedCarrier}包裹（$trackingNo）",
+                    carrier = resolvedCarrier,
+                    trackingNo = trackingNo,
+                    pickupCode = pickupCode,
+                    pickupStation = pickupStation,
+                    status = status,
+                    eventDescription = snippet.ifBlank { "$resolvedCarrier · $trackingNo" },
+                    dedupeKey = "PHONE-$trackingNo",
+                )
+            }
+
+            if (parsedParcels.isEmpty()) {
+                if (showEmptyToast) {
+                    Toast.makeText(this, "未发现新增快件（已识别过或暂无单号）", Toast.LENGTH_SHORT).show()
+                }
+                onComplete(0)
+                return@evaluateJavascript
+            }
+
+            cookieFlushExecutor.execute {
+                val repo = LocalOrderRepository.getInstance(applicationContext)
+                parsedParcels.forEach { repo.upsertCapturedParcel(it) }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        pageStatus.text = "已自动同步 ${parsedParcels.size} 笔快件到购齐（累计 ${capturedTrackingNumbers.size} 笔）"
+                        if (showEmptyToast) {
+                            Toast.makeText(this, "已导入 ${parsedParcels.size} 笔快件", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            onComplete(parsedParcels.size)
+        }
+    }
+
     private fun scheduleScan() {
         if (scanActive && !isFinishing && !isDestroyed) {
             scanHandler.removeCallbacks(scanRunnable)
@@ -620,7 +810,16 @@ class PlatformWebActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (phoneLookup && ::webView.isInitialized) {
+            schedulePhoneParcelExtraction()
+        }
+    }
+
     override fun onPause() {
+        inspectExtractRunnable?.let { scanHandler.removeCallbacks(it) }
+        phoneExtractRunnable?.let { scanHandler.removeCallbacks(it) }
         super.onPause()
         flushCookies()
     }
@@ -670,14 +869,20 @@ class PlatformWebActivity : ComponentActivity() {
         private const val EXTRA_OVERRIDE_URL = "com.example.shoppinghub.extra.OVERRIDE_URL"
         private const val EXTRA_INSPECT_ONLY = "com.example.shoppinghub.extra.INSPECT_ONLY"
         private const val EXTRA_ORDER_ID = "com.example.shoppinghub.extra.ORDER_ID"
+        private const val EXTRA_ORDER_NUMBER = "com.example.shoppinghub.extra.ORDER_NUMBER"
         private const val EXTRA_TRACKING_NO = "com.example.shoppinghub.extra.TRACKING_NO"
         private const val EXTRA_CARRIER = "com.example.shoppinghub.extra.CARRIER"
+        private const val EXTRA_PLATFORM_ORDER_LOGISTICS = "com.example.shoppinghub.extra.PLATFORM_ORDER_LOGISTICS"
+        private const val EXTRA_PHONE_LOOKUP = "com.example.shoppinghub.extra.PHONE_LOOKUP"
+        private const val EXTRA_USER_PHONE = "com.example.shoppinghub.extra.USER_PHONE"
+        private const val EXTRA_LOOKUP_TITLE = "com.example.shoppinghub.extra.LOOKUP_TITLE"
 
         private const val SCAN_INITIAL_DELAY_MS = 900L
         private const val SCAN_INTERVAL_MS = 1_000L
         private const val EVAL_CALLBACK_TIMEOUT_MS = 6_000L
         private const val INSPECT_EXTRACT_INTERVAL_MS = 1_000L
         private const val INSPECT_EXTRACT_MAX_ATTEMPTS = 8
+        private const val PHONE_EXTRACT_INTERVAL_MS = 2_500L
 
         private val INSPECT_TIME_FORMATTERS = listOf(
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"),
@@ -745,5 +950,48 @@ class PlatformWebActivity : ComponentActivity() {
                 .putExtra(EXTRA_ORDER_ID, orderId)
                 .putExtra(EXTRA_TRACKING_NO, trackingNo)
                 .putExtra(EXTRA_CARRIER, carrier)
+
+        /** 打开购物平台原生物流/订单详情页查看最新轨迹，并自动同步运单号、轨迹、地址回写本地订单 */
+        fun createPlatformOrderLogisticsIntent(
+            context: Context,
+            platform: ShoppingPlatform,
+            orderId: String,
+            orderNumber: String,
+            trackingNo: String = "",
+            carrier: String = "",
+        ): Intent {
+            val platformUrl = PlatformOrderPageScript.logisticsUrlFor(platform, orderNumber)
+                ?: PlatformOrderPageScript.detailUrlFor(platform, orderNumber)
+            val usePlatformPage = platformUrl != null &&
+                (PlatformSessionStore.isConnected(context, platform) || trackingNo.isBlank())
+            return if (usePlatformPage) {
+                Intent(context, PlatformWebActivity::class.java)
+                    .putExtra(EXTRA_PLATFORM, platform.name)
+                    .putExtra(EXTRA_OVERRIDE_URL, platformUrl)
+                    .putExtra(EXTRA_INSPECT_ONLY, true)
+                    .putExtra(EXTRA_PLATFORM_ORDER_LOGISTICS, true)
+                    .putExtra(EXTRA_ORDER_ID, orderId)
+                    .putExtra(EXTRA_ORDER_NUMBER, orderNumber)
+                    .putExtra(EXTRA_TRACKING_NO, trackingNo)
+                    .putExtra(EXTRA_CARRIER, carrier)
+            } else {
+                createTrackingLookupIntent(context, platform, trackingNo, orderId, carrier)
+            }
+        }
+
+        fun createPhoneCarrierLookupIntent(
+            context: Context,
+            carrierName: String,
+            lookupUrl: String,
+            userPhone: String,
+        ): Intent =
+            Intent(context, PlatformWebActivity::class.java)
+                .putExtra(EXTRA_PLATFORM, ShoppingPlatform.TAOBAO.name)
+                .putExtra(EXTRA_OVERRIDE_URL, lookupUrl)
+                .putExtra(EXTRA_INSPECT_ONLY, true)
+                .putExtra(EXTRA_PHONE_LOOKUP, true)
+                .putExtra(EXTRA_CARRIER, carrierName)
+                .putExtra(EXTRA_LOOKUP_TITLE, carrierName)
+                .putExtra(EXTRA_USER_PHONE, userPhone)
     }
 }

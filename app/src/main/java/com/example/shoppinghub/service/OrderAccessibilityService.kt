@@ -92,14 +92,17 @@ class OrderAccessibilityService : AccessibilityService() {
         ) ?: return
 
         runCatching {
-            val savedOrder = LocalOrderRepository.getInstance(applicationContext).upsertCapturedOrder(captured)
-            val summary = buildSummary(captured)
-            AccessibilityCaptureStore.recordCapture(applicationContext, summary)
-            postCapturedNotification(captured)
+            val (savedOrder, isNewlyCreated) = LocalOrderRepository.getInstance(applicationContext)
+                .upsertCapturedOrderWithMeta(captured)
+            if (isNewlyCreated) {
+                val summary = buildSummary(captured)
+                AccessibilityCaptureStore.recordCapture(applicationContext, summary)
+                postCapturedNotification(captured)
+            }
 
             val bounds = captured.productImageBounds
             val needsLocalThumb = savedOrder.items.firstOrNull()?.imageUrl.isNullOrBlank() && bounds != null
-            if (needsLocalThumb && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && bounds != null) {
+            if (needsLocalThumb && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 captureProductThumbnailApi30(savedOrder.id, captured.dedupeKey, bounds)
             }
 
