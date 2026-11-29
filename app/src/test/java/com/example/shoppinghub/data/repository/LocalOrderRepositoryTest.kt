@@ -387,4 +387,57 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
         val upgraded = repository.observeOrders().first().first { it.id == "ORDER-JD-JD_AVIF" }
         assertEquals("https://img10.360buyimg.com/n1/jfs/t1/old.jpg", upgraded.items.single().imageUrl)
     }
+
+    @Test
+    fun supportsOtherPlatformParcelsAndMatchesUniqueToShipOrderAcrossPlatforms() = runBlocking {
+        val storageFile = File(tempFolder.root, "other_parcel.json")
+        var persistedOrders = listOf(
+            Order(
+                id = "ORDER-PDD-261129-778899",
+                platform = ShoppingPlatform.PDD,
+                title = "纯棉浴巾两条装",
+                items = listOf(OrderItem("纯棉浴巾两条装")),
+                totalAmountFen = 3990,
+                status = OrderStatus.TO_SHIP,
+                createdAt = Instant.parse("2026-11-29T01:00:00Z"),
+            ),
+        )
+        val repository = LocalOrderRepository(
+            storageFile = storageFile,
+            asyncPreload = false,
+            readOrdersOverride = { persistedOrders },
+            writeOrdersOverride = { persistedOrders = it },
+        )
+
+        val standalone = repository.upsertCapturedParcel(
+            CapturedParcel(
+                platform = ShoppingPlatform.OTHER,
+                title = "顺丰速运包裹",
+                carrier = "顺丰速运",
+                trackingNo = "SF5566778899",
+                pickupCode = "2-1-3005",
+                pickupStation = "菜鸟驿站",
+                status = OrderStatus.SHIPPING,
+                eventDescription = "取件码 2-1-3005",
+                dedupeKey = "SF5566778899",
+            ),
+        )
+        assertEquals(ShoppingPlatform.OTHER, standalone.platform)
+
+        val matched = repository.upsertCapturedParcel(
+            CapturedParcel(
+                platform = ShoppingPlatform.OTHER,
+                title = "纯棉浴巾两条装",
+                carrier = "中通快递",
+                trackingNo = "781234560001",
+                pickupCode = null,
+                pickupStation = null,
+                status = OrderStatus.SHIPPING,
+                eventDescription = "已发出",
+                dedupeKey = "781234560001",
+            ),
+        )
+        assertEquals(ShoppingPlatform.PDD, matched.platform)
+        assertEquals("ORDER-PDD-261129-778899", matched.id)
+    }
 }

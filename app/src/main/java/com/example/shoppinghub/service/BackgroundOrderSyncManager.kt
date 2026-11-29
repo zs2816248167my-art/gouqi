@@ -9,6 +9,7 @@ import com.example.shoppinghub.PlatformAutoSyncWebView
 import com.example.shoppinghub.data.integration.PlatformSessionStore
 import com.example.shoppinghub.data.integration.SyncMode
 import com.example.shoppinghub.data.integration.SyncPolicy
+import com.example.shoppinghub.data.model.Order
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.repository.LocalOrderRepository
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -111,6 +112,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     }
 
     fun onPlatformConnected(platform: ShoppingPlatform, immediateFullSync: Boolean = true) {
+        if (platform !in ShoppingPlatform.syncablePlatforms) return
         PlatformSessionStore.markConnected(appContext, platform)
         refreshFromStore()
         OrderAutoSyncService.syncServiceState(appContext)
@@ -172,6 +174,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
 
     fun syncPlatformNow(platform: ShoppingPlatform, forceFull: Boolean = true) {
         runOnMain {
+            if (platform !in ShoppingPlatform.syncablePlatforms) return@runOnMain
             if (!PlatformSessionStore.isConnected(appContext, platform)) return@runOnMain
             if (interactiveLoginActive) return@runOnMain
             if (!isNetworkAvailable()) {
@@ -183,6 +186,70 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                 forceFull = forceFull,
             )
             launchWorkerSync(platform, mode, prioritize = true, delayMs = 0L)
+        }
+    }
+
+    /** 静默调度单笔订单的平台详情页与物流轨迹页补全查询，供打开订单详情或手动查询时自动调用。 */
+    fun enrichOrderDetailsInBackground(
+        order: Order,
+        onComplete: (Boolean, String) -> Unit,
+    ) {
+        runOnMain {
+            val platform = order.platform
+            val orderNo = order.displayOrderNumber().trim()
+            if (platform !in ShoppingPlatform.syncablePlatforms || platform == ShoppingPlatform.DOUYIN) {
+                onComplete(false, "${platform.label}不支持自动网页详情同步")
+                return@runOnMain
+            }
+            if (!PlatformSessionStore.isConnected(appContext, platform)) {
+                onComplete(false, "${platform.label}未连接网页自动同步")
+                return@runOnMain
+            }
+            if (interactiveLoginActive) {
+                onComplete(false, "正在进行登录操作，请稍后再试")
+                return@runOnMain
+            }
+            if (!isNetworkAvailable()) {
+                onComplete(false, "当前无网络连接")
+                return@runOnMain
+            }
+            if (orderNo.isBlank() ||
+                orderNo.startsWith("AUTO-") ||
+                orderNo.startsWith("TRACK-") ||
+                orderNo.startsWith("PICKUP-")
+            ) {
+                onComplete(false, "缺少正式平台订单号，无法从平台补全详情")
+                return@runOnMain
+            }
+
+            val missing = repository.getOrderMissingInfo(order)
+            var finished = false
+            val safetyTimeout = Runnable {
+                if (!finished) {
+                    finished = true
+                    onComplete(false, "平台详情查询超时")
+                }
+            }
+            mainHandler.postDelayed(safetyTimeout, SINGLE_ENRICH_SAFETY_TIMEOUT_MS)
+
+            _state.update { it.copy(activePlatforms = it.activePlatforms + platform) }
+            ensureWorker(platform).enrichSingleOrder(
+                orderNumber = orderNo,
+                needAddress = missing.needAddress,
+                needLogistics = missing.needLogistics,
+                needImage = missing.needImage,
+            ) { updated ->
+                if (!finished) {
+                    finished = true
+                    mainHandler.removeCallbacks(safetyTimeout)
+                    val msg = if (updated) {
+                        "已自动从${platform.label}补全详情与物流信息"
+                    } else {
+                        "暂未从${platform.label}获取到新的详情或物流"
+                    }
+                    onComplete(updated, msg)
+                }
+            }
         }
     }
 
@@ -414,7 +481,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         val needsRelogin = connected.filterTo(linkedSetOf()) {
             PlatformSessionStore.needsRelogin(appContext, it)
         }
-        val statuses = ShoppingPlatform.entries.associateWith { platform ->
+        val statuses = ShoppingPlatform.syncablePlatforms.associateWith { platform ->
             when {
                 platform !in connected -> "未连接"
                 platform in needsRelogin -> "登录态已过期，请重新登录一次"
@@ -422,7 +489,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                     .ifBlank { "已连接，进入软件时自动扫描" }
             }
         }
-        val lastSync = ShoppingPlatform.entries.associateWith { platform ->
+        val lastSync = ShoppingPlatform.syncablePlatforms.associateWith { platform ->
             PlatformSessionStore.lastSyncAt(appContext, platform)
         }
         return BackgroundSyncState(
@@ -454,6 +521,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
 
     companion object {
         private const val ONE_SHOT_TIMEOUT_MS = 65_000L
+        private const val SINGLE_ENRICH_SAFETY_TIMEOUT_MS = 26_000L
         private const val ALIBABA_STAGGER_DELAY_MS = 1_800L
         private const val APP_RESUME_SCAN_DEBOUNCE_MS = 10_000L
 

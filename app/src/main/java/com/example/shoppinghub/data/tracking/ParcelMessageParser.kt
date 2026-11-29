@@ -94,7 +94,7 @@ object ParcelMessageParser {
             return null
         }
 
-        val platform = detectPlatform(combined, packageName)
+        val platform = detectPlatform(combined, packageName, trackingNo)
         val detectedCarrier = ExpressCarrierDetector.detect(combined, trackingNo)?.displayName.orEmpty()
         val status = detectStatus(combined, pickupCode)
         val title = extractProductTitle(combined, titleHint, platform, detectedCarrier, pickupStation)
@@ -217,17 +217,18 @@ object ParcelMessageParser {
         return ""
     }
 
-    private fun detectPlatform(text: String, packageName: String?): ShoppingPlatform {
+    private fun detectPlatform(text: String, packageName: String?, trackingNo: String = ""): ShoppingPlatform {
         packageName?.trim()?.lowercase()?.let { pkg ->
             packagePlatformMap[pkg]?.let { return it }
         }
+        val upperTrack = trackingNo.trim().uppercase()
         return when {
             text.contains("抖音商城") || text.contains("抖音") -> ShoppingPlatform.DOUYIN
             text.contains("天猫") -> ShoppingPlatform.TMALL
             text.contains("淘宝") -> ShoppingPlatform.TAOBAO
-            text.contains("京东") -> ShoppingPlatform.JD
-            text.contains("拼多多") -> ShoppingPlatform.PDD
-            else -> ShoppingPlatform.TAOBAO
+            text.contains("京东") || upperTrack.startsWith("JD") -> ShoppingPlatform.JD
+            text.contains("拼多多") || text.contains("多多买菜") -> ShoppingPlatform.PDD
+            else -> ShoppingPlatform.OTHER
         }
     }
 
@@ -274,7 +275,11 @@ object ParcelMessageParser {
             station != null -> station
             else -> platform.label
         }
-        return "${platform.label}包裹（$sourceLabel）"
+        return if (platform == ShoppingPlatform.OTHER) {
+            if (sourceLabel == platform.label) "快递包裹" else "${sourceLabel}包裹"
+        } else {
+            "${platform.label}包裹（$sourceLabel）"
+        }
     }
 
     private fun sha256Short(input: String): String {

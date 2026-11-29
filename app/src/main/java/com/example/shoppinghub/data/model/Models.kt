@@ -13,6 +13,11 @@ enum class ShoppingPlatform(val label: String) {
     TAOBAO("淘宝"),
     TMALL("天猫"),
     DOUYIN("抖音商城"),
+    OTHER("快递/其他");
+
+    companion object {
+        val syncablePlatforms: List<ShoppingPlatform> = listOf(JD, PDD, TAOBAO, TMALL, DOUYIN)
+    }
 }
 
 enum class OrderStatus(val label: String) {

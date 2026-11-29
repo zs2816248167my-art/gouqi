@@ -41,6 +41,16 @@ data class OrderDetailPatch(
     val etaHint: String? = null,
 )
 
+data class OrderMissingInfo(
+    val needAddress: Boolean,
+    val needTrackingNo: Boolean,
+    val needEvents: Boolean,
+    val needImage: Boolean,
+) {
+    val needLogistics: Boolean get() = needTrackingNo || needEvents
+    val hasAnyMissing: Boolean get() = needAddress || needLogistics || needImage
+}
+
 class LocalOrderRepository internal constructor(
     private val storageFile: File,
     private val legacyJsonProvider: () -> String? = { null },
@@ -550,35 +560,52 @@ class LocalOrderRepository internal constructor(
             .toSet()
     }
 
-    /** 返回近期缺少收货地址、运输中缺少运单号/轨迹或京东缺少有效商品图的订单纯订单号列表 */
-    fun findOrdersMissingDetails(platform: ShoppingPlatform, limit: Int = 8): List<String> = synchronized(lock) {
+    fun findOrderById(orderId: String): Order? = synchronized(lock) {
+        ensureLoadedLocked()
+        orders.value.firstOrNull { it.id == orderId }
+    }
+
+    fun getOrderMissingInfo(order: Order): OrderMissingInfo {
+        val missingAddress = order.shippingAddress.isNullOrBlank()
+        val canHaveLogistics = order.status != OrderStatus.TO_PAY &&
+            order.status != OrderStatus.CANCELED &&
+            order.status != OrderStatus.TO_SHIP
+        val missingTrackingNo = canHaveLogistics && order.shipment?.trackingNo.isNullOrBlank()
+        val missingEvents = canHaveLogistics && order.shipment?.events.isNullOrEmpty()
+        val firstImg = order.items.firstOrNull()?.imageUrl
+        val missingJdImage = order.platform == ShoppingPlatform.JD &&
+            (firstImg.isNullOrBlank() ||
+                firstImg.contains(".avif", ignoreCase = true) ||
+                firstImg.contains(".dpg", ignoreCase = true))
+        return OrderMissingInfo(
+            needAddress = missingAddress,
+            needTrackingNo = missingTrackingNo,
+            needEvents = missingEvents,
+            needImage = missingJdImage,
+        )
+    }
+
+    /** 返回近期缺少收货地址、运单号/轨迹或京东缺少有效商品图的订单纯订单号列表 */
+    fun findOrdersMissingDetails(platform: ShoppingPlatform, limit: Int = 12): List<String> = synchronized(lock) {
         ensureLoadedLocked()
         if (limit <= 0) return@synchronized emptyList()
         orders.value
             .asSequence()
             .filter { it.platform == platform && !it.isDemo && it.status != OrderStatus.CANCELED }
-            .filter { order ->
-                val missingAddress = order.shippingAddress.isNullOrBlank()
-                val missingTracking = order.status == OrderStatus.SHIPPING && order.shipment?.trackingNo.isNullOrBlank()
-                val missingShipmentEvents = order.status == OrderStatus.SHIPPING && order.shipment?.events.isNullOrEmpty()
-                val firstImg = order.items.firstOrNull()?.imageUrl
-                val missingJdImage = platform == ShoppingPlatform.JD &&
-                    (firstImg.isNullOrBlank() ||
-                        firstImg.contains(".avif", ignoreCase = true) ||
-                        firstImg.contains(".dpg", ignoreCase = true))
-                missingAddress || missingTracking || missingShipmentEvents || missingJdImage
-            }
+            .map { order -> order to getOrderMissingInfo(order) }
+            .filter { (_, missing) -> missing.hasAnyMissing }
             .sortedWith(
-                compareBy<Order>(
-                    { order ->
-                        val missingAddress = order.shippingAddress.isNullOrBlank()
-                        val missingTracking = order.status == OrderStatus.SHIPPING && order.shipment?.trackingNo.isNullOrBlank()
-                        val missingEvents = order.status == OrderStatus.SHIPPING && order.shipment?.events.isNullOrEmpty()
-                        if (missingAddress || missingTracking || missingEvents) 0 else 1
+                compareBy<Pair<Order, OrderMissingInfo>>(
+                    { (order, missing) ->
+                        when {
+                            !order.status.isTerminal && (missing.needAddress || missing.needLogistics) -> 0
+                            missing.needAddress || missing.needLogistics -> 1
+                            else -> 2
+                        }
                     },
-                ).thenByDescending(Order::createdAt),
+                ).thenByDescending { (order, _) -> order.createdAt },
             )
-            .map { it.displayOrderNumber() }
+            .map { (order, _) -> order.displayOrderNumber() }
             .filter { it.isNotBlank() && !it.startsWith("AUTO-") && !it.startsWith("TRACK-") && !it.startsWith("PICKUP-") }
             .distinct()
             .take(limit)
@@ -852,7 +879,7 @@ class LocalOrderRepository internal constructor(
         if (parcel.title.contains("包裹（") || parcel.title.endsWith("包裹")) return null
         val candidates = orders.value.filter { order ->
             !order.isDemo &&
-                order.platform == parcel.platform &&
+                (parcel.platform == ShoppingPlatform.OTHER || order.platform == parcel.platform) &&
                 order.status == OrderStatus.TO_SHIP &&
                 order.shipment?.trackingNo.isNullOrBlank() &&
                 isTitleRelated(order.title, parcel.title)

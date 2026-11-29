@@ -1,5 +1,6 @@
 package com.example.shoppinghub.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -67,6 +68,7 @@ fun DashboardScreen(
     onStatusSelected: (OrderStatus?) -> Unit,
     onSelectOrderMaxAgeDays: (Int) -> Unit = {},
     onImport: () -> Unit,
+    onImportScreenshot: () -> Unit = {},
     onCaptureClipboard: () -> Unit,
     onRefreshAllTracking: () -> Unit,
     onSyncAllNow: () -> Unit = {},
@@ -86,29 +88,43 @@ fun DashboardScreen(
     val previewOrders = remember(filteredOrders) { filteredOrders.take(DASHBOARD_PREVIEW_LIMIT) }
     val previewRows = remember(previewOrders) { previewOrders.chunked(2) }
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(
-            start = 16.dp,
-            top = 14.dp,
-            end = 16.dp,
-            bottom = 14.dp + bottomOverlayPadding,
-        ),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        item(key = "time_range_bar") {
+    Column(modifier = modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.chromeBg)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             DashboardTimeRangeBar(
                 selectedDays = orderMaxAgeDays,
                 onSelectDays = onSelectOrderMaxAgeDays,
             )
-        }
-        item(key = "platform_filter_bar") {
             DashboardPlatformBar(
                 selectedPlatform = selectedPlatform,
                 platformOrderCounts = platformOrderCounts,
                 onSelectPlatform = onPlatformSelected,
             )
         }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(colors.border),
+        )
+
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                top = 12.dp,
+                end = 16.dp,
+                bottom = 14.dp + bottomOverlayPadding,
+            ),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
         if (isExpanded) {
             item(key = "hero_kpi_row") {
                 StaggeredReveal(index = 0) {
@@ -210,6 +226,7 @@ fun DashboardScreen(
                             onRefreshAllTracking = onRefreshAllTracking,
                             onSyncAllNow = onSyncAllNow,
                             onImport = onImport,
+                            onImportScreenshot = onImportScreenshot,
                             onConnectPlatform = onConnectPlatform,
                             onOpenSyncSettings = onOpenSyncSettings,
                             onOpenPhoneLookup = onOpenPhoneLookup,
@@ -241,6 +258,7 @@ fun DashboardScreen(
                         onRefreshAllTracking = onRefreshAllTracking,
                         onSyncAllNow = onSyncAllNow,
                         onImport = onImport,
+                        onImportScreenshot = onImportScreenshot,
                         onConnectPlatform = onConnectPlatform,
                         onOpenSyncSettings = onOpenSyncSettings,
                         onOpenPhoneLookup = onOpenPhoneLookup,
@@ -358,6 +376,7 @@ fun DashboardScreen(
                     }
                 }
             }
+        }
         }
     }
 }

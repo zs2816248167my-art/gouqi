@@ -81,12 +81,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -332,35 +329,33 @@ fun AnimatedSplitCurrencyText(
     val integerPart = IntegerGroupingFormatter.format(absFen / 100L)
     val fractionPart = ".%02d".format(Locale.US, absFen % 100L)
 
-    val text = buildAnnotatedString {
-        withStyle(
-            SpanStyle(
-                color = color,
-                fontSize = integerFontSize,
-                fontWeight = fontWeight,
-                letterSpacing = (-1.1).sp,
-            ),
-        ) {
-            append("$sign$integerPart")
-        }
-        withStyle(
-            SpanStyle(
-                color = color.copy(alpha = 0.72f),
-                fontSize = fractionFontSize,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = (-0.3).sp,
-            ),
-        ) {
-            append(fractionPart)
-        }
-    }
-    Text(
-        text = text,
-        style = TabularNumberStyle,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
+    Row(
         modifier = modifier,
-    )
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        Text(
+            text = "$sign$integerPart",
+            color = color,
+            fontSize = integerFontSize,
+            fontWeight = fontWeight,
+            letterSpacing = (-0.8).sp,
+            style = TabularNumberStyle,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.alignByBaseline(),
+        )
+        Text(
+            text = fractionPart,
+            color = color.copy(alpha = 0.72f),
+            fontSize = fractionFontSize,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.2).sp,
+            style = TabularNumberStyle,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.alignByBaseline(),
+        )
+    }
 }
 
 /**

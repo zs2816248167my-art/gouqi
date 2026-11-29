@@ -86,6 +86,7 @@ fun platformColor(platform: ShoppingPlatform, isDark: Boolean = true): Color = w
     ShoppingPlatform.TAOBAO -> if (isDark) Color(0xFFFF8533) else Color(0xFFFF6A00)
     ShoppingPlatform.TMALL -> if (isDark) Color(0xFFF472B6) else Color(0xFFE53975)
     ShoppingPlatform.DOUYIN -> if (isDark) Color(0xFF22D3EE) else Color(0xFF1E293B)
+    ShoppingPlatform.OTHER -> if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B)
 }
 
 fun statusColor(status: OrderStatus, colors: LinearColors = LinearDarkColors): Color = when (status) {

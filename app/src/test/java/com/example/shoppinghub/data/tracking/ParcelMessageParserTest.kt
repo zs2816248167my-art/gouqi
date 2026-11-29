@@ -103,6 +103,23 @@ class ParcelMessageParserTest {
             text = "您的包裹已发货 联系电话 15612346129",
         )
         assertNotNull(phoneOnly)
-        assertEquals("", phoneOnly!!.trackingNo)
+        assertEquals(ShoppingPlatform.OTHER, phoneOnly!!.platform)
+        assertEquals("", phoneOnly.trackingNo)
+    }
+
+    @Test
+    fun classifiesPlainExpressMessagesAsOtherAndJdTrackingAsJd() {
+        val plainExpress = ParcelMessageParser.parse(
+            text = "【菜鸟驿站】您的包裹已到站，取件码：6-1-2088，韵达快递单号 4312345678901，请及时取件。",
+        )
+        assertNotNull(plainExpress)
+        assertEquals(ShoppingPlatform.OTHER, plainExpress!!.platform)
+        assertEquals("韵达快递包裹", plainExpress.title)
+
+        val jdTracking = ParcelMessageParser.parse(
+            text = "您的包裹已由顺丰转京东派送，运单号 JDX9988776655。",
+        )
+        assertNotNull(jdTracking)
+        assertEquals(ShoppingPlatform.JD, jdTracking!!.platform)
     }
 }

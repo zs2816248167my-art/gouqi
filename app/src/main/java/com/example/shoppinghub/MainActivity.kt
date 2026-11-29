@@ -46,6 +46,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ContentPasteSearch
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Home
@@ -102,6 +103,7 @@ import com.example.shoppinghub.ui.components.LivePulseDot
 import com.example.shoppinghub.ui.components.OrderDetailDialog
 import com.example.shoppinghub.ui.components.OrderEditorDialog
 import com.example.shoppinghub.ui.components.PhoneExpressLookupDialog
+import com.example.shoppinghub.ui.components.ScreenshotImportDialog
 import com.example.shoppinghub.ui.components.linearPressScale
 import com.example.shoppinghub.ui.components.readPlainClipboard
 import com.example.shoppinghub.ui.screens.DashboardScreen
@@ -144,6 +146,7 @@ private fun ShoppingHubApp(
     var selectedOrderId by rememberSaveable { mutableStateOf<String?>(null) }
     var editorOrderId by rememberSaveable { mutableStateOf<String?>(null) }
     var showOrderEditor by rememberSaveable { mutableStateOf(false) }
+    var showScreenshotImportDialog by rememberSaveable { mutableStateOf(false) }
     var showPhoneLookupDialog by rememberSaveable { mutableStateOf(false) }
     var pendingDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var requestedNotificationPerm by rememberSaveable { mutableStateOf(false) }
@@ -393,6 +396,10 @@ private fun ShoppingHubApp(
                                 LinearHaptics.tick(view)
                                 captureFromClipboardAction()
                             },
+                            onImportScreenshot = {
+                                LinearHaptics.tick(view)
+                                showScreenshotImportDialog = true
+                            },
                             onImportCsv = {
                                 LinearHaptics.tick(view)
                                 importPicker.launch(CSV_MIME_TYPES)
@@ -444,6 +451,7 @@ private fun ShoppingHubApp(
                                 onStatusSelected = viewModel::setDashboardStatus,
                                 onSelectOrderMaxAgeDays = viewModel::setOrderMaxAgeDays,
                                 onImport = { importPicker.launch(CSV_MIME_TYPES) },
+                                onImportScreenshot = { showScreenshotImportDialog = true },
                                 onCaptureClipboard = captureFromClipboardAction,
                                 onRefreshAllTracking = {
                                     viewModel.refreshAllShippingTracking { message ->
@@ -493,6 +501,7 @@ private fun ShoppingHubApp(
                                 onSortChanged = viewModel::setOrdersSort,
                                 onResetFilters = viewModel::clearOrdersFilters,
                                 onImport = { importPicker.launch(CSV_MIME_TYPES) },
+                                onImportScreenshot = { showScreenshotImportDialog = true },
                                 onCopied = { message -> scope.launch { snackbarHostState.showSnackbar(message) } },
                                 onOrderClick = { selectedOrderId = it.id },
                             )
@@ -521,6 +530,7 @@ private fun ShoppingHubApp(
                                 }.orEmpty(),
                                 bottomOverlayPadding = bottomOverlayPadding,
                                 onImport = { importPicker.launch(CSV_MIME_TYPES) },
+                                onImportScreenshot = { showScreenshotImportDialog = true },
                                 onExportOrders = { ordersExporter.launch("购齐订单导出.csv") },
                                 onExportTemplate = { templateExporter.launch("购齐订单导入模板.csv") },
                                 onConnectPlatform = { platform ->
@@ -639,8 +649,24 @@ private fun ShoppingHubApp(
         }
 
         selectedOrder?.let { order ->
+            val openOrderWebFallback = {
+                val trackingNo = order.shipment?.trackingNo.orEmpty()
+                val carrier = order.shipment?.displayCarrier.orEmpty()
+                context.startActivity(
+                    PlatformWebActivity.createPlatformOrderLogisticsIntent(
+                        context = context,
+                        platform = order.platform,
+                        orderId = order.id,
+                        orderNumber = order.displayOrderNumber(),
+                        trackingNo = trackingNo,
+                        carrier = carrier,
+                        preferDetailPage = order.shippingAddress.isNullOrBlank(),
+                    ),
+                )
+            }
             OrderDetailDialog(
                 order = order,
+                isAutoEnriching = order.id in uiState.enrichingOrderIds,
                 onDismiss = { selectedOrderId = null },
                 onEdit = {
                     editorOrderId = order.id
@@ -663,32 +689,42 @@ private fun ShoppingHubApp(
                         }
                     }
                 },
+                onAutoEnrich = {
+                    viewModel.autoEnrichOrder(order, force = false)
+                },
                 onRefreshTracking = {
                     viewModel.refreshOrderTracking(order) { success, message ->
-                        if (!success && message == "NO_API_CONFIG") {
-                            val trackingNo = order.shipment?.trackingNo.orEmpty()
-                            val carrier = order.shipment?.displayCarrier.orEmpty()
-                            context.startActivity(
-                                PlatformWebActivity.createPlatformOrderLogisticsIntent(
-                                    context = context,
-                                    platform = order.platform,
-                                    orderId = order.id,
-                                    orderNumber = order.displayOrderNumber(),
-                                    trackingNo = trackingNo,
-                                    carrier = carrier,
-                                ),
-                            )
+                        if (!success && (message == "OPEN_WEB_FALLBACK" || message == "NO_API_CONFIG")) {
+                            openOrderWebFallback()
                         } else {
                             scope.launch {
                                 snackbarHostState.showSnackbar(
-                                    if (success) "物流已更新：$message" else message,
+                                    if (success) message else message,
                                 )
                             }
                         }
                     }
                 },
+                onOpenWebLogistics = openOrderWebFallback,
                 onCopied = { message ->
                     scope.launch { snackbarHostState.showSnackbar(message) }
+                },
+            )
+        }
+
+        if (showScreenshotImportDialog) {
+            ScreenshotImportDialog(
+                onDismiss = { showScreenshotImportDialog = false },
+                onImportOrder = { importedOrder ->
+                    viewModel.importScreenshotOrder(importedOrder) { saved, merged ->
+                        showScreenshotImportDialog = false
+                        val tip = if (merged) {
+                            "已将截图信息合并更新到「${saved.title}」"
+                        } else {
+                            "已从截图导入 ${saved.platform.label} 订单「${saved.title}」"
+                        }
+                        scope.launch { snackbarHostState.showSnackbar(tip) }
+                    }
                 },
             )
         }
@@ -782,6 +818,7 @@ private fun AppleLinearTopBar(
     onStatusPillClick: () -> Unit,
     onToggleTheme: () -> Unit,
     onCaptureClipboard: () -> Unit,
+    onImportScreenshot: () -> Unit,
     onImportCsv: () -> Unit,
     onAddOrder: () -> Unit,
 ) {
@@ -830,6 +867,12 @@ private fun AppleLinearTopBar(
                         contentDescription = "识别剪切板快递",
                         tint = colors.accentBright,
                         onClick = onCaptureClipboard,
+                    )
+                    TopBarCircleChip(
+                        icon = Icons.Filled.AddPhotoAlternate,
+                        contentDescription = "截图导入订单",
+                        tint = colors.amber,
+                        onClick = onImportScreenshot,
                     )
                     TopBarCircleChip(
                         icon = Icons.Filled.UploadFile,

@@ -33,31 +33,37 @@ object PlatformOrderPageScript {
             const clean = (v, limit = 120) => String(v == null ? '' : v).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().slice(0, limit);
             const normImg = (raw) => {
               const u = String(raw || '').trim();
-              if (!u || u.startsWith('data:') || /^(?:done|null|undefined)$/i.test(u) || /blank\.gif|spacer\.gif|placeholder|loading\.gif|\/icon[-_.]|avatar|logo/i.test(u)) return '';
+              if (!u || u.startsWith('data:') || /^(?:done|null|undefined)$/i.test(u)) return '';
+              const isJdProductImg = /360buyimg\.com.*\/jfs\//i.test(u) || /(?:^|\/)jfs\//i.test(u);
+              if (!isJdProductImg && /blank\.gif|spacer\.gif|placeholder|loading\.gif|\/icon[-_.]|avatar|logo/i.test(u)) return '';
               let full = '';
               if (u.startsWith('//')) full = 'https:' + u;
               else if (u.startsWith('http://')) full = 'https://' + u.slice(7);
               else if (u.startsWith('https://')) full = u;
-              else if (/^(?:\/)?(?:s\d+x\d+_)?jfs\//i.test(u)) full = 'https://img10.360buyimg.com/n1/' + u.replace(/^\//, '');
+              else if (/^(?:\/)?(?:(?:[Nn]\d+|pop|mobilecms)\/)?(?:s\d+x\d+_)?jfs\//i.test(u)) {
+                const p = u.replace(/^\//, '');
+                full = /^(?:[Nn]\d+|pop|mobilecms)\//i.test(p) ? ('https://img10.360buyimg.com/' + p) : ('https://img10.360buyimg.com/n1/' + p);
+              }
               else return '';
               return full
                 .replace(/\.(jpe?g|png|webp)(?:![^/?#]*)?\.avif(?=$|[?#])/i, '.$1')
                 .replace(/\.avif(?=$|[?#])/i, '')
                 .replace(/\.(jpe?g|png|webp)(?:![^/?#]*)?\.dpg(?:\.webp)?(?=$|[?#])/i, '.$1')
                 .replace(/\.dpg(?:\.webp)?(?=$|[?#])/i, '')
+                .replace(/!cc_\d+x\d+(?:[^/?#]*)?(?=$|[?#])/i, '')
                 .replace(/!q\d+(?:\.dpg)?(?:\.webp)?(?=$|[?#])/i, '');
             };
             const isValidAddr = (raw) => {
               const s = clean(raw, 120);
               if (s.length < 6) return false;
-              if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照/.test(s)) return false;
+              if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照|运费险|隐私保护/.test(s)) return false;
               const tokens = ['省', '市', '区', '县', '镇', '乡', '村', '路', '街', '道', '巷', '弄', '号', '栋', '楼', '单元', '室', '园', '苑', '小区', '广场', '大厦', '座', '层'];
               const hits = tokens.filter((t) => s.includes(t)).length;
               if (hits >= 2) return true;
               const hasAdmin = /[省市区县]/.test(s) || /^(?:北京|上海|天津|重庆)/.test(s);
               const hasNumOrMask = /1\d{2}\*{2,4}\d{3,4}|\d|\*/.test(s);
-              if (hasAdmin && hasNumOrMask && s.length >= 7) return true;
-              return s.includes('*') && hits >= 1 && s.length >= 8;
+              if (hasAdmin && (hasNumOrMask || s.length >= 8)) return true;
+              return s.includes('*') && hits >= 1 && s.length >= 7;
             };
             const normDetailUrl = (raw) => {
               const u = String(raw || '').trim();
@@ -286,15 +292,19 @@ object PlatformOrderPageScript {
                       const amount = Number.isFinite(fen) && fen >= 0 ? (fen / 100).toFixed(2) : '';
                       const addrObj = o?.addressInfo ?? o?.address_info ?? o?.receiveAddress ?? o?.receive_address ??
                         o?.shippingInfo ?? o?.shipping_info ?? o?.orderAddress ?? o?.order_address ??
-                        o?.receiveAddressInfo ?? o?.receive_address_info ?? o?.userAddress ?? o?.user_address ?? o;
+                        o?.receiveAddressInfo ?? o?.receive_address_info ?? o?.userAddress ?? o?.user_address ??
+                        o?.buyerAddress ?? o?.buyer_address ?? o?.shippingAddressInfo ?? o?.shipping_address_info ??
+                        o?.orderAddressInfo ?? o?.order_address_info ?? o?.addressInfoVo ?? o?.address_info_vo ?? o;
                       const addrProv = addrObj?.provinceName ?? addrObj?.province_name ?? o?.provinceName ?? o?.province_name;
                       const addrCity = addrObj?.cityName ?? addrObj?.city_name ?? o?.cityName ?? o?.city_name;
                       const addrDist = addrObj?.districtName ?? addrObj?.district_name ?? o?.districtName ?? o?.district_name;
                       const addrStreet = addrObj?.streetName ?? addrObj?.street_name ?? addrObj?.townName ?? addrObj?.town_name;
-                      const addrDetail = addrObj?.shippingAddress ?? addrObj?.shipping_address ?? addrObj?.addressContent ?? addrObj?.address_content ??
+                      const addrDetail = addrObj?.addressDisplay ?? addrObj?.address_display ?? addrObj?.displayAddress ?? addrObj?.display_address ??
+                        addrObj?.maskedAddress ?? addrObj?.masked_address ?? addrObj?.addressDesc ?? addrObj?.address_desc ??
+                        addrObj?.shippingAddress ?? addrObj?.shipping_address ?? addrObj?.addressContent ?? addrObj?.address_content ??
                         addrObj?.addressText ?? addrObj?.address_text ?? addrObj?.receiveAddress ?? addrObj?.receive_address ??
                         addrObj?.address ?? addrObj?.detailAddress ?? addrObj?.detail_address ??
-                        o?.shippingAddress ?? o?.shipping_address ?? o?.address;
+                        o?.addressDisplay ?? o?.address_display ?? o?.shippingAddress ?? o?.shipping_address ?? o?.address;
                       const addrPrefix = [addrProv, addrCity, addrDist, addrStreet].filter(Boolean).join('');
                       const addrDetailStr = typeof addrDetail === 'string' ? addrDetail.trim() : '';
                       const addrRegion = addrDetailStr && addrPrefix && (addrDetailStr.startsWith(String(addrProv || '')) || addrDetailStr.startsWith(String(addrCity || '')))
@@ -367,17 +377,22 @@ object PlatformOrderPageScript {
                   const a = cur.addressInfo ?? cur.address_info ?? cur.receiveAddress ?? cur.receive_address ??
                     cur.shippingInfo ?? cur.shipping_info ?? cur.orderAddress ?? cur.order_address ??
                     cur.receiveAddressInfo ?? cur.receive_address_info ?? cur.userAddress ?? cur.user_address ??
+                    cur.buyerAddress ?? cur.buyer_address ?? cur.shippingAddressInfo ?? cur.shipping_address_info ??
+                    cur.orderAddressInfo ?? cur.order_address_info ?? cur.addressInfoVo ?? cur.address_info_vo ??
+                    cur.addressModel ?? cur.address_model ?? cur.receiverAddress ?? cur.receiver_address ??
                     cur.consigneeInfo ?? cur.deliveryInfo ?? cur.receiverInfo ?? cur.receiver_info ?? cur.post_addr ?? cur;
                   const region = typeof a === 'string' ? a : [
                     a?.provinceName ?? a?.province_name ?? a?.province?.name ?? (typeof a?.province === 'string' ? a.province : '') ?? cur.provinceName ?? cur.province_name,
                     a?.cityName ?? a?.city_name ?? a?.city?.name ?? (typeof a?.city === 'string' ? a.city : '') ?? cur.cityName ?? cur.city_name,
                     a?.districtName ?? a?.district_name ?? a?.county ?? a?.area ?? a?.town?.name ?? (typeof a?.district === 'string' ? a.district : '') ?? cur.districtName ?? cur.district_name,
                     a?.streetName ?? a?.street_name ?? a?.townName ?? a?.town_name ?? (typeof a?.town === 'string' ? a.town : ''),
-                    a?.shippingAddress ?? a?.shipping_address ?? a?.addressDetail ?? a?.address_detail ??
+                    a?.addressDisplay ?? a?.address_display ?? a?.displayAddress ?? a?.display_address ??
+                      a?.maskedAddress ?? a?.masked_address ?? a?.addressDesc ?? a?.address_desc ??
+                      a?.shippingAddress ?? a?.shipping_address ?? a?.addressDetail ?? a?.address_detail ??
                       a?.addressContent ?? a?.address_content ?? a?.addressText ?? a?.address_text ??
                       a?.receiveAddress ?? a?.receive_address ??
                       a?.detailAddress ?? a?.detail_address ?? a?.fullAddress ?? a?.full_address ?? a?.detail ??
-                      a?.address ?? cur.shippingAddress ?? cur.shipping_address ?? cur.detailAddress,
+                      a?.address ?? cur.addressDisplay ?? cur.address_display ?? cur.shippingAddress ?? cur.shipping_address ?? cur.detailAddress,
                   ].filter(Boolean).join('');
                   const recv = typeof a === 'object' && a ? [
                     (a !== cur ? (a.receiveName ?? a.receive_name ?? a.receiverName ?? a.receiver_name ?? a.fullName ?? a.fullname ?? a.name) : (a.receiveName ?? a.receive_name ?? a.receiverName ?? a.receiver_name)) ?? cur.receiveName ?? cur.receive_name,
@@ -405,10 +420,10 @@ object PlatformOrderPageScript {
                     return desc ? { time: tm, context: desc, location: loc } : null;
                   }).filter(Boolean).slice(0, 15);
                   const etaHint = clean(logs?.promiseTimeDesc ?? logs?.etaDesc ?? cur.promiseTimeDesc ?? cur.deliveryTimeDesc, 40);
-                  const goods = Array.isArray(cur.orderGoods) ? cur.orderGoods : (Array.isArray(cur.order_goods) ? cur.order_goods : (Array.isArray(cur.subOrders) ? cur.subOrders : []));
-                  const img = goods[0]?.thumbUrl ?? goods[0]?.thumb_url ?? goods[0]?.hdThumbUrl ?? goods[0]?.itemInfo?.pic ?? '';
+                  const goods = Array.isArray(cur.orderGoods) ? cur.orderGoods : (Array.isArray(cur.order_goods) ? cur.order_goods : (Array.isArray(cur.subOrders) ? cur.subOrders : (Array.isArray(cur.productList) ? cur.productList : (Array.isArray(cur.wareInfoList) ? cur.wareInfoList : []))));
+                  const img = goods[0]?.thumbUrl ?? goods[0]?.thumb_url ?? goods[0]?.hdThumbUrl ?? goods[0]?.itemInfo?.pic ?? goods[0]?.img ?? goods[0]?.imageurl ?? goods[0]?.imgUrl ?? goods[0]?.imgPath ?? goods[0]?.imagePath ?? goods[0]?.wareImg ?? goods[0]?.skuImg ?? goods[0]?.picUrl ?? '';
                   const spec = typeof goods[0]?.spec === 'string' ? goods[0].spec : (goods[0]?.skuSpec ?? goods[0]?.sku_spec ?? '');
-                  if (addr || track || carr || pCode || pStation || traceEvents.length > 0 || etaHint) {
+                  if (addr || track || carr || pCode || pStation || img || traceEvents.length > 0 || etaHint) {
                     putDetail({
                       orderNumber: effectiveId,
                       shippingAddress: addr,
@@ -480,6 +495,7 @@ object PlatformOrderPageScript {
         ShoppingPlatform.JD -> buildPlatformScanScript("JD", autoScroll)
         ShoppingPlatform.TAOBAO, ShoppingPlatform.TMALL -> buildPlatformScanScript("TAOBAO", autoScroll)
         ShoppingPlatform.DOUYIN -> buildPlatformScanScript("DOUYIN", autoScroll)
+        ShoppingPlatform.OTHER -> "(() => JSON.stringify({}))()"
     }
 
     private fun buildPlatformScanScript(mode: String, autoScroll: Boolean): String = """
@@ -512,31 +528,37 @@ object PlatformOrderPageScript {
           };
           const normalizeImg = (raw) => {
             const url = String(raw || '').trim();
-            if (!url || url.startsWith('data:') || /^(?:done|null|undefined)$/i.test(url) || /blank\.gif|spacer\.gif|placeholder|loading\.gif|\/icon[-_.]|avatar|logo/i.test(url)) return '';
+            if (!url || url.startsWith('data:') || /^(?:done|null|undefined)$/i.test(url)) return '';
+            const isJdProductImg = /360buyimg\.com.*\/jfs\//i.test(url) || /(?:^|\/)jfs\//i.test(url);
+            if (!isJdProductImg && /blank\.gif|spacer\.gif|placeholder|loading\.gif|\/icon[-_.]|avatar|logo/i.test(url)) return '';
             let full = '';
             if (url.startsWith('//')) full = 'https:' + url;
             else if (url.startsWith('http://')) full = 'https://' + url.slice(7);
             else if (url.startsWith('https://')) full = url;
-            else if (/^(?:\/)?(?:s\d+x\d+_)?jfs\//i.test(url)) full = 'https://img10.360buyimg.com/n1/' + url.replace(/^\//, '');
+            else if (/^(?:\/)?(?:(?:[Nn]\d+|pop|mobilecms)\/)?(?:s\d+x\d+_)?jfs\//i.test(url)) {
+              const p = url.replace(/^\//, '');
+              full = /^(?:[Nn]\d+|pop|mobilecms)\//i.test(p) ? ('https://img10.360buyimg.com/' + p) : ('https://img10.360buyimg.com/n1/' + p);
+            }
             else return '';
             return full
               .replace(/\.(jpe?g|png|webp)(?:![^/?#]*)?\.avif(?=$|[?#])/i, '.$1')
               .replace(/\.avif(?=$|[?#])/i, '')
               .replace(/\.(jpe?g|png|webp)(?:![^/?#]*)?\.dpg(?:\.webp)?(?=$|[?#])/i, '.$1')
               .replace(/\.dpg(?:\.webp)?(?=$|[?#])/i, '')
+              .replace(/!cc_\d+x\d+(?:[^/?#]*)?(?=$|[?#])/i, '')
               .replace(/!q\d+(?:\.dpg)?(?:\.webp)?(?=$|[?#])/i, '');
           };
           const isValidAddr = (raw) => {
             const s = clean(raw, 120);
             if (s.length < 6) return false;
-            if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照/.test(s)) return false;
+            if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照|运费险|隐私保护/.test(s)) return false;
             const tokens = ['省', '市', '区', '县', '镇', '乡', '村', '路', '街', '道', '巷', '弄', '号', '栋', '楼', '单元', '室', '园', '苑', '小区', '广场', '大厦', '座', '层'];
             const hits = tokens.filter((t) => s.includes(t)).length;
             if (hits >= 2) return true;
             const hasAdmin = /[省市区县]/.test(s) || /^(?:北京|上海|天津|重庆)/.test(s);
             const hasNumOrMask = /1\d{2}\*{2,4}\d{3,4}|\d|\*/.test(s);
-            if (hasAdmin && hasNumOrMask && s.length >= 7) return true;
-            return s.includes('*') && hits >= 1 && s.length >= 8;
+            if (hasAdmin && (hasNumOrMask || s.length >= 8)) return true;
+            return s.includes('*') && hits >= 1 && s.length >= 7;
           };
           const normDetailUrl = (raw) => {
             const u = String(raw || '').trim();
@@ -554,13 +576,14 @@ object PlatformOrderPageScript {
             for (const sel of selectors) {
               const els = root.querySelectorAll(sel);
               for (const el of els) {
-                if (el.naturalWidth > 0 && el.naturalWidth < 30 && el.naturalHeight < 30) continue;
+                if (el.naturalWidth > 0 && el.naturalWidth < 28 && el.naturalHeight < 28) continue;
                 const attrs = [
                   el.getAttribute('data-lazy-img'),
                   el.getAttribute('data-src'),
                   el.getAttribute('data-original'),
                   el.getAttribute('data-lazy'),
                   el.getAttribute('data-img'),
+                  el.getAttribute('data-url'),
                   el.getAttribute('err-poster'),
                   el.currentSrc,
                   el.getAttribute('src'),
@@ -667,7 +690,7 @@ object PlatformOrderPageScript {
               });
             }
 
-            const mobileCards = Array.from(document.querySelectorAll('[data-orderid], [class*="order_item"], [class*="order-item"]'));
+            const mobileCards = Array.from(document.querySelectorAll('[data-orderid], [class*="order_item"], [class*="order-item"], [class*="order-card"], [class*="orderItem"], .tr-bd'));
             for (const card of mobileCards) {
               const text = clean(card.innerText, 1200);
               const attrId = card.getAttribute('data-orderid') || '';
@@ -680,7 +703,7 @@ object PlatformOrderPageScript {
               const status = pickText(card, ['[class*="state"]', '[class*="status"]']);
               const createdAt = pickText(card, ['[class*="time"]', '[class*="date"]']);
               const qtyText = pickText(card, ['[class*="count"]', '[class*="num"]']);
-              const imageUrl = pickImg(card, ['[class*="ware_img"] img', '[class*="goods"] img', 'img[src*="360buyimg"]', 'img']);
+              const imageUrl = pickImg(card, ['[class*="ware_img"] img', '[class*="goods"] img', '[class*="p-img"] img', 'img[src*="360buyimg"]', 'img[data-lazy-img*="360buyimg"]', 'img']);
               const rawCardAddr = pickText(card, ['[class*="address"]', '[class*="consignee"]']);
               const shippingAddress = isValidAddr(rawCardAddr) ? rawCardAddr : '';
               const detailLink = card.querySelector('a[href*="details.jd.com"], a[href*="orderdetail"], a[href*="item.action"], a[href*="orderid="]');
@@ -816,9 +839,13 @@ object PlatformOrderPageScript {
             }
             const text = (best.innerText || '').replace(/\u00a0/g, ' ')
               .replace(/\r/g, '').split('\n').map((line) => line.trim())
-              .filter(Boolean).join('\n').slice(0, 4000);
+              .filter(Boolean).join('\n').slice(0, 3800);
             const id = matches(text)[0]?.[1];
-            if (id && (!byOrder.has(id) || byOrder.get(id).length < text.length)) byOrder.set(id, text);
+            if (id) {
+              const imgUrl = pickImg(best, ['img[src*="360buyimg"]', 'img[data-lazy-img*="360buyimg"]', 'img[src*="alicdn"]', 'img[src*="pddpic"]', '.p-img img', 'img']);
+              const enrichedText = imgUrl ? (text + '\n图片: ' + imgUrl) : text;
+              if (!byOrder.has(id) || byOrder.get(id).length < enrichedText.length) byOrder.set(id, enrichedText);
+            }
           }
 
           const bodyText = document.body?.innerText || '';
@@ -905,31 +932,37 @@ object PlatformOrderPageScript {
               const clean = (v, limit = 120) => String(v == null ? '' : v).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().slice(0, limit);
               const normImg = (raw) => {
                 const u = String(raw || '').trim();
-                if (!u || u.startsWith('data:') || /^(?:done|null|undefined)$/i.test(u) || /blank\.gif|spacer\.gif|placeholder|loading\.gif/i.test(u)) return '';
+                if (!u || u.startsWith('data:') || /^(?:done|null|undefined)$/i.test(u)) return '';
+                const isJdProductImg = /360buyimg\.com.*\/jfs\//i.test(u) || /(?:^|\/)jfs\//i.test(u);
+                if (!isJdProductImg && /blank\.gif|spacer\.gif|placeholder|loading\.gif/i.test(u)) return '';
                 let full = '';
                 if (u.startsWith('//')) full = 'https:' + u;
                 else if (u.startsWith('http://')) full = 'https://' + u.slice(7);
                 else if (u.startsWith('https://')) full = u;
-                else if (/^(?:\/)?(?:s\d+x\d+_)?jfs\//i.test(u)) full = 'https://img10.360buyimg.com/n1/' + u.replace(/^\//, '');
+                else if (/^(?:\/)?(?:(?:[Nn]\d+|pop|mobilecms)\/)?(?:s\d+x\d+_)?jfs\//i.test(u)) {
+                  const p = u.replace(/^\//, '');
+                  full = /^(?:[Nn]\d+|pop|mobilecms)\//i.test(p) ? ('https://img10.360buyimg.com/' + p) : ('https://img10.360buyimg.com/n1/' + p);
+                }
                 else return '';
                 return full
                   .replace(/\.(jpe?g|png|webp)(?:![^/?#]*)?\.avif(?=$|[?#])/i, '.$1')
                   .replace(/\.avif(?=$|[?#])/i, '')
                   .replace(/\.(jpe?g|png|webp)(?:![^/?#]*)?\.dpg(?:\.webp)?(?=$|[?#])/i, '.$1')
                   .replace(/\.dpg(?:\.webp)?(?=$|[?#])/i, '')
+                  .replace(/!cc_\d+x\d+(?:[^/?#]*)?(?=$|[?#])/i, '')
                   .replace(/!q\d+(?:\.dpg)?(?:\.webp)?(?=$|[?#])/i, '');
               };
               const isValidAddr = (raw) => {
                 const s = clean(raw, 120);
                 if (s.length < 6) return false;
-                if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照/.test(s)) return false;
+                if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照|运费险|隐私保护/.test(s)) return false;
                 const tokens = ['省', '市', '区', '县', '镇', '乡', '村', '路', '街', '道', '巷', '弄', '号', '栋', '楼', '单元', '室', '园', '苑', '小区', '广场', '大厦', '座', '层'];
                 const hits = tokens.filter((t) => s.includes(t)).length;
                 if (hits >= 2) return true;
                 const hasAdmin = /[省市区县]/.test(s) || /^(?:北京|上海|天津|重庆)/.test(s);
                 const hasNumOrMask = /1\d{2}\*{2,4}\d{3,4}|\d|\*/.test(s);
-                if (hasAdmin && hasNumOrMask && s.length >= 7) return true;
-                return s.includes('*') && hits >= 1 && s.length >= 8;
+                if (hasAdmin && (hasNumOrMask || s.length >= 8)) return true;
+                return s.includes('*') && hits >= 1 && s.length >= 7;
               };
               const decodeUnicode = (s) => String(s || '').replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
               const extractJsonParseCall = (text) => {
@@ -996,15 +1029,28 @@ object PlatformOrderPageScript {
                   const a = cur.addressInfo ?? cur.address_info ?? cur.receiveAddress ?? cur.receive_address ??
                     cur.shippingInfo ?? cur.shipping_info ?? cur.orderAddress ?? cur.order_address ??
                     cur.receiveAddressInfo ?? cur.receive_address_info ?? cur.userAddress ?? cur.user_address ??
+                    cur.buyerAddress ?? cur.buyer_address ?? cur.shippingAddressInfo ?? cur.shipping_address_info ??
+                    cur.orderAddressInfo ?? cur.order_address_info ?? cur.addressInfoVo ?? cur.address_info_vo ??
+                    cur.addressModel ?? cur.address_model ?? cur.receiverAddress ?? cur.receiver_address ??
                     cur.consigneeInfo ?? cur.deliveryInfo ?? cur.receiverInfo ?? cur.receiver_info ?? cur.post_addr ?? cur;
                   if (a && typeof a === 'object') {
-                    const directStr = typeof a.address === 'string' ? a.address : (typeof a.fullAddress === 'string' ? a.fullAddress : (typeof a.addressContent === 'string' ? a.addressContent : ''));
+                    const directStr = typeof a.addressDisplay === 'string' ? a.addressDisplay
+                      : (typeof a.address_display === 'string' ? a.address_display
+                      : (typeof a.displayAddress === 'string' ? a.displayAddress
+                      : (typeof a.display_address === 'string' ? a.display_address
+                      : (typeof a.maskedAddress === 'string' ? a.maskedAddress
+                      : (typeof a.masked_address === 'string' ? a.masked_address
+                      : (typeof a.address === 'string' ? a.address
+                      : (typeof a.fullAddress === 'string' ? a.fullAddress
+                      : (typeof a.addressContent === 'string' ? a.addressContent : ''))))))));
                     const regionParts = [
                       a.provinceName ?? a.province_name ?? a.province?.name ?? (typeof a.province === 'string' ? a.province : ''),
                       a.cityName ?? a.city_name ?? a.city?.name ?? (typeof a.city === 'string' ? a.city : ''),
                       a.districtName ?? a.district_name ?? a.county ?? a.area ?? a.town?.name ?? (typeof a.district === 'string' ? a.district : ''),
                       a.streetName ?? a.street_name ?? a.townName ?? a.town_name ?? (typeof a.town === 'string' ? a.town : ''),
-                      a.shippingAddress ?? a.shipping_address ?? a.addressDetail ?? a.address_detail ??
+                      a.addressDisplay ?? a.address_display ?? a.displayAddress ?? a.display_address ??
+                        a.maskedAddress ?? a.masked_address ?? a.addressDesc ?? a.address_desc ??
+                        a.shippingAddress ?? a.shipping_address ?? a.addressDetail ?? a.address_detail ??
                         a.addressContent ?? a.address_content ?? a.addressText ?? a.address_text ??
                         a.receiveAddress ?? a.receive_address ??
                         a.detailAddress ?? a.detail_address ?? a.fullAddress ?? a.full_address ?? a.detail ??
@@ -1084,7 +1130,7 @@ object PlatformOrderPageScript {
                   const mProv = decoded.match(/"province(?:_name|Name)"\s*:\s*"([^"]+)"/);
                   const mCity = decoded.match(/"city(?:_name|Name)"\s*:\s*"([^"]+)"/);
                   const mDist = decoded.match(/"district(?:_name|Name)"\s*:\s*"([^"]+)"/);
-                  const mAddr = decoded.match(/"(?:shipping_address|shippingAddress|detail_address|detailAddress|full_address|fullAddress|address)"\s*:\s*"([^"]+)"/);
+                  const mAddr = decoded.match(/"(?:address_display|addressDisplay|display_address|displayAddress|masked_address|maskedAddress|address_desc|addressDesc|shipping_address|shippingAddress|receive_address|receiveAddress|detail_address|detailAddress|full_address|fullAddress|address)"\s*:\s*"([^"]+)"/);
                   const mName = decoded.match(/"(?:receive_name|receiveName|receiverName|receiver_name)"\s*:\s*"([^"]+)"/);
                   const mMob = decoded.match(/"(?:mobile|phone|receive_mobile|receiveMobile)"\s*:\s*"([^"]+)"/);
                   const region = [mProv?.[1], mCity?.[1], mDist?.[1], mAddr?.[1]].filter(Boolean).join('');
@@ -1212,7 +1258,7 @@ object PlatformOrderPageScript {
                 "https://buyertrade.taobao.com/trade/detail/trade_item_detail.htm?bizOrderId=$encoded"
             ShoppingPlatform.TMALL ->
                 "https://trade.tmall.com/detail/orderDetail.htm?bizOrderId=$encoded"
-            ShoppingPlatform.DOUYIN -> null
+            ShoppingPlatform.DOUYIN, ShoppingPlatform.OTHER -> null
         }
     }
 
@@ -1224,7 +1270,7 @@ object PlatformOrderPageScript {
             ShoppingPlatform.TAOBAO, ShoppingPlatform.TMALL ->
                 "https://wuliu.taobao.com/user/order_detail_new.htm?trade_id=$encoded"
             ShoppingPlatform.JD -> "https://details.jd.com/normal/item.action?orderid=$encoded"
-            ShoppingPlatform.DOUYIN -> null
+            ShoppingPlatform.DOUYIN, ShoppingPlatform.OTHER -> null
         }
     }
 
@@ -1237,31 +1283,37 @@ object PlatformOrderPageScript {
           const clean = (v, limit = 120) => String(v == null ? '' : v).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().slice(0, limit);
           const normImg = (raw) => {
             const u = String(raw || '').trim();
-            if (!u || u.startsWith('data:') || /^(?:done|null|undefined)$/i.test(u) || /blank\.gif|spacer\.gif|placeholder|loading\.gif|\/icon[-_.]|avatar|logo/i.test(u)) return '';
+            if (!u || u.startsWith('data:') || /^(?:done|null|undefined)$/i.test(u)) return '';
+            const isJdProductImg = /360buyimg\.com.*\/jfs\//i.test(u) || /(?:^|\/)jfs\//i.test(u);
+            if (!isJdProductImg && /blank\.gif|spacer\.gif|placeholder|loading\.gif|\/icon[-_.]|avatar|logo/i.test(u)) return '';
             let full = '';
             if (u.startsWith('//')) full = 'https:' + u;
             else if (u.startsWith('http://')) full = 'https://' + u.slice(7);
             else if (u.startsWith('https://')) full = u;
-            else if (/^(?:\/)?(?:s\d+x\d+_)?jfs\//i.test(u)) full = 'https://img10.360buyimg.com/n1/' + u.replace(/^\//, '');
+            else if (/^(?:\/)?(?:(?:[Nn]\d+|pop|mobilecms)\/)?(?:s\d+x\d+_)?jfs\//i.test(u)) {
+              const p = u.replace(/^\//, '');
+              full = /^(?:[Nn]\d+|pop|mobilecms)\//i.test(p) ? ('https://img10.360buyimg.com/' + p) : ('https://img10.360buyimg.com/n1/' + p);
+            }
             else return '';
             return full
               .replace(/\.(jpe?g|png|webp)(?:![^/?#]*)?\.avif(?=$|[?#])/i, '.$1')
               .replace(/\.avif(?=$|[?#])/i, '')
               .replace(/\.(jpe?g|png|webp)(?:![^/?#]*)?\.dpg(?:\.webp)?(?=$|[?#])/i, '.$1')
               .replace(/\.dpg(?:\.webp)?(?=$|[?#])/i, '')
+              .replace(/!cc_\d+x\d+(?:[^/?#]*)?(?=$|[?#])/i, '')
               .replace(/!q\d+(?:\.dpg)?(?:\.webp)?(?=$|[?#])/i, '');
           };
           const isValidAddr = (raw) => {
             const s = clean(raw, 120);
             if (s.length < 6) return false;
-            if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照/.test(s)) return false;
+            if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照|运费险|隐私保护/.test(s)) return false;
             const tokens = ['省', '市', '区', '县', '镇', '乡', '村', '路', '街', '道', '巷', '弄', '号', '栋', '楼', '单元', '室', '园', '苑', '小区', '广场', '大厦', '座', '层'];
             const hits = tokens.filter((t) => s.includes(t)).length;
             if (hits >= 2) return true;
             const hasAdmin = /[省市区县]/.test(s) || /^(?:北京|上海|天津|重庆)/.test(s);
             const hasNumOrMask = /1\d{2}\*{2,4}\d{3,4}|\d|\*/.test(s);
-            if (hasAdmin && hasNumOrMask && s.length >= 7) return true;
-            return s.includes('*') && hits >= 1 && s.length >= 8;
+            if (hasAdmin && (hasNumOrMask || s.length >= 8)) return true;
+            return s.includes('*') && hits >= 1 && s.length >= 7;
           };
           let addr = '';
           let carrier = '';
@@ -1316,15 +1368,28 @@ object PlatformOrderPageScript {
               const a = cur.addressInfo ?? cur.address_info ?? cur.receiveAddress ?? cur.receive_address ??
                 cur.shippingInfo ?? cur.shipping_info ?? cur.orderAddress ?? cur.order_address ??
                 cur.receiveAddressInfo ?? cur.receive_address_info ?? cur.userAddress ?? cur.user_address ??
+                cur.buyerAddress ?? cur.buyer_address ?? cur.shippingAddressInfo ?? cur.shipping_address_info ??
+                cur.orderAddressInfo ?? cur.order_address_info ?? cur.addressInfoVo ?? cur.address_info_vo ??
+                cur.addressModel ?? cur.address_model ?? cur.receiverAddress ?? cur.receiver_address ??
                 cur.consigneeInfo ?? cur.deliveryInfo ?? cur.receiverInfo ?? cur.receiver_info ?? cur.post_addr ?? cur;
               if (a && typeof a === 'object') {
-                const directStr = typeof a.address === 'string' ? a.address : (typeof a.fullAddress === 'string' ? a.fullAddress : (typeof a.addressContent === 'string' ? a.addressContent : ''));
+                const directStr = typeof a.addressDisplay === 'string' ? a.addressDisplay
+                  : (typeof a.address_display === 'string' ? a.address_display
+                  : (typeof a.displayAddress === 'string' ? a.displayAddress
+                  : (typeof a.display_address === 'string' ? a.display_address
+                  : (typeof a.maskedAddress === 'string' ? a.maskedAddress
+                  : (typeof a.masked_address === 'string' ? a.masked_address
+                  : (typeof a.address === 'string' ? a.address
+                  : (typeof a.fullAddress === 'string' ? a.fullAddress
+                  : (typeof a.addressContent === 'string' ? a.addressContent : ''))))))));
                 const regionParts = [
                   a.provinceName ?? a.province_name ?? a.province?.name ?? (typeof a.province === 'string' ? a.province : ''),
                   a.cityName ?? a.city_name ?? a.city?.name ?? (typeof a.city === 'string' ? a.city : ''),
                   a.districtName ?? a.district_name ?? a.county ?? a.area ?? a.town?.name ?? (typeof a.district === 'string' ? a.district : ''),
                   a.streetName ?? a.street_name ?? a.townName ?? a.town_name ?? (typeof a.town === 'string' ? a.town : ''),
-                  a.shippingAddress ?? a.shipping_address ?? a.addressDetail ?? a.address_detail ??
+                  a.addressDisplay ?? a.address_display ?? a.displayAddress ?? a.display_address ??
+                    a.maskedAddress ?? a.masked_address ?? a.addressDesc ?? a.address_desc ??
+                    a.shippingAddress ?? a.shipping_address ?? a.addressDetail ?? a.address_detail ??
                     a.addressContent ?? a.address_content ?? a.addressText ?? a.address_text ??
                     a.receiveAddress ?? a.receive_address ??
                     a.detailAddress ?? a.detail_address ?? a.fullAddress ?? a.full_address ?? a.detail ??
@@ -1392,10 +1457,20 @@ object PlatformOrderPageScript {
           };
 
           try {
-            const roots = [window.rawData, window.__INITIAL_DATA__, window.__INITIAL_STATE__, window.data, window.__ORDER_DETAIL__];
+            const roots = [
+              window.rawData?.data,
+              window.rawData?.store,
+              window.rawData?.orderDetail,
+              window.rawData?.initData,
+              window.rawData,
+              window.__INITIAL_DATA__,
+              window.__INITIAL_STATE__,
+              window.data,
+              window.__ORDER_DETAIL__,
+            ];
             for (const sc of Array.from(document.scripts || [])) {
               const txt = sc.textContent || '';
-              if (/addressInfo|deliveryInfo|consignee|receiveAddress|mainOrders|orderInfo/i.test(txt)) {
+              if (/addressInfo|deliveryInfo|consignee|receiveAddress|mainOrders|orderInfo|address_display|masked_address/i.test(txt)) {
                 const parsed = parseScriptJson(txt);
                 if (parsed) roots.push(parsed);
               }
@@ -1408,11 +1483,14 @@ object PlatformOrderPageScript {
               if (!trackingNo) trackingNo = clean(info?.trackingNumber || info?.tracking_number || info?.shippingId || info?.shipping_id || info?.waybillCode, 60);
               if (!pickupCode) pickupCode = clean(info?.pickupCode || info?.pickup_code || info?.pickUpCode, 30);
               if (!pickupStation) pickupStation = clean(info?.stationName || info?.station_name || info?.pickupAddress || info?.pickup_address, 80);
-              const g = Array.isArray(info?.orderGoods) ? info.orderGoods[0] : (Array.isArray(info?.order_goods) ? info.order_goods[0] : null);
+              const g = Array.isArray(info?.orderGoods) ? info.orderGoods[0]
+                : (Array.isArray(info?.order_goods) ? info.order_goods[0]
+                : (Array.isArray(info?.productList) ? info.productList[0]
+                : (Array.isArray(info?.wareInfoList) ? info.wareInfoList[0] : null)));
               if (g) {
                 if (!variant) variant = clean(g.spec || g.skuSpec || g.sku_spec, 60);
-                if (!imageUrl) imageUrl = normImg(g.thumbUrl || g.thumb_url || g.hdThumbUrl || g.hd_thumb_url);
-                if (!title) title = clean(g.goodsName || g.goods_name || g.name, 100);
+                if (!imageUrl) imageUrl = normImg(g.thumbUrl || g.thumb_url || g.hdThumbUrl || g.hd_thumb_url || g.img || g.imageurl || g.imgUrl || g.imgPath || g.imagePath || g.wareImg || g.skuImg || g.picUrl);
+                if (!title) title = clean(g.goodsName || g.goods_name || g.name || g.wname || g.title, 100);
               }
             }
           } catch (_) {}
@@ -1424,11 +1502,39 @@ object PlatformOrderPageScript {
           if (!addr) {
             const addrDomNodes = Array.from(document.querySelectorAll('[class*="address"], [class*="receiver"], [class*="consignee"], [class*="shipping"]'));
             for (const el of addrDomNodes) {
-              const t = clean(el.innerText || el.textContent, 120);
+              const t = clean(el.innerText || el.textContent, 140)
+                .replace(/(?:修改地址|修改|复制|隐私保护中|号码保护中|已开启隐私保护)\s*/g, '')
+                .trim();
               if (t && isValidAddr(t) && !/退货|寄件|商家|售后|发票/.test(t)) {
-                addr = t;
+                addr = clean(t, 120);
                 break;
               }
+            }
+          }
+          if (!addr) {
+            // 手机号锚点卡片提取：绕过拼多多等平台混淆 CSS 类名
+            const phoneAnchorRegex = /1\d{2}\*{2,4}\d{3,4}|1[3-9]\d{9}/;
+            const leafCandidates = Array.from(document.querySelectorAll('div, span, p, section')).filter((el) => {
+              const t = (el.innerText || '').trim();
+              return t.length >= 11 && t.length <= 45 && phoneAnchorRegex.test(t) && el.children.length <= 2;
+            });
+            for (const leaf of leafCandidates) {
+              let container = leaf;
+              for (let depth = 0; depth < 3 && container.parentElement; depth++) {
+                const parent = container.parentElement;
+                const pText = (parent.innerText || '').trim();
+                if (pText.length > 220) break;
+                container = parent;
+                const cardLines = pText.split('\n').map((x) => clean(x, 120)).filter((x) => {
+                  return x && !/^(?:修改地址|修改|复制|收货信息|收货地址|隐私保护中|号码保护中|已开启隐私保护)$/.test(x);
+                });
+                const cardJoined = clean(cardLines.join(' '), 120);
+                if (cardLines.length >= 1 && isValidAddr(cardJoined) && !/退货|寄件|商家|售后|客服|订单号/.test(cardJoined)) {
+                  addr = cardJoined;
+                  break;
+                }
+              }
+              if (addr) break;
             }
           }
           if (!addr) {
@@ -1441,7 +1547,7 @@ object PlatformOrderPageScript {
               addr = clean(rawRecv && !rawAddr.includes(rawRecv) ? rawAddr + '（' + rawRecv + '）' : rawAddr, 120);
             } else {
               for (let i = 0; i < lines.length; i++) {
-                const l = lines[i];
+                const l = lines[i].replace(/(?:修改地址|修改|复制)\s*$/, '').trim();
                 if (/^(?:收货地址|收货信息|收货人信息|配送地址|寄送至|地址)[:：]?$/.test(l) && i + 1 < lines.length) {
                   const next1 = lines[i + 1];
                   const next2 = i + 2 < lines.length ? lines[i + 2] : '';
@@ -1457,12 +1563,17 @@ object PlatformOrderPageScript {
                     break;
                   }
                 }
-                const maskedLine = l.match(/^(?:[\u4e00-\u9fa5A-Za-z·]{1,12})\s+(1\d{2}\*{2,4}\d{3,4}|1[3-9]\d{9})$/);
+                const maskedLine = l.match(/^([^\n]{1,22})\s+(1\d{2}\*{2,4}\d{3,4}|1[3-9]\d{9})$/);
                 if (maskedLine) {
                   const prev = i > 0 ? lines[i - 1] : '';
-                  const next = i + 1 < lines.length ? lines[i + 1] : '';
-                  if (isValidAddr(next)) {
-                    addr = clean(next + '（' + l + '）', 120);
+                  const next1 = i + 1 < lines.length ? lines[i + 1] : '';
+                  const next2 = i + 2 < lines.length ? lines[i + 2] : '';
+                  const nextCombined = clean(next1 + (next2 && !/订单号|商品|店铺|联系|申请/.test(next2) ? ' ' + next2 : ''), 100);
+                  if (isValidAddr(nextCombined)) {
+                    addr = clean(nextCombined + '（' + l + '）', 120);
+                    break;
+                  } else if (isValidAddr(next1)) {
+                    addr = clean(next1 + '（' + l + '）', 120);
                     break;
                   } else if (isValidAddr(prev)) {
                     addr = clean(prev + '（' + l + '）', 120);
@@ -1475,7 +1586,8 @@ object PlatformOrderPageScript {
                   const recvPart = clean(l.slice(0, idx + inlinePhoneMatch[1].length), 40);
                   const tailPart = clean(l.slice(idx + inlinePhoneMatch[1].length), 60);
                   const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
-                  const combinedTail = clean((tailPart ? tailPart + ' ' : '') + nextLine, 100);
+                  const nextLine2 = i + 2 < lines.length ? lines[i + 2] : '';
+                  const combinedTail = clean((tailPart ? tailPart + ' ' : '') + nextLine + (nextLine2 && !/订单号|商品|店铺|联系/.test(nextLine2) ? ' ' + nextLine2 : ''), 100);
                   if (isValidAddr(combinedTail) && !/退货|寄件|商家|售后/.test(combinedTail)) {
                     addr = clean(combinedTail + (recvPart ? '（' + recvPart + '）' : ''), 120);
                     break;
@@ -1540,18 +1652,20 @@ object PlatformOrderPageScript {
             const candidateImgs = [];
             for (const img of imgs) {
               const rect = img.getBoundingClientRect();
-              if (rect.width >= 40 && rect.height >= 40) {
-                const attrs = [
-                  img.getAttribute('data-lazy-img'),
-                  img.getAttribute('data-src'),
-                  img.getAttribute('data-original'),
-                  img.currentSrc,
-                  img.getAttribute('src'),
-                ];
-                for (const rawAttr of attrs) {
-                  const candidate = normImg(rawAttr);
-                  if (candidate) { candidateImgs.push(candidate); break; }
-                }
+              if (rect.width > 0 && rect.height > 0 && (rect.width < 28 || rect.height < 28)) continue;
+              const attrs = [
+                img.getAttribute('data-lazy-img'),
+                img.getAttribute('data-src'),
+                img.getAttribute('data-original'),
+                img.getAttribute('data-lazy'),
+                img.getAttribute('data-img'),
+                img.getAttribute('data-url'),
+                img.currentSrc,
+                img.getAttribute('src'),
+              ];
+              for (const rawAttr of attrs) {
+                const candidate = normImg(rawAttr);
+                if (candidate) { candidateImgs.push(candidate); break; }
               }
             }
             imageUrl = candidateImgs.find((u) => /(?:360buyimg\.com.*\/jfs\/|alicdn\.com|pddpic\.com)/i.test(u)) || candidateImgs[0] || '';

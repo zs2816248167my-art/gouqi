@@ -499,8 +499,9 @@ fun StatusBadge(status: OrderStatus) {
 @Composable
 fun EmptyOrders(
     onImport: () -> Unit,
+    onImportScreenshot: (() -> Unit)? = null,
     title: String = "还没有符合条件的订单",
-    subtitle: String = "导入订单文件、登录同步或识别快递短信后，这里会显示订单和物流进度",
+    subtitle: String = "导入订单文件、上传截图识别或登录同步后，这里会显示订单和物流进度",
 ) {
     val colors = LinearTheme.colors
     LinearCard(
@@ -522,8 +523,15 @@ fun EmptyOrders(
             Text(title, color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
             Text(subtitle, color = colors.mutedInk, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
             Spacer(Modifier.height(14.dp))
-            LinearGhostButton(onClick = onImport) {
-                Text("导入订单 CSV", color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (onImportScreenshot != null) {
+                    LinearGhostButton(onClick = onImportScreenshot) {
+                        Text("截图导入订单", color = colors.accentBright, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                LinearGhostButton(onClick = onImport) {
+                    Text("导入订单 CSV", color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
             }
         }
     }

@@ -240,6 +240,7 @@ class PlatformWebActivity : ComponentActivity() {
                         }
                         view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
                     } else if (platformLogisticsInspect && url != "about:blank") {
+                        inspectExtracted = false
                         view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
                     }
                 }
@@ -307,6 +308,26 @@ class PlatformWebActivity : ComponentActivity() {
             text = if (inspectOnly) "查件页" else "订单页"
             setOnClickListener { webView.loadUrl(startUrl) }
         }, controlParams())
+        if (platformLogisticsInspect && !inspectOrderNumber.isNullOrBlank()) {
+            val detailPageUrl = PlatformOrderPageScript.detailUrlFor(platform, inspectOrderNumber!!)
+            val logisticsPageUrl = PlatformOrderPageScript.logisticsUrlFor(platform, inspectOrderNumber!!)
+            if (detailPageUrl != null && logisticsPageUrl != null && detailPageUrl != logisticsPageUrl) {
+                controls.addView(styleControlButton(Button(this)).apply {
+                    text = "订单详情"
+                    setOnClickListener {
+                        inspectExtracted = false
+                        webView.loadUrl(detailPageUrl)
+                    }
+                }, LinearLayout.LayoutParams(0, dp(40), 0.85f).apply { leftMargin = dp(4) })
+                controls.addView(styleControlButton(Button(this), accent = true).apply {
+                    text = "物流轨迹"
+                    setOnClickListener {
+                        inspectExtracted = false
+                        webView.loadUrl(logisticsPageUrl)
+                    }
+                }, LinearLayout.LayoutParams(0, dp(40), 0.85f).apply { leftMargin = dp(4) })
+            }
+        }
         if (phoneLookup) {
             if (userPhone.isNotBlank()) {
                 controls.addView(styleControlButton(Button(this)).apply {
@@ -754,11 +775,12 @@ class PlatformWebActivity : ComponentActivity() {
                 val resolvedCarrier = ExpressCarrierDetector.detect(rawCarrier, trackingNo)?.displayName
                     ?: rawCarrier.ifBlank { PLACEHOLDER_CARRIER }
                 val inferredPlatform = when {
-                    resolvedCarrier.contains("京东") || snippet.contains("京东") -> ShoppingPlatform.JD
+                    resolvedCarrier.contains("京东") || snippet.contains("京东") || trackingNo.startsWith("JD") -> ShoppingPlatform.JD
                     snippet.contains("拼多多") -> ShoppingPlatform.PDD
                     snippet.contains("抖音") -> ShoppingPlatform.DOUYIN
                     snippet.contains("天猫") -> ShoppingPlatform.TMALL
-                    else -> ShoppingPlatform.TAOBAO
+                    snippet.contains("淘宝") -> ShoppingPlatform.TAOBAO
+                    else -> ShoppingPlatform.OTHER
                 }
                 val pickupCode = obj.optString("pickupCode").trim().takeIf(String::isNotEmpty)
                 val pickupStation = obj.optString("pickupStation").trim().takeIf(String::isNotEmpty)
@@ -959,9 +981,15 @@ class PlatformWebActivity : ComponentActivity() {
             orderNumber: String,
             trackingNo: String = "",
             carrier: String = "",
+            preferDetailPage: Boolean = false,
         ): Intent {
-            val platformUrl = PlatformOrderPageScript.logisticsUrlFor(platform, orderNumber)
-                ?: PlatformOrderPageScript.detailUrlFor(platform, orderNumber)
+            val detailUrl = PlatformOrderPageScript.detailUrlFor(platform, orderNumber)
+            val logisticsUrl = PlatformOrderPageScript.logisticsUrlFor(platform, orderNumber)
+            val platformUrl = if (preferDetailPage) {
+                detailUrl ?: logisticsUrl
+            } else {
+                logisticsUrl ?: detailUrl
+            }
             val usePlatformPage = platformUrl != null &&
                 (PlatformSessionStore.isConnected(context, platform) || trackingNo.isBlank())
             return if (usePlatformPage) {

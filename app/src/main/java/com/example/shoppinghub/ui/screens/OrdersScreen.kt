@@ -88,6 +88,7 @@ fun OrdersScreen(
     onSortChanged: (OrderSortOption) -> Unit,
     onResetFilters: () -> Unit,
     onImport: () -> Unit,
+    onImportScreenshot: (() -> Unit)? = null,
     onCopied: (String) -> Unit,
     onOrderClick: (Order) -> Unit,
     modifier: Modifier = Modifier,
@@ -262,8 +263,9 @@ fun OrdersScreen(
             item(key = "orders_empty", span = { GridItemSpan(maxLineSpan) }) {
                 EmptyOrders(
                     onImport = onImport,
+                    onImportScreenshot = onImportScreenshot,
                     title = if (totalOrderCount == 0) "暂无订单" else "没有匹配的订单",
-                    subtitle = if (totalOrderCount == 0) "点击下方导入或去控制中心同步平台订单" else "尝试清空搜索关键词或调整筛选条件",
+                    subtitle = if (totalOrderCount == 0) "点击下方截图导入、CSV导入或去控制中心同步订单" else "尝试清空搜索关键词或调整筛选条件",
                 )
             }
         } else {

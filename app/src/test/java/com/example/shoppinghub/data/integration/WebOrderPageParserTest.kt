@@ -325,6 +325,30 @@ x2
             WebOrderPageParser.normalizeImageUrl("https://img12.360buyimg.com/n1/s120x120_jfs/t1/abc.jpg!q70.dpg"),
         )
         assertTrue(WebOrderPageParser.isValidShippingAddress("上海浦东新区张江路***号（李** 139****1234）"))
+        assertTrue(WebOrderPageParser.isValidShippingAddress("广东省广州市天河区****"))
         assertTrue(!WebOrderPageParser.isValidShippingAddress("退货地址：浙江省杭州市余杭区某园区1号"))
+    }
+
+    @Test
+    fun parsesJdRelativeBucketImageAndDomFallbackImageLine() {
+        assertEquals(
+            "https://img10.360buyimg.com/n0/jfs/t1/123/456/789.jpg",
+            WebOrderPageParser.normalizeImageUrl("/n0/jfs/t1/123/456/789.jpg!cc_120x120.avif"),
+        )
+        val result = WebOrderPageParser.parse(
+            ShoppingPlatform.JD,
+            listOf(
+                """订单号：3644290014272099
+2026-11-29 10:00:00
+得力中性笔 12支装
+图片: //img10.360buyimg.com/n1/s120x120_jfs/t1/999/111/222.jpg.dpg
+实付款 ¥27.90
+已发货""",
+            ),
+            zone,
+        )
+        assertEquals(1, result.parsedCount)
+        val order = OrderCsvImporter.parse(result.csv, zone).orders.single()
+        assertEquals("https://img10.360buyimg.com/n1/s120x120_jfs/t1/999/111/222.jpg", order.items.single().imageUrl)
     }
 }

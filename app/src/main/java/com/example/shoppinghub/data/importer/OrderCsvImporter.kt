@@ -245,6 +245,7 @@ object OrderCsvImporter {
         "taobao", "淘宝" -> ShoppingPlatform.TAOBAO
         "tmall", "天猫" -> ShoppingPlatform.TMALL
         "douyin", "抖音", "抖音商城", "dy" -> ShoppingPlatform.DOUYIN
+        "other", "其他", "快递", "快递/其他", "其他快递" -> ShoppingPlatform.OTHER
         else -> throw IllegalArgumentException("不支持的平台：$value")
     }
 

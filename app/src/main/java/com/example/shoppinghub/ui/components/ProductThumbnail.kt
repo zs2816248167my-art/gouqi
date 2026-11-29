@@ -3,6 +3,7 @@ package com.example.shoppinghub.ui.components
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import android.webkit.CookieManager
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -157,8 +158,14 @@ private object ThumbnailCache {
             trimmed.startsWith("http://", ignoreCase = true) -> "https://${trimmed.substring(7)}"
             trimmed.startsWith("https://", ignoreCase = true) -> trimmed
             trimmed.startsWith("file://", ignoreCase = true) -> trimmed
-            Regex("^(?:/)?(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE).containsMatchIn(trimmed) ->
-                "https://img10.360buyimg.com/n1/${trimmed.removePrefix("/")}"
+            Regex("^(?:/)?(?:(?:[Nn]\\d+|pop|mobilecms)/)?(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE).containsMatchIn(trimmed) -> {
+                val cleanPath = trimmed.removePrefix("/")
+                if (Regex("^(?:[Nn]\\d+|pop|mobilecms)/", RegexOption.IGNORE_CASE).containsMatchIn(cleanPath)) {
+                    "https://img10.360buyimg.com/$cleanPath"
+                } else {
+                    "https://img10.360buyimg.com/n1/$cleanPath"
+                }
+            }
             else -> null
         }
     }
@@ -169,13 +176,23 @@ private object ThumbnailCache {
             .replace(Regex("\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.dpg(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE), ".$1")
             .replace(Regex("\\.dpg(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("!cc_\\d+x\\d+(?:[^/?#]*)?(?=$|[?#])", RegexOption.IGNORE_CASE), "")
             .replace(Regex("!q\\d+(?:\\.dpg)?(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE), "")
         val strippedCrop = strippedFormat.replace(Regex("![^/?#]+(?=$|[?#])"), "")
-        val jdFullSize = strippedCrop.replace(
-            Regex("(https?://[^/]*360buyimg\\.com/)[^/]+/s\\d+x\\d+_jfs/", RegexOption.IGNORE_CASE),
+        val jdN1Size = strippedCrop.replace(
+            Regex("(https?://[^/]*360buyimg\\.com/)[^/]+/(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE),
             "$1n1/jfs/",
         )
-        return listOf(strippedFormat, strippedCrop, jdFullSize, url)
+        val jdN0Size = strippedCrop.replace(
+            Regex("(https?://[^/]*360buyimg\\.com/)[^/]+/(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE),
+            "$1n0/jfs/",
+        )
+        val jdHostFallback = if (jdN1Size.contains("360buyimg.com", ignoreCase = true)) {
+            jdN1Size.replace(Regex("https?://[^/]*360buyimg\\.com/", RegexOption.IGNORE_CASE), "https://img10.360buyimg.com/")
+        } else {
+            ""
+        }
+        return listOf(strippedFormat, strippedCrop, jdN1Size, jdN0Size, jdHostFallback, url)
             .filter { it.isNotBlank() }
             .distinct()
     }
@@ -207,6 +224,10 @@ private object ThumbnailCache {
             if (sendReferer) {
                 refererForUrl(urlString)?.let { setRequestProperty("Referer", it) }
             }
+            runCatching { CookieManager.getInstance().getCookie(urlString) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { setRequestProperty("Cookie", it) }
         }
         try {
             if (connection.responseCode !in 200..299) return@runCatching null

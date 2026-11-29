@@ -26,6 +26,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -33,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -98,11 +100,14 @@ private fun AppleSheetDragHandle() {
 @Composable
 fun OrderDetailDialog(
     order: Order,
+    isAutoEnriching: Boolean = false,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onQuickStatusChange: (OrderStatus) -> Unit,
+    onAutoEnrich: () -> Unit = {},
     onRefreshTracking: () -> Unit,
+    onOpenWebLogistics: () -> Unit = {},
     onCopied: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -113,6 +118,10 @@ fun OrderDetailDialog(
         order.createdAt.atZone(ZoneId.systemDefault()).format(OrderDateTimeFormatter)
     }
     val firstItem = order.items.firstOrNull()
+
+    LaunchedEffect(order.id) {
+        onAutoEnrich()
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -268,7 +277,7 @@ fun OrderDetailDialog(
                 }
 
                 val activeShipment = order.shipment
-                if (activeShipment != null || order.status == OrderStatus.SHIPPING || order.status == OrderStatus.TO_SHIP) {
+                if (order.status != OrderStatus.CANCELED || activeShipment != null) {
                     if (!activeShipment?.pickupCode.isNullOrBlank()) {
                         Row(
                             modifier = Modifier
@@ -300,6 +309,9 @@ fun OrderDetailDialog(
                         }
                     }
 
+                    val canOpenWeb = order.platform in ShoppingPlatform.syncablePlatforms &&
+                        order.platform != ShoppingPlatform.DOUYIN ||
+                        !activeShipment?.trackingNo.isNullOrBlank()
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -311,15 +323,36 @@ fun OrderDetailDialog(
                     ) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text("物流轨迹", color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                            TextButton(onClick = {
-                                LinearHaptics.tick(view)
-                                onRefreshTracking()
-                            }) {
+                            TextButton(
+                                enabled = !isAutoEnriching,
+                                onClick = {
+                                    LinearHaptics.tick(view)
+                                    onRefreshTracking()
+                                },
+                            ) {
                                 Text(
-                                    if (!activeShipment?.trackingNo.isNullOrBlank()) "实时查件" else "同步平台物流",
-                                    color = colors.accentBright,
+                                    if (isAutoEnriching) "查询中…" else "重新查询",
+                                    color = if (isAutoEnriching) colors.mutedInk else colors.accentBright,
                                     fontSize = 12.sp,
                                 )
+                            }
+                            if (canOpenWeb) {
+                                TextButton(onClick = {
+                                    LinearHaptics.tick(view)
+                                    onOpenWebLogistics()
+                                }) {
+                                    Text("网页查看", color = colors.secondaryInk, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                        if (isAutoEnriching) {
+                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth().height(2.dp),
+                                    color = colors.accentBright,
+                                    trackColor = colors.divider,
+                                )
+                                Text("正在自动查询完整详情与物流轨迹…", color = colors.mutedInk, fontSize = 11.sp)
                             }
                         }
                         if (!activeShipment?.trackingNo.isNullOrBlank()) {
@@ -334,7 +367,7 @@ fun OrderDetailDialog(
                         } else {
                             Text(
                                 activeShipment?.company?.takeIf { it.isNotBlank() && it != PLACEHOLDER_CARRIER }
-                                    ?: "暂未获取运单号（点击右侧可从平台同步）",
+                                    ?: "暂未获取运单号（将自动同步，或点击“网页查看”手动提取）",
                                 color = colors.mutedInk,
                                 fontSize = 12.sp,
                             )
@@ -595,12 +628,12 @@ fun OrderEditorDialog(
                     Box(Modifier.weight(1f)) {
                         LinearGhostButton(
                             onClick = { platformMenu = true },
-                            enabled = order == null,
+                            enabled = true,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
                                 platform.label,
-                                color = if (order == null) colors.ink else colors.mutedInk,
+                                color = colors.ink,
                                 fontSize = 13.sp,
                                 maxLines = 1,
                             )

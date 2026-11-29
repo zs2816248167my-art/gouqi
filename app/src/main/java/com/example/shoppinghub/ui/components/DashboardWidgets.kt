@@ -41,6 +41,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentPasteSearch
@@ -786,8 +787,16 @@ fun PlatformDonutChartPanel(
     }
     val selectedBreakdown = selectedPlatform?.let { breakdownMap[it] }
     val centerTitle = selectedPlatform?.label ?: "全平台"
-    val centerAmount = selectedBreakdown?.totalAmountFen ?: metrics.totalAmountFen
-    val centerCount = selectedBreakdown?.orderCount ?: metrics.totalCount
+    val centerAmount = if (selectedPlatform != null) {
+        selectedBreakdown?.totalAmountFen ?: 0L
+    } else {
+        metrics.totalAmountFen
+    }
+    val centerCount = if (selectedPlatform != null) {
+        selectedBreakdown?.orderCount ?: 0
+    } else {
+        metrics.totalCount
+    }
 
     val sweepProgress = remember { Animatable(0f) }
     LaunchedEffect(metrics.platformBreakdowns) {
@@ -904,7 +913,12 @@ fun PlatformDonutChartPanel(
             }
 
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                ShoppingPlatform.entries.forEach { platform ->
+                val legendPlatforms = remember(breakdownMap, selectedPlatform) {
+                    ShoppingPlatform.entries.filter { p ->
+                        p != ShoppingPlatform.OTHER || breakdownMap.containsKey(p) || selectedPlatform == p
+                    }
+                }
+                legendPlatforms.forEach { platform ->
                     val item = breakdownMap[platform]
                     val accent = platformColor(platform, colors.isDark)
                     val isSelected = selectedPlatform == platform
@@ -997,6 +1011,7 @@ fun FulfillmentAndQuickControlPanel(
     onRefreshAllTracking: () -> Unit,
     onSyncAllNow: () -> Unit,
     onImport: () -> Unit,
+    onImportScreenshot: () -> Unit = {},
     onConnectPlatform: (ShoppingPlatform) -> Unit,
     onOpenSyncSettings: () -> Unit = {},
     onOpenPhoneLookup: () -> Unit = {},
@@ -1171,24 +1186,33 @@ fun FulfillmentAndQuickControlPanel(
                     modifier = Modifier.weight(1f),
                 )
                 QuickControlButton(
-                    icon = Icons.Filled.UploadFile,
-                    label = "导入订单表格",
+                    icon = Icons.Filled.AddPhotoAlternate,
+                    label = "截图导入订单",
                     accent = colors.amber,
-                    onClick = onImport,
+                    onClick = onImportScreenshot,
                     modifier = Modifier.weight(1f),
                 )
             }
-            QuickControlButton(
-                icon = Icons.Filled.PhoneAndroid,
-                label = if (userPhone.length >= 4) {
-                    "手机号查各大快递（尾号 ${userPhone.takeLast(4)}）"
-                } else {
-                    "设置手机号 · 实时查各大快递"
-                },
-                accent = colors.blue,
-                onClick = onOpenPhoneLookup,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                QuickControlButton(
+                    icon = Icons.Filled.UploadFile,
+                    label = "导入订单表格",
+                    accent = colors.teal,
+                    onClick = onImport,
+                    modifier = Modifier.weight(1f),
+                )
+                QuickControlButton(
+                    icon = Icons.Filled.PhoneAndroid,
+                    label = if (userPhone.length >= 4) {
+                        "手机号查件（${userPhone.takeLast(4)}）"
+                    } else {
+                        "手机号查各大快递"
+                    },
+                    accent = colors.blue,
+                    onClick = onOpenPhoneLookup,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
     }
 }

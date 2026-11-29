@@ -67,9 +67,11 @@ object WebOrderPageParser {
     private val jdDpgWithFormatSuffix = Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.dpg(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE)
     private val plainDpgSuffix = Regex("\\.dpg(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE)
     private val jdQualityParamSuffix = Regex("!q\\d+(?:\\.dpg)?(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE)
-    private val jdRelativeJfsPath = Regex("^(?:/)?(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE)
+    private val jdCropParamSuffix = Regex("!cc_\\d+x\\d+(?:[^/?#]*)?(?=$|[?#])", RegexOption.IGNORE_CASE)
+    private val jdRelativeJfsPath = Regex("^(?:/)?(?:(?:[Nn]\\d+|pop|mobilecms)/)?(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE)
+    private val jdHasBucketPrefix = Regex("^(?:[Nn]\\d+|pop|mobilecms)/", RegexOption.IGNORE_CASE)
     private val placeholderImagePattern = Regex("^(?:done|null|undefined)$|blank\\.gif|spacer\\.gif|placeholder|loading\\.gif", RegexOption.IGNORE_CASE)
-    private val invalidAddressKeywords = listOf("退货地址", "寄件地址", "商家地址", "售后地址", "卖家地址", "发票抬头", "营业执照")
+    private val invalidAddressKeywords = listOf("退货地址", "寄件地址", "商家地址", "售后地址", "卖家地址", "发票抬头", "营业执照", "运费险", "隐私保护")
     private val municipalityPattern = Regex("^(?:北京|上海|天津|重庆)")
 
     private val statusKeywordsForTitleFilter = listOf(
@@ -272,8 +274,14 @@ object WebOrderPageParser {
             trimmed.startsWith("//") -> "https:$trimmed"
             trimmed.startsWith("http://", ignoreCase = true) -> "https://${trimmed.substring(7)}"
             trimmed.startsWith("https://", ignoreCase = true) -> trimmed
-            jdRelativeJfsPath.containsMatchIn(trimmed) ->
-                "https://img10.360buyimg.com/n1/${trimmed.removePrefix("/")}"
+            jdRelativeJfsPath.containsMatchIn(trimmed) -> {
+                val cleanPath = trimmed.removePrefix("/")
+                if (jdHasBucketPrefix.containsMatchIn(cleanPath)) {
+                    "https://img10.360buyimg.com/$cleanPath"
+                } else {
+                    "https://img10.360buyimg.com/n1/$cleanPath"
+                }
+            }
             else -> return ""
         }
         val cleaned = withHost
@@ -281,6 +289,7 @@ object WebOrderPageParser {
             .replace(plainAvifSuffix, "")
             .replace(jdDpgWithFormatSuffix, ".$1")
             .replace(plainDpgSuffix, "")
+            .replace(jdCropParamSuffix, "")
             .replace(jdQualityParamSuffix, "")
         return cleaned.take(512)
     }
@@ -294,8 +303,8 @@ object WebOrderPageParser {
         val hasAdminDivision = text.contains("省") || text.contains("市") || text.contains("区") || text.contains("县") ||
             municipalityPattern.containsMatchIn(text)
         val hasNumberOrMask = maskedPhonePattern.containsMatchIn(text) || text.any(Char::isDigit) || text.contains('*')
-        if (hasAdminDivision && hasNumberOrMask && text.length >= 7) return true
-        return text.contains('*') && tokenHits >= 1 && text.length >= 8
+        if (hasAdminDivision && (hasNumberOrMask || text.length >= 8)) return true
+        return text.contains('*') && tokenHits >= 1 && text.length >= 7
     }
 
     private fun normalizeAmount(raw: String): String? {

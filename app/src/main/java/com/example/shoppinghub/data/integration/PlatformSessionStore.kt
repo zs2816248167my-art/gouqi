@@ -30,7 +30,7 @@ object PlatformSessionStore {
         preferences(context).getBoolean(connectedKey(platform), false)
 
     fun connectedPlatforms(context: Context): Set<ShoppingPlatform> =
-        ShoppingPlatform.entries.filterTo(linkedSetOf()) { isConnected(context, it) }
+        ShoppingPlatform.syncablePlatforms.filterTo(linkedSetOf()) { isConnected(context, it) }
 
     fun markConnected(context: Context, platform: ShoppingPlatform) {
         preferences(context).edit()

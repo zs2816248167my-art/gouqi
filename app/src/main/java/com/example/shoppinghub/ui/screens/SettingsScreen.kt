@@ -104,6 +104,7 @@ fun SettingsScreen(
     latestSampleTrackingNo: String = "",
     bottomOverlayPadding: Dp = 16.dp,
     onImport: () -> Unit,
+    onImportScreenshot: () -> Unit = {},
     onExportOrders: () -> Unit,
     onExportTemplate: () -> Unit,
     onConnectPlatform: (ShoppingPlatform) -> Unit,
@@ -394,7 +395,7 @@ fun SettingsScreen(
                         .background(colors.surfaceSubtle)
                         .border(1.dp, colors.border, RoundedCornerShape(14.dp)),
                 ) {
-                    ShoppingPlatform.entries.forEachIndexed { index, platform ->
+                    ShoppingPlatform.syncablePlatforms.forEachIndexed { index, platform ->
                         val connected = platform in connectedPlatforms
                         val needsRelogin = platform in platformNeedsRelogin
                         val isSyncing = platform in activeSyncPlatforms
@@ -518,7 +519,7 @@ fun SettingsScreen(
                                 }
                             }
                         }
-                        if (index < ShoppingPlatform.entries.lastIndex) {
+                        if (index < ShoppingPlatform.syncablePlatforms.lastIndex) {
                             Box(
                                 Modifier
                                     .fillMaxWidth()
@@ -694,10 +695,13 @@ fun SettingsScreen(
 
                 DashboardPanel(
                     title = "导入、导出与本机存储",
-                    subtitle = "UTF-8 CSV · 数据仅保存在设备私有目录",
+                    subtitle = "截图导入 · UTF-8 CSV · 数据仅保存在设备私有目录",
                 ) {
-                    LinearButton(onClick = onImport, modifier = Modifier.fillMaxWidth()) {
-                        Text("选择订单 CSV 文件", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    LinearButton(onClick = onImportScreenshot, modifier = Modifier.fillMaxWidth()) {
+                        Text("上传截图自动导入订单", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    LinearGhostButton(onClick = onImport, modifier = Modifier.fillMaxWidth()) {
+                        Text("选择订单 CSV 文件", color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
                     LinearGhostButton(
                         onClick = onExportOrders,

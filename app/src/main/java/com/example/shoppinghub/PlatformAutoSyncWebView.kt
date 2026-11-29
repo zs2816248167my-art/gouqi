@@ -57,6 +57,23 @@ class PlatformAutoSyncWebView(
         val reachedKnownHistory: Boolean,
     )
 
+    private data class DetailNavTask(
+        val orderId: String,
+        val url: String,
+        val needAddress: Boolean,
+        val needLogistics: Boolean,
+        val needImage: Boolean,
+        val isSingleLookup: Boolean = false,
+    )
+
+    private data class SingleEnrichRequest(
+        val orderNumber: String,
+        val needAddress: Boolean,
+        val needLogistics: Boolean,
+        val needImage: Boolean,
+        val onComplete: (Boolean) -> Unit,
+    )
+
     private val handler = Handler(Looper.getMainLooper())
     private val scanRunnable = Runnable { scanCurrentPlatform() }
     private val timeoutRunnable = Runnable { handleSyncTimeout() }
@@ -74,11 +91,15 @@ class PlatformAutoSyncWebView(
     private var evaluationPending = false
     private var mainFrameLoadFailed = false
     private var detailNavActive = false
+    private var singleEnrichMode = false
     private var detailNavGeneration = 0
     private var detailNavReachedLimit = false
     private var detailNavPaginationFailed = false
-    private var currentDetailOrderId: String? = null
-    private val detailNavQueue = ArrayDeque<String>()
+    private var currentDetailTask: DetailNavTask? = null
+    private val detailNavQueue = ArrayDeque<DetailNavTask>()
+    private val pendingSingleEnrichRequests = mutableListOf<SingleEnrichRequest>()
+    private val singleEnrichCallbacks = linkedMapOf<String, MutableList<(Boolean) -> Unit>>()
+    private val singleEnrichUpdated = mutableMapOf<String, Boolean>()
     private var generation = 0
     private var consecutiveAuthFailures = 0
     private var autoNavAttempts = 0
@@ -219,12 +240,83 @@ class PlatformAutoSyncWebView(
         loadPlatformOrderPage()
     }
 
+    fun enrichSingleOrder(
+        orderNumber: String,
+        needAddress: Boolean,
+        needLogistics: Boolean,
+        needImage: Boolean,
+        onComplete: (Boolean) -> Unit,
+    ) {
+        val cleanNo = orderNumber.trim()
+        if (cleanNo.isBlank() || platform == ShoppingPlatform.DOUYIN || platform == ShoppingPlatform.OTHER) {
+            onComplete(false)
+            return
+        }
+        val tasks = buildDetailTasksForOrder(
+            orderNumber = cleanNo,
+            needAddress = needAddress,
+            needLogistics = needLogistics,
+            needImage = needImage,
+            isSingleLookup = true,
+        )
+        if (tasks.isEmpty()) {
+            onComplete(false)
+            return
+        }
+
+        if (isSyncing) {
+            singleEnrichCallbacks.getOrPut(cleanNo) { mutableListOf() }.add(onComplete)
+            if (detailNavActive) {
+                for (task in tasks.asReversed()) {
+                    detailNavQueue.addFirst(task)
+                }
+            } else {
+                pendingSingleEnrichRequests.add(
+                    SingleEnrichRequest(cleanNo, needAddress, needLogistics, needImage) { },
+                )
+            }
+            return
+        }
+
+        syncEnabled = true
+        isSyncing = true
+        singleEnrichMode = true
+        mainFrameLoadFailed = false
+        onResume()
+        runCatching { CookieManager.getInstance().flush() }
+
+        val desktopMode = PlatformSessionStore.isDesktopUaPreferred(context, platform)
+        settings.userAgentString = if (desktopMode) {
+            PlatformWebConfig.DESKTOP_CHROME_UA
+        } else {
+            PlatformWebConfig.MOBILE_CHROME_UA
+        }
+
+        generation++
+        val scanGen = generation
+        handler.removeCallbacks(scanRunnable)
+        handler.removeCallbacks(timeoutRunnable)
+        handler.postDelayed(timeoutRunnable, SINGLE_ENRICH_TIMEOUT_MS)
+
+        singleEnrichCallbacks.getOrPut(cleanNo) { mutableListOf() }.add(onComplete)
+        singleEnrichUpdated[cleanNo] = false
+        startDetailPageNavigation(
+            tasks = tasks,
+            scanGeneration = scanGen,
+            reachedLimit = false,
+            paginationFailed = false,
+            singleMode = true,
+        )
+    }
+
     fun pauseSync() {
         syncEnabled = false
         isSyncing = false
+        singleEnrichMode = false
         generation++
         scanCycleActive = false
         evaluationPending = false
+        flushAllSingleEnrichCallbacks(defaultSuccess = false)
         resetDetailNavState()
         cancelEnrichPoll()
         handler.removeCallbacksAndMessages(null)
@@ -273,37 +365,47 @@ class PlatformAutoSyncWebView(
 
     private fun handleSyncTimeout() {
         if (!isSyncing) return
+        val wasSingleMode = singleEnrichMode
+        singleEnrichMode = false
         generation++
         scanCycleActive = false
         evaluationPending = false
+        flushAllSingleEnrichCallbacks(defaultSuccess = false)
         resetDetailNavState()
         cancelEnrichPoll()
         handler.removeCallbacks(scanRunnable)
 
-        val importedCount = liveImportedOrderIds.size
-        PlatformSessionStore.recordSync(context, platform, System.currentTimeMillis())
-        if (importedCount > 0) {
-            onStatusChanged(platform, "已扫描更新 $importedCount 笔${platform.label}订单")
-            onSyncFinished(platform, true)
-        } else {
-            onStatusChanged(platform, "${platform.label}扫描超时，下次进入将重试")
-            onSyncFinished(platform, false)
+        if (!wasSingleMode) {
+            val importedCount = liveImportedOrderIds.size
+            PlatformSessionStore.recordSync(context, platform, System.currentTimeMillis())
+            if (importedCount > 0) {
+                onStatusChanged(platform, "已扫描更新 $importedCount 笔${platform.label}订单")
+                onSyncFinished(platform, true)
+            } else {
+                onStatusChanged(platform, "${platform.label}扫描超时，下次进入将重试")
+                onSyncFinished(platform, false)
+            }
         }
         transitionToIdle()
     }
 
     private fun reportMainFrameLoadFailure() {
         if (!isSyncing) return
+        val wasSingleMode = singleEnrichMode
+        singleEnrichMode = false
         mainFrameLoadFailed = true
         generation++
         scanCycleActive = false
         evaluationPending = false
+        flushAllSingleEnrichCallbacks(defaultSuccess = false)
         resetDetailNavState()
         cancelEnrichPoll()
         handler.removeCallbacks(scanRunnable)
         handler.removeCallbacks(timeoutRunnable)
-        onStatusChanged(platform, "${platform.label}订单页连接失败，联网后自动重试")
-        onSyncFinished(platform, false)
+        if (!wasSingleMode) {
+            onStatusChanged(platform, "${platform.label}订单页连接失败，联网后自动重试")
+            onSyncFinished(platform, false)
+        }
         transitionToIdle()
     }
 
@@ -760,6 +862,7 @@ class PlatformAutoSyncWebView(
         scanCycleActive = false
         handler.removeCallbacks(scanRunnable)
         // 单线程串行队列保证此前所有 importCsv 已全部落盘后再查缺地址/单号订单
+        val hasPendingSingle = pendingSingleEnrichRequests.isNotEmpty()
         parserExecutor.execute {
             if (!syncEnabled || !isSyncing || scanGeneration != generation) return@execute
             val nowMs = System.currentTimeMillis()
@@ -767,8 +870,11 @@ class PlatformAutoSyncWebView(
                 .filter { id ->
                     activeMode == SyncMode.FULL || (enrichCooldownUntilMs[id] ?: 0L) <= nowMs
                 }
-            if (candidates.isEmpty() || platform == ShoppingPlatform.DOUYIN) {
-                post { finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed) }
+            if ((candidates.isEmpty() && !hasPendingSingle) || platform == ShoppingPlatform.DOUYIN) {
+                post {
+                    flushAllSingleEnrichCallbacks(defaultSuccess = false)
+                    finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed)
+                }
                 return@execute
             }
             // 京东/淘宝/天猫详情页存在跨域或反爬限制，直接进入无头详情页导航提取地址与图片
@@ -874,72 +980,110 @@ class PlatformAutoSyncWebView(
         paginationFailed: Boolean,
     ) {
         if (!syncEnabled || !isSyncing || scanGeneration != generation) return
+        val pendingSnapshots = pendingSingleEnrichRequests.toList()
+        pendingSingleEnrichRequests.clear()
         parserExecutor.execute {
             if (!syncEnabled || !isSyncing || scanGeneration != generation) return@execute
+
+            val tasks = mutableListOf<DetailNavTask>()
+            val seenBatchOrders = hashSetOf<String>()
+
+            pendingSnapshots.forEach { req ->
+                seenBatchOrders.add(req.orderNumber)
+                tasks += buildDetailTasksForOrder(
+                    orderNumber = req.orderNumber,
+                    needAddress = req.needAddress,
+                    needLogistics = req.needLogistics,
+                    needImage = req.needImage,
+                    isSingleLookup = true,
+                )
+            }
+
             val stillMissing = repository.findOrdersMissingDetails(platform, limit = DETAIL_ENRICH_MAX_ORDERS)
-                .filter { id -> id in attemptedOrderIds && resolveDetailUrl(id) != null }
+                .filter { id -> id in attemptedOrderIds && id !in seenBatchOrders }
                 .take(DETAIL_NAV_MAX_ORDERS)
-            if (stillMissing.isEmpty()) {
+
+            stillMissing.forEach { id ->
+                val order = repository.findOrderById("ORDER-${platform.name}-$id")
+                val missing = order?.let { repository.getOrderMissingInfo(it) }
+                tasks += buildDetailTasksForOrder(
+                    orderNumber = id,
+                    needAddress = missing?.needAddress ?: true,
+                    needLogistics = missing?.needLogistics ?: true,
+                    needImage = missing?.needImage ?: (platform == ShoppingPlatform.JD),
+                    isSingleLookup = false,
+                )
+            }
+
+            if (tasks.isEmpty()) {
                 val failUntil = System.currentTimeMillis() + ENRICH_FAIL_COOLDOWN_MS
                 val unresolved = repository.findOrdersMissingDetails(platform, limit = DETAIL_ENRICH_MAX_ORDERS).toSet()
                 attemptedOrderIds.forEach { id ->
                     if (id in unresolved) enrichCooldownUntilMs[id] = failUntil else enrichCooldownUntilMs.remove(id)
                 }
-                post { finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed) }
+                post {
+                    flushAllSingleEnrichCallbacks(defaultSuccess = false)
+                    finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed)
+                }
                 return@execute
             }
             post {
                 startDetailPageNavigation(
-                    targets = stillMissing,
+                    tasks = tasks,
                     scanGeneration = scanGeneration,
                     reachedLimit = reachedLimit,
                     paginationFailed = paginationFailed,
+                    singleMode = false,
                 )
             }
         }
     }
 
     private fun startDetailPageNavigation(
-        targets: List<String>,
+        tasks: List<DetailNavTask>,
         scanGeneration: Int,
         reachedLimit: Boolean,
         paginationFailed: Boolean,
+        singleMode: Boolean = false,
     ) {
         if (!syncEnabled || !isSyncing || scanGeneration != generation) return
         resetDetailNavState()
         detailNavActive = true
+        singleEnrichMode = singleMode
         detailNavGeneration = scanGeneration
         detailNavReachedLimit = reachedLimit
         detailNavPaginationFailed = paginationFailed
-        detailNavQueue.addAll(targets)
-        onStatusChanged(platform, "正在打开${platform.label}详情页补全收货地址…")
+        detailNavQueue.addAll(tasks)
+        if (!singleMode) {
+            onStatusChanged(platform, "正在打开${platform.label}详情页补全收货地址与物流…")
+        }
         advanceDetailNavQueue()
     }
 
     private fun advanceDetailNavQueue() {
         if (!syncEnabled || !isSyncing || !detailNavActive || detailNavGeneration != generation) return
         cancelDetailNavAllTimers()
-        val nextId = detailNavQueue.removeFirstOrNull()
-        if (nextId == null) {
+        val prevOrderId = currentDetailTask?.orderId
+        if (prevOrderId != null && detailNavQueue.none { it.orderId == prevOrderId }) {
+            completeSingleEnrichCallbackIfNeeded(prevOrderId)
+        }
+
+        val nextTask = detailNavQueue.removeFirstOrNull()
+        if (nextTask == null) {
             finishDetailPageNavigation()
             return
         }
-        val url = resolveDetailUrl(nextId)
-        if (url == null) {
-            advanceDetailNavQueue()
-            return
-        }
-        currentDetailOrderId = nextId
+        currentDetailTask = nextTask
         mainFrameLoadFailed = false
         val stepTimeout = Runnable {
-            if (detailNavActive && detailNavGeneration == generation && currentDetailOrderId == nextId) {
-                enrichCooldownUntilMs[nextId] = System.currentTimeMillis() + ENRICH_FAIL_COOLDOWN_MS
+            if (detailNavActive && detailNavGeneration == generation && currentDetailTask === nextTask) {
+                enrichCooldownUntilMs[nextTask.orderId] = System.currentTimeMillis() + ENRICH_FAIL_COOLDOWN_MS
                 advanceDetailNavQueue()
             }
         }
         detailNavStepTimeoutRunnable = stepTimeout
         handler.postDelayed(stepTimeout, DETAIL_NAV_STEP_TIMEOUT_MS)
-        loadUrl(url)
+        loadUrl(nextTask.url)
     }
 
     private fun scheduleDetailNavPoll(attempt: Int, expectedGen: Int) {
@@ -947,11 +1091,11 @@ class PlatformAutoSyncWebView(
         detailNavPollRunnable?.let { handler.removeCallbacks(it) }
         val runnable = Runnable {
             if (!syncEnabled || !isSyncing || !detailNavActive || expectedGen != generation) return@Runnable
-            val orderId = currentDetailOrderId ?: return@Runnable
+            val task = currentDetailTask ?: return@Runnable
+            val orderId = task.orderId
             evaluateJavascript(PlatformOrderPageScript.EXTRACT_ACTIVE_DETAIL_PAGE_SCRIPT) { encoded ->
                 if (!syncEnabled || !isSyncing || !detailNavActive || expectedGen != generation) return@evaluateJavascript
                 val json = WebSyncPayloadDecoder.parsePayload(encoded)
-                val ready = json?.optBoolean("ready", false) ?: false
                 val addr = json?.optString("shippingAddress").orEmpty().trim()
                 val track = json?.optString("trackingNo").orEmpty().trim()
                 val pCode = json?.optString("pickupCode").orEmpty().trim()
@@ -959,13 +1103,14 @@ class PlatformAutoSyncWebView(
                 val imgUrl = json?.optString("imageUrl").orEmpty().trim()
                 val eventsArray = json?.optJSONArray("events")
                 val hasEvents = eventsArray != null && eventsArray.length() > 0
-                val hasUsefulData = addr.isNotEmpty() || track.isNotEmpty() || pCode.isNotEmpty() ||
-                    pStation.isNotEmpty() || imgUrl.isNotEmpty() || hasEvents
-                if (!hasUsefulData && (!ready || attempt + 1 < DETAIL_NAV_MAX_POLLS)) {
-                    if (attempt + 1 < DETAIL_NAV_MAX_POLLS) {
-                        scheduleDetailNavPoll(attempt + 1, expectedGen)
-                        return@evaluateJavascript
-                    }
+
+                val satisfied = (!task.needAddress || addr.isNotEmpty()) &&
+                    (!task.needLogistics || track.isNotEmpty() || hasEvents || pCode.isNotEmpty()) &&
+                    (!task.needImage || imgUrl.isNotEmpty())
+
+                if (!satisfied && attempt + 1 < DETAIL_NAV_MAX_POLLS) {
+                    scheduleDetailNavPoll(attempt + 1, expectedGen)
+                    return@evaluateJavascript
                 }
                 val patch = json?.let { WebSyncPayloadDecoder.parseDetailPatch(it, fallbackOrderNumber = orderId) }
                 if (patch != null && (
@@ -980,7 +1125,10 @@ class PlatformAutoSyncWebView(
                         enrichCooldownUntilMs[orderId] = System.currentTimeMillis() + ENRICH_FAIL_COOLDOWN_MS
                     }
                     parserExecutor.execute {
-                        repository.applyDetailPatches(platform, listOf(patch))
+                        val updated = repository.applyDetailPatches(platform, listOf(patch))
+                        if (updated > 0) {
+                            singleEnrichUpdated[orderId] = true
+                        }
                         post { advanceDetailNavQueue() }
                     }
                 } else {
@@ -994,7 +1142,7 @@ class PlatformAutoSyncWebView(
     }
 
     private fun skipCurrentDetailNavOrder() {
-        currentDetailOrderId?.let { id ->
+        currentDetailTask?.orderId?.let { id ->
             enrichCooldownUntilMs[id] = System.currentTimeMillis() + ENRICH_FAIL_COOLDOWN_MS
         }
         advanceDetailNavQueue()
@@ -1004,21 +1152,70 @@ class PlatformAutoSyncWebView(
         val gen = detailNavGeneration
         val reached = detailNavReachedLimit
         val pagFailed = detailNavPaginationFailed
+        val wasSingleMode = singleEnrichMode
+        singleEnrichMode = false
+        flushAllSingleEnrichCallbacks(defaultSuccess = false)
         resetDetailNavState()
-        finalizeSyncSuccess(gen, reached, pagFailed)
+        if (wasSingleMode) {
+            handler.removeCallbacks(timeoutRunnable)
+            transitionToIdle()
+        } else {
+            finalizeSyncSuccess(gen, reached, pagFailed)
+        }
     }
 
-    private fun resolveDetailUrl(orderId: String): String? {
-        val structured = structuredOrdersById[orderId]
-        val isShipping = structured?.status?.let {
-            WebOrderPageParser.normalizeStatusText(it) == OrderStatus.SHIPPING.label
-        } == true
-        val missingTrackingOrEvent = structured == null || structured.trackingNo.isBlank() || structured.event.isBlank()
-        if (isShipping && missingTrackingOrEvent) {
-            PlatformOrderPageScript.logisticsUrlFor(platform, orderId)?.let { return it }
+    private fun buildDetailTasksForOrder(
+        orderNumber: String,
+        needAddress: Boolean,
+        needLogistics: Boolean,
+        needImage: Boolean,
+        isSingleLookup: Boolean,
+    ): List<DetailNavTask> {
+        val detailUrl = detailUrlsByOrderId[orderNumber]?.takeIf(String::isNotBlank)
+            ?: PlatformOrderPageScript.detailUrlFor(platform, orderNumber)
+        val logisticsUrl = PlatformOrderPageScript.logisticsUrlFor(platform, orderNumber)
+        val result = mutableListOf<DetailNavTask>()
+
+        val sameTargetUrl = detailUrl != null && detailUrl == logisticsUrl
+        if (detailUrl != null && (needAddress || needImage || (needLogistics && (logisticsUrl == null || sameTargetUrl)))) {
+            result += DetailNavTask(
+                orderId = orderNumber,
+                url = detailUrl,
+                needAddress = needAddress,
+                needLogistics = needLogistics && (logisticsUrl == null || sameTargetUrl),
+                needImage = needImage,
+                isSingleLookup = isSingleLookup,
+            )
         }
-        return detailUrlsByOrderId[orderId]?.takeIf(String::isNotBlank)
-            ?: PlatformOrderPageScript.detailUrlFor(platform, orderId)
+        if (needLogistics && logisticsUrl != null && !sameTargetUrl) {
+            result += DetailNavTask(
+                orderId = orderNumber,
+                url = logisticsUrl,
+                needAddress = false,
+                needLogistics = true,
+                needImage = false,
+                isSingleLookup = isSingleLookup,
+            )
+        }
+        return result
+    }
+
+    private fun completeSingleEnrichCallbackIfNeeded(orderNumber: String) {
+        val callbacks = singleEnrichCallbacks.remove(orderNumber) ?: return
+        val anyUpdated = singleEnrichUpdated.remove(orderNumber) == true
+        callbacks.forEach { cb -> runCatching { cb(anyUpdated) } }
+    }
+
+    private fun flushAllSingleEnrichCallbacks(defaultSuccess: Boolean) {
+        currentDetailTask?.orderId?.let { completeSingleEnrichCallbackIfNeeded(it) }
+        val keys = singleEnrichCallbacks.keys.toList()
+        keys.forEach { key ->
+            val callbacks = singleEnrichCallbacks.remove(key).orEmpty()
+            val updated = singleEnrichUpdated.remove(key) ?: defaultSuccess
+            callbacks.forEach { cb -> runCatching { cb(updated) } }
+        }
+        pendingSingleEnrichRequests.clear()
+        singleEnrichUpdated.clear()
     }
 
     private fun cancelDetailNavPollOnly() {
@@ -1034,7 +1231,7 @@ class PlatformAutoSyncWebView(
 
     private fun resetDetailNavState() {
         detailNavActive = false
-        currentDetailOrderId = null
+        currentDetailTask = null
         detailNavQueue.clear()
         cancelDetailNavAllTimers()
     }
@@ -1076,24 +1273,32 @@ class PlatformAutoSyncWebView(
     }
 
     private fun handleRiskChallenge() {
+        val wasSingleMode = singleEnrichMode
+        singleEnrichMode = false
         scanCycleActive = false
         handler.removeCallbacks(scanRunnable)
         handler.removeCallbacks(timeoutRunnable)
+        flushAllSingleEnrichCallbacks(defaultSuccess = false)
+        resetDetailNavState()
         PlatformSessionStore.setNeedsRelogin(context, platform, true)
         onStatusChanged(platform, "${platform.label}触发安全验证，请点击重新登录完成验证")
         onAuthExpired(platform)
-        onSyncFinished(platform, false)
+        if (!wasSingleMode) onSyncFinished(platform, false)
         transitionToIdle()
     }
 
     private fun handleConfirmedAuthFailure() {
+        val wasSingleMode = singleEnrichMode
+        singleEnrichMode = false
         scanCycleActive = false
         handler.removeCallbacks(scanRunnable)
         handler.removeCallbacks(timeoutRunnable)
+        flushAllSingleEnrichCallbacks(defaultSuccess = false)
+        resetDetailNavState()
         PlatformSessionStore.setNeedsRelogin(context, platform, true)
         onStatusChanged(platform, "${platform.label}登录态已过期，请重新登录一次")
         onAuthExpired(platform)
-        onSyncFinished(platform, false)
+        if (!wasSingleMode) onSyncFinished(platform, false)
         transitionToIdle()
     }
 
@@ -1155,6 +1360,7 @@ class PlatformAutoSyncWebView(
         const val ACK_CALLBACK_TIMEOUT_MS = 5_000L
         const val EVAL_CALLBACK_TIMEOUT_MS = 6_000L
         const val PLATFORM_SYNC_TIMEOUT_MS = 60_000L
+        const val SINGLE_ENRICH_TIMEOUT_MS = 24_000L
         const val EMPTY_PAGE_CHECK_LIMIT = 40
         const val GENERIC_FULL_MAX_TICKS = 14
         const val GENERIC_INCREMENTAL_MAX_TICKS = 4
@@ -1164,10 +1370,10 @@ class PlatformAutoSyncWebView(
         const val DEFAULT_UNLIMITED_FULL_CAP = 200
         const val FULL_HARD_CAP = 1000
 
-        const val DETAIL_ENRICH_MAX_ORDERS = 8
+        const val DETAIL_ENRICH_MAX_ORDERS = 12
         const val DETAIL_ENRICH_POLL_MS = 500L
         const val DETAIL_ENRICH_MAX_POLLS = 10
-        const val DETAIL_NAV_MAX_ORDERS = 6
+        const val DETAIL_NAV_MAX_ORDERS = 8
         const val DETAIL_NAV_POLL_MS = 950L
         const val DETAIL_NAV_MAX_POLLS = 6
         const val DETAIL_NAV_STEP_TIMEOUT_MS = 9_000L

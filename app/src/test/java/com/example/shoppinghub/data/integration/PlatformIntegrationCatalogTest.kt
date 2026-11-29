@@ -10,8 +10,8 @@ import org.junit.Test
 class PlatformIntegrationCatalogTest {
     @Test
     fun catalogCoversEveryPlatformExactlyOnce() {
-        assertEquals(ShoppingPlatform.entries.toSet(), PlatformIntegrationCatalog.all.map { it.platform }.toSet())
-        assertEquals(ShoppingPlatform.entries.size, PlatformIntegrationCatalog.all.size)
+        assertEquals(ShoppingPlatform.syncablePlatforms.toSet(), PlatformIntegrationCatalog.all.map { it.platform }.toSet())
+        assertEquals(ShoppingPlatform.syncablePlatforms.size, PlatformIntegrationCatalog.all.size)
     }
 
     @Test

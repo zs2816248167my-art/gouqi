@@ -28,7 +28,9 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 
 data class ShoppingHubUiState(
     val orders: List<Order> = emptyList(),
@@ -63,6 +65,7 @@ data class ShoppingHubUiState(
     val lastAccessibilityCapture: String = "",
     val accessibilityCaptureCount: Int = 0,
     val trackingConfig: ExpressTrackingConfig = ExpressTrackingConfig(),
+    val enrichingOrderIds: Set<String> = emptySet(),
 )
 
 private data class FilterState(
@@ -93,13 +96,16 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
 
     private val filterState = MutableStateFlow(FilterState())
     private val localSettingsState = MutableStateFlow(loadInitialSettings(application))
+    private val enrichingOrderIdsFlow = MutableStateFlow<Set<String>>(emptySet())
+    private val lastAutoEnrichAtMs = mutableMapOf<String, Long>()
 
     val uiState: StateFlow<ShoppingHubUiState> = combine(
         repository.observeOrders(),
         filterState,
         syncManager.state,
         localSettingsState,
-    ) { orders, filters, sync, settings ->
+        enrichingOrderIdsFlow,
+    ) { orders, filters, sync, settings, enrichingIds ->
         // 按设置的时间与数量范围裁剪可见订单，并将指标聚合、过滤与排序下沉到 Default 调度器
         val visibleOrders = OrderAnalytics.applyDisplayWindow(
             orders = orders,
@@ -166,6 +172,7 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
             lastAccessibilityCapture = settings.lastAccessibilityCapture,
             accessibilityCaptureCount = settings.accessibilityCaptureCount,
             trackingConfig = settings.trackingConfig,
+            enrichingOrderIds = enrichingIds,
         )
     }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
@@ -384,38 +391,125 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun autoEnrichOrder(
+        order: Order,
+        force: Boolean = false,
+        onResult: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        if (order.status == OrderStatus.CANCELED || order.isDemo) return
+        if (order.id in enrichingOrderIdsFlow.value) return
+
+        val now = System.currentTimeMillis()
+        if (!force) {
+            val lastAt = lastAutoEnrichAtMs[order.id] ?: 0L
+            if (now - lastAt < AUTO_ENRICH_COOLDOWN_MS) return
+        }
+
+        val initialMissing = repository.getOrderMissingInfo(order)
+        val hasTrackingNo = !order.shipment?.trackingNo.isNullOrBlank()
+        val config = localSettingsState.value.trackingConfig
+        val canQueryApi = hasTrackingNo && config.isConfigured()
+        val canQueryPlatform = order.platform in ShoppingPlatform.syncablePlatforms &&
+            order.platform != ShoppingPlatform.DOUYIN &&
+            order.platform in syncManager.state.value.connectedPlatforms &&
+            !order.displayOrderNumber().startsWith("AUTO-") &&
+            !order.displayOrderNumber().startsWith("TRACK-") &&
+            !order.displayOrderNumber().startsWith("PICKUP-")
+
+        val shouldAutoRun = initialMissing.hasAnyMissing || (!order.status.isTerminal && canQueryApi)
+        if (!force && !shouldAutoRun) return
+        if (!force && !canQueryApi && !canQueryPlatform) return
+
+        if (force && !canQueryApi && !canQueryPlatform) {
+            onResult(false, "OPEN_WEB_FALLBACK")
+            return
+        }
+
+        lastAutoEnrichAtMs[order.id] = now
+        enrichingOrderIdsFlow.update { it + order.id }
+
+        viewModelScope.launch {
+            try {
+                var anyUpdated = false
+                var latestDetailMsg: String? = null
+                var apiErrorMsg: String? = null
+
+                if (canQueryApi) {
+                    val trackingNo = order.shipment?.trackingNo.orEmpty().trim()
+                    val apiRes = withContext(Dispatchers.IO) {
+                        ExpressTrackingClient.query(
+                            config = config,
+                            carrierName = order.shipment?.company.orEmpty(),
+                            trackingNo = trackingNo,
+                        )
+                    }
+                    if (apiRes.success && apiRes.shipment != null) {
+                        withContext(Dispatchers.IO) {
+                            repository.updateOrderShipment(order.id, apiRes.shipment, apiRes.suggestedStatus)
+                        }
+                        anyUpdated = true
+                        latestDetailMsg = apiRes.shipment.events.firstOrNull()?.description ?: "已更新最新物流轨迹"
+                    } else {
+                        apiErrorMsg = apiRes.errorMessage
+                    }
+                }
+
+                val currentOrder = withContext(Dispatchers.IO) {
+                    repository.findOrderById(order.id) ?: order
+                }
+                val remainingMissing = repository.getOrderMissingInfo(currentOrder)
+                if (canQueryPlatform && (remainingMissing.hasAnyMissing || (force && !anyUpdated))) {
+                    val (webUpdated, webMsg) = suspendCancellableCoroutine<Pair<Boolean, String>> { cont ->
+                        syncManager.enrichOrderDetailsInBackground(currentOrder) { updated, msg ->
+                            if (cont.isActive) cont.resume(updated to msg)
+                        }
+                    }
+                    if (webUpdated) {
+                        anyUpdated = true
+                        latestDetailMsg = webMsg
+                        // 若从平台刚补全出运单号且已配置快递 API，立即补查一次实时物流节点
+                        val afterWebOrder = withContext(Dispatchers.IO) { repository.findOrderById(order.id) }
+                        val newTrackNo = afterWebOrder?.shipment?.trackingNo.orEmpty().trim()
+                        if (config.isConfigured() &&
+                            newTrackNo.isNotBlank() &&
+                            afterWebOrder?.shipment?.events.isNullOrEmpty()
+                        ) {
+                            val secondApi = withContext(Dispatchers.IO) {
+                                ExpressTrackingClient.query(
+                                    config = config,
+                                    carrierName = afterWebOrder?.shipment?.company.orEmpty(),
+                                    trackingNo = newTrackNo,
+                                )
+                            }
+                            if (secondApi.success && secondApi.shipment != null) {
+                                withContext(Dispatchers.IO) {
+                                    repository.updateOrderShipment(order.id, secondApi.shipment, secondApi.suggestedStatus)
+                                }
+                                latestDetailMsg = secondApi.shipment.events.firstOrNull()?.description ?: latestDetailMsg
+                            }
+                        }
+                    } else if (latestDetailMsg == null) {
+                        latestDetailMsg = webMsg
+                    }
+                }
+
+                if (anyUpdated) {
+                    onResult(true, latestDetailMsg ?: "已自动更新订单详情与物流轨迹")
+                } else {
+                    val fallbackMsg = apiErrorMsg ?: latestDetailMsg ?: if (force) "OPEN_WEB_FALLBACK" else "暂无更多可补全信息"
+                    onResult(false, fallbackMsg)
+                }
+            } finally {
+                enrichingOrderIdsFlow.update { it - order.id }
+            }
+        }
+    }
+
     fun refreshOrderTracking(
         order: Order,
         onResult: (Boolean, String) -> Unit,
     ) {
-        val trackingNo = order.shipment?.trackingNo.orEmpty().trim()
-        if (trackingNo.isBlank()) {
-            onResult(false, "该订单暂无运单号，请先编辑补充")
-            return
-        }
-        val config = localSettingsState.value.trackingConfig
-        if (!config.isConfigured()) {
-            onResult(false, "NO_API_CONFIG")
-            return
-        }
-        viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                ExpressTrackingClient.query(
-                    config = config,
-                    carrierName = order.shipment?.company.orEmpty(),
-                    trackingNo = trackingNo,
-                )
-            }
-            if (result.success && result.shipment != null) {
-                withContext(Dispatchers.IO) {
-                    repository.updateOrderShipment(order.id, result.shipment, result.suggestedStatus)
-                }
-                val latest = result.shipment.events.firstOrNull()?.description ?: "已更新物流状态"
-                onResult(true, latest)
-            } else {
-                onResult(false, result.errorMessage ?: "物流查询失败")
-            }
-        }
+        autoEnrichOrder(order = order, force = true, onResult = onResult)
     }
 
     fun refreshAllShippingTracking(onResult: (String) -> Unit) {
@@ -495,6 +589,79 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    /** 导入截图识别出的订单：若本机已有同订单号或同运单号订单则自动合并补全，并按需刷新快递轨迹 */
+    fun importScreenshotOrder(order: Order, onComplete: (Order, Boolean) -> Unit) {
+        viewModelScope.launch {
+            val (savedOrder, mergedExisting) = withContext(Dispatchers.IO) {
+                repository.ensureLoaded()
+                val currentOrders = uiState.value.orders
+                val orderNo = order.displayOrderNumber()
+                val trackNo = order.shipment?.trackingNo.orEmpty().trim()
+                val existing = currentOrders.firstOrNull { candidate ->
+                    candidate.id == order.id ||
+                        (orderNo.isNotBlank() && !orderNo.startsWith("SHOT-") && !orderNo.startsWith("TRACK-") &&
+                            candidate.platform == order.platform && candidate.displayOrderNumber() == orderNo) ||
+                        (trackNo.isNotBlank() && candidate.shipment?.trackingNo.equals(trackNo, ignoreCase = true))
+                }
+                if (existing != null) {
+                    val mergedItems = existing.items.mapIndexed { idx, item ->
+                        if (idx == 0) {
+                            val incomingItem = order.items.firstOrNull()
+                            item.copy(
+                                variant = item.variant?.takeIf(String::isNotBlank) ?: incomingItem?.variant,
+                                imageUrl = item.imageUrl?.takeIf(String::isNotBlank) ?: incomingItem?.imageUrl,
+                            )
+                        } else {
+                            item
+                        }
+                    }.ifEmpty { order.items }
+                    val mergedEvents = (order.shipment?.events.orEmpty() + existing.shipment?.events.orEmpty())
+                        .distinctBy { it.description.trim() }
+                        .sortedByDescending { it.occurredAt }
+                    val mergedShipment = if (existing.shipment != null || order.shipment != null) {
+                        val base = existing.shipment
+                        val inc = order.shipment
+                        com.example.shoppinghub.data.model.Shipment(
+                            company = base?.displayCarrier ?: inc?.displayCarrier ?: com.example.shoppinghub.data.model.PLACEHOLDER_CARRIER,
+                            trackingNo = base?.trackingNo?.ifBlank { null } ?: inc?.trackingNo.orEmpty(),
+                            state = order.status.label,
+                            eta = base?.eta ?: inc?.eta,
+                            events = mergedEvents,
+                            pickupCode = base?.pickupCode ?: inc?.pickupCode,
+                            pickupStation = base?.pickupStation ?: inc?.pickupStation,
+                        )
+                    } else {
+                        null
+                    }
+                    val merged = existing.copy(
+                        platform = if (existing.platform == ShoppingPlatform.OTHER && order.platform != ShoppingPlatform.OTHER) {
+                            order.platform
+                        } else {
+                            existing.platform
+                        },
+                        title = if (existing.title.contains("包裹")) order.title else existing.title,
+                        items = mergedItems,
+                        totalAmountFen = if (existing.totalAmountFen > 0L) existing.totalAmountFen else order.totalAmountFen,
+                        status = if (existing.status == OrderStatus.DELIVERED) OrderStatus.DELIVERED else order.status,
+                        shipment = mergedShipment,
+                        shippingAddress = existing.shippingAddress ?: order.shippingAddress,
+                        isDemo = false,
+                    )
+                    repository.saveOrder(merged)
+                    merged to true
+                } else {
+                    repository.saveOrder(order)
+                    order to false
+                }
+            }
+            onComplete(savedOrder, mergedExisting)
+            val trackingNo = savedOrder.shipment?.trackingNo.orEmpty().trim()
+            if (trackingNo.isNotBlank() && localSettingsState.value.trackingConfig.isConfigured()) {
+                autoEnrichOrder(savedOrder, force = false)
+            }
+        }
+    }
+
     fun updateOrderStatus(
         orderId: String,
         newStatus: OrderStatus,
@@ -529,4 +696,8 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
         orderMaxAgeDays = PlatformSessionStore.orderMaxAgeDays(app),
         orderMaxCount = PlatformSessionStore.orderMaxCount(app),
     )
+
+    private companion object {
+        const val AUTO_ENRICH_COOLDOWN_MS = 60_000L
+    }
 }
