@@ -248,4 +248,74 @@ class CheckoutCaptureEngineTest {
         )
         assertNull(noiseOnly)
     }
+
+    @Test
+    fun capturesFullDetailsAndLogisticsTracesFromPddDetailAndExpressPages() {
+        val clock = MutableTestClock(Instant.parse("2026-11-29T09:31:00Z"))
+        val engine = CheckoutCaptureEngine(clock)
+
+        // 模拟图 1：拼多多订单详情页（含角标、拆行实付、无标签跨行地址、物流动态）
+        val detailCaptured = engine.onScreenNodes(
+            packageName = "com.xunmeng.pinduoduo",
+            className = "com.xunmeng.pinduoduo.ui.activity.OrderDetailActivity",
+            nodes = listOf(
+                CapturedScreenNode("运输中 承诺后天送达"),
+                CapturedScreenNode("【黔南布依族苗族自治州】快件已发往 西安市"),
+                CapturedScreenNode("今天 17:06:03"),
+                CapturedScreenNode("张伟 156****6129 陕西省西安市未央区"),
+                CapturedScreenNode("凤城八路100号阳光小区3栋1单元101室"),
+                CapturedScreenNode("伊利志纯乳业专卖店"),
+                CapturedScreenNode("百亿补贴 品牌 伊利【2提】11月伊利安慕希黄桃燕麦酸奶200g*8盒整箱"),
+                CapturedScreenNode("11月安慕希黄桃燕麦200g*8盒*2提"),
+                CapturedScreenNode("¥62"),
+                CapturedScreenNode("x1"),
+                CapturedScreenNode("7天价保"),
+                CapturedScreenNode("实付:"),
+                CapturedScreenNode("¥58"),
+                CapturedScreenNode(".81"),
+                CapturedScreenNode("订单编号: 261129-590987654321"),
+            ),
+        )
+
+        assertNotNull(detailCaptured)
+        assertEquals(ShoppingPlatform.PDD, detailCaptured!!.platform)
+        assertEquals("261129-590987654321", detailCaptured.orderNumber)
+        assertEquals(5881L, detailCaptured.totalAmountFen)
+        assertEquals("伊利【2提】11月伊利安慕希黄桃燕麦酸奶200g*8盒整箱", detailCaptured.title)
+        assertEquals("11月安慕希黄桃燕麦200g*8盒*2提", detailCaptured.items.single().variant)
+        assertEquals(
+            "陕西省西安市未央区凤城八路100号阳光小区3栋1单元101室（张伟 156****6129）",
+            detailCaptured.shippingAddress,
+        )
+        assertEquals(OrderStatus.SHIPPING, detailCaptured.status)
+        assertEquals(1, detailCaptured.events.size)
+        assertEquals(
+            "【黔南布依族苗族自治州】快件已发往 西安市（承诺后天送达）",
+            detailCaptured.events.single().description,
+        )
+
+        // 模拟图 2：拼多多查看物流页（无商品与价格，仅包含中通单号、轨迹、明文地址与订单编号）
+        clock.advanceSeconds(20)
+        val expressCaptured = engine.onScreenNodes(
+            packageName = "com.xunmeng.pinduoduo",
+            className = "com.xunmeng.pinduoduo.ui.activity.ExpressDetailActivity",
+            nodes = listOf(
+                CapturedScreenNode("物流服务"),
+                CapturedScreenNode("预计19小时内到西安市"),
+                CapturedScreenNode("中通快递: 79164123456789"),
+                CapturedScreenNode("运输中 今天 17:06:03"),
+                CapturedScreenNode("【黔南布依族苗族自治州】快件已发往 西安市转运中心"),
+                CapturedScreenNode("收货地址: 陕西省西安市未央区凤城八路100号"),
+                CapturedScreenNode("订单编号: 261129-590987654321"),
+            ),
+        )
+
+        assertNotNull(expressCaptured)
+        assertEquals("261129-590987654321", expressCaptured!!.orderNumber)
+        assertEquals("中通快递", expressCaptured.carrier)
+        assertEquals("79164123456789", expressCaptured.trackingNo)
+        assertEquals("陕西省西安市未央区凤城八路100号", expressCaptured.shippingAddress)
+        assertEquals(1, expressCaptured.events.size)
+        assertEquals("【黔南布依族苗族自治州】快件已发往 西安市转运中心（预计19小时内到西安市）", expressCaptured.events.single().description)
+    }
 }

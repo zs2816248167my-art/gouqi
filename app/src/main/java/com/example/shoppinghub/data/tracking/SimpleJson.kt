@@ -7,6 +7,12 @@ internal object SimpleJson {
         value as? Map<String, Any?>
     }.getOrNull()
 
+    fun parseArray(input: String): List<Any?>? = runCatching {
+        val parser = Parser(input)
+        val value = parser.readValue()
+        value as? List<Any?>
+    }.getOrNull()
+
     fun stringifyObject(map: Map<String, String>): String =
         map.entries.joinToString(",", "{", "}") { (k, v) ->
             "\"${escape(k)}\":\"${escape(v)}\""

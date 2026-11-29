@@ -89,4 +89,44 @@ class ExpressTrackingClientTest {
         assertEquals("667788", kdniaoResult.shipment?.pickupCode)
         assertEquals("阳光花园3栋东门丰巢智能柜", kdniaoResult.shipment?.pickupStation)
     }
+
+    @Test
+    fun sanitizesTrackingConfigDerivesLast4FromPhoneAndFormatsErrors() {
+        val raw = ExpressTrackingConfig(
+            provider = ExpressTrackingProvider.KDNIAO,
+            customerId = " 123456 ",
+            apiKey = " abc-key \n",
+            phoneLast4 = "",
+            userPhone = "138-0013-8899",
+            kdniaoRequestType = "8001",
+        )
+        val clean = raw.sanitized()
+        assertEquals("123456", clean.customerId)
+        assertEquals("abc-key", clean.apiKey)
+        assertEquals("13800138899", clean.userPhone)
+        assertEquals("8899", clean.effectivePhoneLast4)
+        assertTrue(clean.isConfigured())
+        assertEquals("138****8899", ExpressPhoneLookup.maskPhone(clean.userPhone))
+
+        val signErr = ExpressTrackingClient.parseKuaidi100Response(
+            """{"status":"501","returnCode":"501","message":"签名错误"}""",
+            "顺丰速运",
+            "SF123456",
+            zone,
+        )
+        assertFalse(signErr.success)
+        assertTrue(signErr.errorMessage.orEmpty().contains("签名错误"))
+
+        val sfMissingPhone = ExpressTrackingClient.query(
+            config = ExpressTrackingConfig(
+                provider = ExpressTrackingProvider.KDNIAO,
+                customerId = "123456",
+                apiKey = "key123",
+            ),
+            carrierName = "顺丰速运",
+            trackingNo = "SF1234567890123",
+        )
+        assertFalse(sfMissingPhone.success)
+        assertTrue(sfMissingPhone.errorMessage.orEmpty().contains("手机号后 4 位"))
+    }
 }

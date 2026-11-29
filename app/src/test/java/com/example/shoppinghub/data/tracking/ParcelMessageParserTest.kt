@@ -87,4 +87,22 @@ class ParcelMessageParserTest {
         val lockerStation = ParcelMessageParser.extractPickupStation("包裹已存入阳光花园3栋丰巢智能柜，取件码884920")
         assertEquals("阳光花园3栋丰巢智能柜", lockerStation)
     }
+
+    @Test
+    fun parsesDirectCarrierColonTrackingFormatAndIgnoresPhoneNumbers() {
+        val direct = ParcelMessageParser.parse(
+            text = "中通快递: 79164123456789 预计明天送达 张伟 15612346129",
+            packageName = "com.xunmeng.pinduoduo",
+        )
+        assertNotNull(direct)
+        assertEquals(ShoppingPlatform.PDD, direct!!.platform)
+        assertEquals("中通快递", direct.carrier)
+        assertEquals("79164123456789", direct.trackingNo)
+
+        val phoneOnly = ParcelMessageParser.parse(
+            text = "您的包裹已发货 联系电话 15612346129",
+        )
+        assertNotNull(phoneOnly)
+        assertEquals("", phoneOnly!!.trackingNo)
+    }
 }

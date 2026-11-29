@@ -42,10 +42,12 @@ object ParcelMessageParser {
 
     private val otpRejectPattern = Regex("(?:登录|注册|安全|动态|校验|支付)?验证码\\s*[:：]?\\s*\\d{4,8}")
     private val trackingNumberPattern = Regex(
-        "(?:运单号|快递单号|物流单号|(?<![订交易账退售后])单号)\\s*[:：]?\\s*([A-Za-z0-9-]{8,24})" +
+        "(?:运单号|快递单号|物流单号|(?<![订交易账退售后手])单号)\\s*[:：]?\\s*([A-Za-z0-9-]{8,24})" +
+            "|(?:顺丰(?:速运)?|中通(?:快递)?|圆通(?:速递)?|申通(?:快递)?|韵达(?:快递)?|极兔(?:速递)?|百世(?:快递)?|德邦(?:快递|物流)?|京东(?:物流|快递)?|中国邮政|邮政(?:快递)?|EMS|菜鸟(?:速递|裹裹)?)\\s*[:：]\\s*([A-Za-z0-9-]{8,24})" +
             "|\\b((?:SF|JD|JDV|JDX|JT|YT|ZT|ST|YD|DPK|DBL|EA|EB)[A-Za-z0-9]{8,20})\\b" +
             "|\\b(7[3578]\\d{10,14}|4[36]\\d{11,13}|31\\d{11,13}|9[78]\\d{11,13})\\b",
     )
+    private val phoneLikeNumberPattern = Regex("^1[3-9]\\d{9}$")
     private val pickupCodePattern = Regex(
         "(?:取件码|提货码|取货码|取件密码|凭证码|开箱码|取件号|凭码)\\s*(?:为|是|:|：)?\\s*([A-Za-z0-9]{1,4}(?:-[A-Za-z0-9]{1,6}){1,3}|[0-9]{4,8}|[A-Za-z]\\d{3,6})",
     )
@@ -204,10 +206,15 @@ object ParcelMessageParser {
     }
 
     private fun extractTrackingNo(text: String): String {
-        val match = trackingNumberPattern.find(text) ?: return ""
-        return (1..3).firstNotNullOfOrNull { idx ->
-            match.groupValues.getOrNull(idx)?.takeIf(String::isNotBlank)
-        }.orEmpty().trim()
+        for (match in trackingNumberPattern.findAll(text)) {
+            val candidate = (1..4).firstNotNullOfOrNull { idx ->
+                match.groupValues.getOrNull(idx)?.takeIf(String::isNotBlank)
+            }.orEmpty().trim()
+            if (candidate.isNotEmpty() && !phoneLikeNumberPattern.matches(candidate)) {
+                return candidate
+            }
+        }
+        return ""
     }
 
     private fun detectPlatform(text: String, packageName: String?): ShoppingPlatform {

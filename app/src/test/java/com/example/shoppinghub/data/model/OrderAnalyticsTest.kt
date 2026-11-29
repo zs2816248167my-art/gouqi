@@ -175,4 +175,13 @@ class OrderAnalyticsTest {
         )
         assertEquals(true, withCanceled.any { it.id == "ORDER-JD-6006" })
     }
+
+    @Test
+    fun computesPerPlatformMetricsWhenFilteredForDashboardAppSwitch() {
+        val jdOnly = sampleOrders.filter { it.platform == ShoppingPlatform.JD }
+        val jdMetrics = OrderAnalytics.computeDashboardMetrics(jdOnly, now)
+        assertEquals(1, jdMetrics.totalCount)
+        assertEquals(50000L, jdMetrics.totalAmountFen)
+        assertEquals(1, jdMetrics.pendingPickupCount)
+    }
 }

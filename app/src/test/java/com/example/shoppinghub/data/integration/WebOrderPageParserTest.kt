@@ -313,4 +313,18 @@ x2
         assertEquals("北京市海淀区中关村大街1号（张三）", orders[1].shippingAddress)
         assertEquals(null, orders[2].items.single().imageUrl)
     }
+
+    @Test
+    fun stripsJdDpgImageSuffixesAndFiltersReturnAddresses() {
+        assertEquals(
+            "https://img10.360buyimg.com/n1/jfs/t1/123/456/789.jpg",
+            WebOrderPageParser.normalizeImageUrl("//img10.360buyimg.com/n1/jfs/t1/123/456/789.jpg.dpg.webp"),
+        )
+        assertEquals(
+            "https://img12.360buyimg.com/n1/s120x120_jfs/t1/abc.jpg",
+            WebOrderPageParser.normalizeImageUrl("https://img12.360buyimg.com/n1/s120x120_jfs/t1/abc.jpg!q70.dpg"),
+        )
+        assertTrue(WebOrderPageParser.isValidShippingAddress("上海浦东新区张江路***号（李** 139****1234）"))
+        assertTrue(!WebOrderPageParser.isValidShippingAddress("退货地址：浙江省杭州市余杭区某园区1号"))
+    }
 }
