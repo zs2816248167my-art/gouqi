@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -21,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.shoppinghub.data.model.DashboardMetrics
@@ -30,12 +30,15 @@ import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.ui.components.BentoKpiGrid
 import com.example.shoppinghub.ui.components.EmptyOrders
 import com.example.shoppinghub.ui.components.FulfillmentAndQuickControlPanel
+import com.example.shoppinghub.ui.components.LinearGhostButton
 import com.example.shoppinghub.ui.components.OrderCard
 import com.example.shoppinghub.ui.components.PlatformDonutChartPanel
 import com.example.shoppinghub.ui.components.PriorityPickupBoard
 import com.example.shoppinghub.ui.components.SpendingHeroBanner
+import com.example.shoppinghub.ui.components.StaggeredReveal
 import com.example.shoppinghub.ui.components.StatusFilterRow
-import com.example.shoppinghub.ui.theme.AppColors
+import com.example.shoppinghub.ui.theme.LinearTheme
+import com.example.shoppinghub.ui.theme.TabularNumberStyle
 
 private const val DASHBOARD_PREVIEW_LIMIT = 12
 
@@ -49,6 +52,7 @@ fun DashboardScreen(
     platformNeedsRelogin: Set<ShoppingPlatform> = emptySet(),
     activeSyncPlatforms: Set<ShoppingPlatform> = emptySet(),
     backgroundSyncEnabled: Boolean = true,
+    bottomOverlayPadding: Dp = 16.dp,
     onPlatformSelected: (ShoppingPlatform?) -> Unit,
     onStatusSelected: (OrderStatus?) -> Unit,
     onImport: () -> Unit,
@@ -63,6 +67,7 @@ fun DashboardScreen(
     onOrderClick: (Order) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LinearTheme.colors
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
     val isExpanded = screenWidthDp >= 840
     val isMedium = screenWidthDp >= 600
@@ -71,15 +76,47 @@ fun DashboardScreen(
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            top = 14.dp,
+            end = 16.dp,
+            bottom = 14.dp + bottomOverlayPadding,
+        ),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         if (isExpanded) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
+            item(key = "hero_kpi_row") {
+                StaggeredReveal(index = 0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        SpendingHeroBanner(
+                            metrics = metrics,
+                            connectedCount = connectedPlatforms.size,
+                            activeSyncPlatforms = activeSyncPlatforms,
+                            backgroundSyncEnabled = backgroundSyncEnabled,
+                            onResetFilters = {
+                                onPlatformSelected(null)
+                                onStatusSelected(null)
+                            },
+                            modifier = Modifier.weight(1.1f).fillMaxHeight(),
+                        )
+                        BentoKpiGrid(
+                            metrics = metrics,
+                            selectedStatus = selectedStatus,
+                            columns = 2,
+                            onStatusToggle = { target ->
+                                onStatusSelected(if (selectedStatus == target) null else target)
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        } else {
+            item(key = "hero_banner") {
+                StaggeredReveal(index = 0) {
                     SpendingHeroBanner(
                         metrics = metrics,
                         connectedCount = connectedPlatforms.size,
@@ -89,68 +126,79 @@ fun DashboardScreen(
                             onPlatformSelected(null)
                             onStatusSelected(null)
                         },
-                        modifier = Modifier.weight(1.1f).fillMaxHeight(),
-                    )
-                    BentoKpiGrid(
-                        metrics = metrics,
-                        selectedStatus = selectedStatus,
-                        columns = 2,
-                        onStatusToggle = { target ->
-                            onStatusSelected(if (selectedStatus == target) null else target)
-                        },
-                        modifier = Modifier.weight(1f),
                     )
                 }
             }
-        } else {
-            item {
-                SpendingHeroBanner(
-                    metrics = metrics,
-                    connectedCount = connectedPlatforms.size,
-                    activeSyncPlatforms = activeSyncPlatforms,
-                    backgroundSyncEnabled = backgroundSyncEnabled,
-                    onResetFilters = {
-                        onPlatformSelected(null)
-                        onStatusSelected(null)
-                    },
-                )
-            }
-            item {
-                BentoKpiGrid(
-                    metrics = metrics,
-                    selectedStatus = selectedStatus,
-                    columns = if (isMedium) 4 else 2,
-                    onStatusToggle = { target ->
-                        onStatusSelected(if (selectedStatus == target) null else target)
-                    },
-                )
+            item(key = "bento_kpi") {
+                StaggeredReveal(index = 1) {
+                    BentoKpiGrid(
+                        metrics = metrics,
+                        selectedStatus = selectedStatus,
+                        columns = if (isMedium) 4 else 2,
+                        onStatusToggle = { target ->
+                            onStatusSelected(if (selectedStatus == target) null else target)
+                        },
+                    )
+                }
             }
         }
 
         if (metrics.pendingPickupOrders.isNotEmpty()) {
-            item {
-                PriorityPickupBoard(
-                    orders = metrics.pendingPickupOrders,
-                    totalPickupCount = metrics.pendingPickupCount,
-                    onMarkPickedUp = onMarkPickedUp,
-                    onCopied = onCopied,
-                    onOrderClick = onOrderClick,
-                )
+            item(key = "pickup_board") {
+                StaggeredReveal(index = 2) {
+                    PriorityPickupBoard(
+                        orders = metrics.pendingPickupOrders,
+                        totalPickupCount = metrics.pendingPickupCount,
+                        onMarkPickedUp = onMarkPickedUp,
+                        onCopied = onCopied,
+                        onOrderClick = onOrderClick,
+                    )
+                }
             }
         }
 
         if (isMedium) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
+            item(key = "charts_and_controls") {
+                StaggeredReveal(index = 3) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        PlatformDonutChartPanel(
+                            metrics = metrics,
+                            selectedPlatform = selectedPlatform,
+                            onPlatformSelected = onPlatformSelected,
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                        )
+                        FulfillmentAndQuickControlPanel(
+                            metrics = metrics,
+                            connectedPlatforms = connectedPlatforms,
+                            platformNeedsRelogin = platformNeedsRelogin,
+                            activeSyncPlatforms = activeSyncPlatforms,
+                            backgroundSyncEnabled = backgroundSyncEnabled,
+                            onCaptureClipboard = onCaptureClipboard,
+                            onRefreshAllTracking = onRefreshAllTracking,
+                            onSyncAllNow = onSyncAllNow,
+                            onImport = onImport,
+                            onConnectPlatform = onConnectPlatform,
+                            onOpenSyncSettings = onOpenSyncSettings,
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                        )
+                    }
+                }
+            }
+        } else {
+            item(key = "donut_chart") {
+                StaggeredReveal(index = 3) {
                     PlatformDonutChartPanel(
                         metrics = metrics,
                         selectedPlatform = selectedPlatform,
                         onPlatformSelected = onPlatformSelected,
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
                     )
+                }
+            }
+            item(key = "fulfillment_controls") {
+                StaggeredReveal(index = 4) {
                     FulfillmentAndQuickControlPanel(
                         metrics = metrics,
                         connectedPlatforms = connectedPlatforms,
@@ -163,59 +211,45 @@ fun DashboardScreen(
                         onImport = onImport,
                         onConnectPlatform = onConnectPlatform,
                         onOpenSyncSettings = onOpenSyncSettings,
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
                     )
                 }
             }
-        } else {
-            item {
-                PlatformDonutChartPanel(
-                    metrics = metrics,
-                    selectedPlatform = selectedPlatform,
-                    onPlatformSelected = onPlatformSelected,
-                )
-            }
-            item {
-                FulfillmentAndQuickControlPanel(
-                    metrics = metrics,
-                    connectedPlatforms = connectedPlatforms,
-                    platformNeedsRelogin = platformNeedsRelogin,
-                    activeSyncPlatforms = activeSyncPlatforms,
-                    backgroundSyncEnabled = backgroundSyncEnabled,
-                    onCaptureClipboard = onCaptureClipboard,
-                    onRefreshAllTracking = onRefreshAllTracking,
-                    onSyncAllNow = onSyncAllNow,
-                    onImport = onImport,
-                    onConnectPlatform = onConnectPlatform,
-                    onOpenSyncSettings = onOpenSyncSettings,
-                )
-            }
         }
 
-        item {
+        item(key = "recent_header") {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 val filterDesc = listOfNotNull(selectedPlatform?.label, selectedStatus?.label).joinToString(" · ")
                 Text(
-                    if (filterDesc.isBlank()) "最近订单" else "最近订单 · $filterDesc",
-                    color = AppColors.Ink,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp,
+                    text = if (filterDesc.isBlank()) "最近订单" else "最近订单 · $filterDesc",
+                    color = colors.ink,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    letterSpacing = (-0.2).sp,
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(onClick = onNavigateToOrders) {
-                    Text("查看全部 (${filteredOrders.size}) ›", fontSize = 12.sp)
+                    Text(
+                        "查看全部 (${filteredOrders.size}) ›",
+                        color = colors.accentBright,
+                        fontSize = 12.sp,
+                        style = TabularNumberStyle,
+                    )
                 }
             }
         }
 
-        item { StatusFilterRow(selectedStatus, onStatusSelected) }
+        item(key = "status_filter") {
+            StatusFilterRow(selectedStatus, onStatusSelected)
+        }
 
         if (previewOrders.isEmpty()) {
-            item { EmptyOrders(onImport) }
+            item(key = "empty_orders") { EmptyOrders(onImport) }
         } else if (isMedium) {
             items(previewRows, key = { row -> row.joinToString("_") { it.id } }) { rowOrders ->
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateItem(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     rowOrders.forEach { order ->
@@ -233,15 +267,26 @@ fun DashboardScreen(
             }
         } else {
             items(previewOrders, key = { it.id }) { order ->
-                OrderCard(order = order, onClick = onOrderClick, onCopied = onCopied)
+                OrderCard(
+                    order = order,
+                    onClick = onOrderClick,
+                    onCopied = onCopied,
+                    modifier = Modifier.animateItem(),
+                )
             }
         }
 
         if (filteredOrders.size > DASHBOARD_PREVIEW_LIMIT) {
-            item {
+            item(key = "view_all_btn") {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    OutlinedButton(onClick = onNavigateToOrders) {
-                        Text("查看全部 ${filteredOrders.size} 笔订单")
+                    LinearGhostButton(onClick = onNavigateToOrders) {
+                        Text(
+                            "查看全部 ${filteredOrders.size} 笔订单",
+                            color = colors.ink,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            style = TabularNumberStyle,
+                        )
                     }
                 }
             }

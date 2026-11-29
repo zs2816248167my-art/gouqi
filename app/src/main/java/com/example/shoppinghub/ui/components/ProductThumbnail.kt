@@ -3,6 +3,8 @@ package com.example.shoppinghub.ui.components
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -36,6 +38,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -44,7 +47,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.shoppinghub.data.model.ShoppingPlatform
-import com.example.shoppinghub.ui.theme.AppColors
+import com.example.shoppinghub.ui.theme.LinearTheme
 import com.example.shoppinghub.ui.theme.platformColor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -94,6 +97,12 @@ private object ThumbnailCache {
 
     private fun loadFromDiskOrNetwork(appContext: Context, url: String): ImageBitmap? {
         memory.get(url)?.let { return it }
+        if (url.startsWith("file://", ignoreCase = true)) {
+            val localBytes = loadVerifiedLocalFileBytes(appContext, url) ?: return null
+            return decodeSampledBitmap(localBytes)?.also { bitmap ->
+                memory.put(url, bitmap)
+            }
+        }
         val cacheDir = File(appContext.cacheDir, "product_thumbs")
         val diskFile = File(cacheDir, sha256(url))
 
@@ -113,12 +122,24 @@ private object ThumbnailCache {
         }
     }
 
+    private fun loadVerifiedLocalFileBytes(appContext: Context, fileUrl: String): ByteArray? = runCatching {
+        val target = File(java.net.URI(fileUrl)).canonicalFile
+        val filesRoot = appContext.filesDir.canonicalPath
+        val cacheRoot = appContext.cacheDir.canonicalPath
+        val targetPath = target.path
+        val inSandbox = targetPath.startsWith(filesRoot + File.separator) ||
+            targetPath.startsWith(cacheRoot + File.separator)
+        if (!inSandbox || !target.isFile || target.length() !in 32..4_000_000) return@runCatching null
+        target.readBytes()
+    }.getOrNull()
+
     private fun normalizeUrl(raw: String): String? {
         val trimmed = raw.trim()
         return when {
             trimmed.startsWith("//") -> "https:$trimmed"
             trimmed.startsWith("http://", ignoreCase = true) -> "https://${trimmed.substring(7)}"
             trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            trimmed.startsWith("file://", ignoreCase = true) -> trimmed
             else -> null
         }
     }
@@ -168,6 +189,7 @@ fun ProductThumbnail(
     quantity: Int = 1,
 ) {
     val context = LocalContext.current
+    val colors = LinearTheme.colors
     val normalized = remember(imageUrl) { imageUrl?.trim()?.takeIf(String::isNotEmpty) }
     var bitmap by remember(normalized) {
         mutableStateOf(normalized?.let(ThumbnailCache::getFromMemory))
@@ -179,34 +201,44 @@ fun ProductThumbnail(
         }
     }
 
-    val accent = platformColor(platform)
-    val shape = RoundedCornerShape(12.dp)
+    val imageAlpha by animateFloatAsState(
+        targetValue = if (bitmap != null) 1f else 0f,
+        animationSpec = tween(durationMillis = 260),
+        label = "thumbFade",
+    )
+
+    val accent = platformColor(platform, colors.isDark)
+    val shape = RoundedCornerShape(10.dp)
     Box(
         modifier = modifier
             .size(size)
             .clip(shape)
-            .border(BorderStroke(1.dp, AppColors.CardBorder), shape)
+            .border(BorderStroke(1.dp, colors.border), shape)
             .background(
                 Brush.linearGradient(
-                    listOf(accent.copy(alpha = 0.14f), accent.copy(alpha = 0.05f)),
+                    listOf(
+                        accent.copy(alpha = if (colors.isDark) 0.16f else 0.12f),
+                        colors.surfaceSubtle,
+                    ),
                 ),
             ),
         contentAlignment = Alignment.Center,
     ) {
+        Icon(
+            imageVector = categoryIconFor(title),
+            contentDescription = title,
+            tint = accent.copy(alpha = 0.85f),
+            modifier = Modifier.size(size * 0.42f),
+        )
         val loaded = bitmap
         if (loaded != null) {
             Image(
                 bitmap = loaded,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            Icon(
-                imageVector = categoryIconFor(title),
-                contentDescription = title,
-                tint = accent.copy(alpha = 0.85f),
-                modifier = Modifier.size(size * 0.42f),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = imageAlpha },
             )
         }
 
@@ -219,8 +251,9 @@ fun ProductThumbnail(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(4.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color(0xB317253A))
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(Color(0xCC0C0E14))
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(5.dp))
                     .padding(horizontal = 5.dp, vertical = 1.dp),
             )
         }

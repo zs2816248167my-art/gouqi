@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.ShoppingHub" parent="android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:statusBarColor">#F6F8FC</item>
-        <item name="android:windowLightStatusBar">true</item>
-        <item name="android:navigationBarColor">#F6F8FC</item>
+    <style name="Theme.ShoppingHub" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#08090A</item>
+        <item name="android:statusBarColor">#08090A</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:navigationBarColor">#08090A</item>
     </style>
 </resources>

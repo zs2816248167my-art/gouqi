@@ -60,6 +60,11 @@ class PlatformAutoSyncWebView(
     private val scanRunnable = Runnable { scanCurrentPlatform() }
     private val timeoutRunnable = Runnable { handleSyncTimeout() }
     private var enrichPollRunnable: Runnable? = null
+    private var detailNavPollRunnable: Runnable? = null
+    private var detailNavStepTimeoutRunnable: Runnable? = null
+    private val parserExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "shoppinghub-sync-${platform.name.lowercase()}").apply { isDaemon = true }
+    }
 
     private var activeMode: SyncMode = SyncMode.INCREMENTAL
     private var syncEnabled = false
@@ -67,6 +72,12 @@ class PlatformAutoSyncWebView(
     private var scanCycleActive = false
     private var evaluationPending = false
     private var mainFrameLoadFailed = false
+    private var detailNavActive = false
+    private var detailNavGeneration = 0
+    private var detailNavReachedLimit = false
+    private var detailNavPaginationFailed = false
+    private var currentDetailOrderId: String? = null
+    private val detailNavQueue = ArrayDeque<String>()
     private var generation = 0
     private var consecutiveAuthFailures = 0
     private var autoNavAttempts = 0
@@ -86,7 +97,7 @@ class PlatformAutoSyncWebView(
     private val flushedPddHashes = mutableMapOf<String, Int>()
     private val liveImportedOrderIds = ConcurrentHashMap.newKeySet<String>()
     private val discoveredOrderIds = linkedSetOf<String>()
-    private val attemptedEnrichIds = mutableSetOf<String>()
+    private val enrichCooldownUntilMs = ConcurrentHashMap<String, Long>()
     private var unimportableOrderCount = 0
 
     init {
@@ -105,23 +116,30 @@ class PlatformAutoSyncWebView(
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 mainFrameLoadFailed = false
-                if (syncEnabled && isSyncing && url != "about:blank") {
-                    generation++
-                    scanCycleActive = false
-                    evaluationPending = false
-                    handler.removeCallbacks(scanRunnable)
-                    cancelEnrichPoll()
+                if (!syncEnabled || !isSyncing || url == "about:blank") return
+                if (detailNavActive) {
+                    cancelDetailNavPollsOnly()
                     view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
+                    return
                 }
+                generation++
+                scanCycleActive = false
+                evaluationPending = false
+                handler.removeCallbacks(scanRunnable)
+                cancelEnrichPoll()
+                view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
             }
 
             override fun onPageFinished(view: WebView, url: String) {
                 if (mainFrameLoadFailed) return
-                if (syncEnabled && isSyncing && url != "about:blank") {
-                    view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
-                    if (!scanCycleActive) {
-                        beginScanCycle()
-                    }
+                if (!syncEnabled || !isSyncing || url == "about:blank") return
+                view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
+                if (detailNavActive) {
+                    scheduleDetailNavPoll(0, detailNavGeneration)
+                    return
+                }
+                if (!scanCycleActive) {
+                    beginScanCycle()
                 }
             }
 
@@ -130,7 +148,12 @@ class PlatformAutoSyncWebView(
                 request: WebResourceRequest,
                 error: WebResourceError,
             ) {
-                if (request.isForMainFrame) reportMainFrameLoadFailure()
+                if (!request.isForMainFrame) return
+                if (detailNavActive) {
+                    skipCurrentDetailNavOrder()
+                } else {
+                    reportMainFrameLoadFailure()
+                }
             }
 
             override fun onReceivedHttpError(
@@ -138,7 +161,12 @@ class PlatformAutoSyncWebView(
                 request: WebResourceRequest,
                 response: WebResourceResponse,
             ) {
-                if (request.isForMainFrame && response.statusCode >= 400) reportMainFrameLoadFailure()
+                if (!request.isForMainFrame || response.statusCode < 400) return
+                if (detailNavActive) {
+                    skipCurrentDetailNavOrder()
+                } else {
+                    reportMainFrameLoadFailure()
+                }
             }
         }
         isFocusable = false
@@ -167,6 +195,7 @@ class PlatformAutoSyncWebView(
                 generation++
                 scanCycleActive = false
                 evaluationPending = false
+                resetDetailNavState()
                 handler.removeCallbacks(scanRunnable)
                 cancelEnrichPoll()
                 loadPlatformOrderPage()
@@ -181,6 +210,7 @@ class PlatformAutoSyncWebView(
         autoNavAttempts = 0
         lastAutoNavAtMs = 0L
         consecutiveAuthFailures = 0
+        resetDetailNavState()
         loadPlatformOrderPage()
     }
 
@@ -190,6 +220,7 @@ class PlatformAutoSyncWebView(
         generation++
         scanCycleActive = false
         evaluationPending = false
+        resetDetailNavState()
         cancelEnrichPoll()
         handler.removeCallbacksAndMessages(null)
         stopLoading()
@@ -201,6 +232,7 @@ class PlatformAutoSyncWebView(
         pauseSync()
         generation++
         handler.removeCallbacksAndMessages(null)
+        parserExecutor.shutdownNow()
         removeAllViews()
         destroy()
     }
@@ -209,6 +241,7 @@ class PlatformAutoSyncWebView(
         isSyncing = false
         scanCycleActive = false
         evaluationPending = false
+        resetDetailNavState()
         cancelEnrichPoll()
         handler.removeCallbacks(scanRunnable)
         handler.removeCallbacks(timeoutRunnable)
@@ -221,6 +254,7 @@ class PlatformAutoSyncWebView(
     private fun loadPlatformOrderPage() {
         if (!syncEnabled || !isSyncing) return
         mainFrameLoadFailed = false
+        resetDetailNavState()
         handler.removeCallbacks(scanRunnable)
         handler.removeCallbacks(timeoutRunnable)
         handler.postDelayed(timeoutRunnable, PLATFORM_SYNC_TIMEOUT_MS)
@@ -237,6 +271,7 @@ class PlatformAutoSyncWebView(
         generation++
         scanCycleActive = false
         evaluationPending = false
+        resetDetailNavState()
         cancelEnrichPoll()
         handler.removeCallbacks(scanRunnable)
 
@@ -258,6 +293,7 @@ class PlatformAutoSyncWebView(
         generation++
         scanCycleActive = false
         evaluationPending = false
+        resetDetailNavState()
         cancelEnrichPoll()
         handler.removeCallbacks(scanRunnable)
         handler.removeCallbacks(timeoutRunnable)
@@ -482,7 +518,7 @@ class PlatformAutoSyncWebView(
         unimportableOrderCount += batchOrderIds.count { it !in representedIds }
 
         eval.filteredCsv?.let { csv ->
-            sharedParserExecutor.execute {
+            parserExecutor.execute {
                 if (scanGeneration != generation || !isSyncing) return@execute
                 val imported = repository.importCsv(csv, fromWebSync = true)
                 imported.orders.forEach { liveImportedOrderIds.add(it.id) }
@@ -615,7 +651,7 @@ class PlatformAutoSyncWebView(
         )
 
         eval.filteredCsv?.let { csv ->
-            sharedParserExecutor.execute {
+            parserExecutor.execute {
                 if (scanGeneration != generation || !isSyncing) return@execute
                 val imported = repository.importCsv(csv, fromWebSync = true)
                 imported.orders.forEach { liveImportedOrderIds.add(it.id) }
@@ -693,16 +729,18 @@ class PlatformAutoSyncWebView(
     ) {
         scanCycleActive = false
         handler.removeCallbacks(scanRunnable)
-        // 等待当前队列中的入库任务完成后，检查近期缺少收货地址/运单号的订单并尝试同源详情补全
-        sharedParserExecutor.execute {
+        // 单线程串行队列保证此前所有 importCsv 已全部落盘后再查缺地址/单号订单
+        parserExecutor.execute {
             if (!syncEnabled || !isSyncing || scanGeneration != generation) return@execute
+            val nowMs = System.currentTimeMillis()
             val candidates = repository.findOrdersMissingDetails(platform, limit = DETAIL_ENRICH_MAX_ORDERS)
-                .filter { it !in attemptedEnrichIds }
+                .filter { id ->
+                    activeMode == SyncMode.FULL || (enrichCooldownUntilMs[id] ?: 0L) <= nowMs
+                }
             if (candidates.isEmpty() || platform == ShoppingPlatform.DOUYIN) {
                 post { finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed) }
                 return@execute
             }
-            candidates.forEach { attemptedEnrichIds.add(it) }
             post {
                 if (!syncEnabled || !isSyncing || scanGeneration != generation) return@post
                 onStatusChanged(platform, "正在补全${platform.label}收货地址与物流详情…")
@@ -722,6 +760,7 @@ class PlatformAutoSyncWebView(
             if (!syncEnabled || !isSyncing || scanGeneration != generation) return@evaluateJavascript
             pollDetailEnrichResult(
                 attempts = 0,
+                attemptedOrderIds = orderIds,
                 scanGeneration = scanGeneration,
                 reachedLimit = reachedLimit,
                 paginationFailed = paginationFailed,
@@ -731,13 +770,19 @@ class PlatformAutoSyncWebView(
 
     private fun pollDetailEnrichResult(
         attempts: Int,
+        attemptedOrderIds: List<String>,
         scanGeneration: Int,
         reachedLimit: Boolean,
         paginationFailed: Boolean,
     ) {
         if (!syncEnabled || !isSyncing || scanGeneration != generation) return
         if (attempts >= DETAIL_ENRICH_MAX_POLLS) {
-            finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed)
+            continueWithDetailPageNavigationOrFinish(
+                attemptedOrderIds = attemptedOrderIds,
+                scanGeneration = scanGeneration,
+                reachedLimit = reachedLimit,
+                paginationFailed = paginationFailed,
+            )
             return
         }
         cancelEnrichPoll()
@@ -748,22 +793,198 @@ class PlatformAutoSyncWebView(
                 val json = WebSyncPayloadDecoder.parsePayload(encoded)
                 val done = json?.optBoolean("done", true) ?: true
                 if (!done && attempts + 1 < DETAIL_ENRICH_MAX_POLLS) {
-                    pollDetailEnrichResult(attempts + 1, scanGeneration, reachedLimit, paginationFailed)
+                    pollDetailEnrichResult(
+                        attempts = attempts + 1,
+                        attemptedOrderIds = attemptedOrderIds,
+                        scanGeneration = scanGeneration,
+                        reachedLimit = reachedLimit,
+                        paginationFailed = paginationFailed,
+                    )
                     return@evaluateJavascript
                 }
                 val patches = parseDetailPatches(json?.optJSONArray("patches"))
-                if (patches.isNotEmpty()) {
-                    sharedParserExecutor.execute {
+                parserExecutor.execute {
+                    if (patches.isNotEmpty()) {
                         repository.applyDetailPatches(platform, patches)
-                        post { finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed) }
+                        patches.filter { !it.shippingAddress.isNullOrBlank() }.forEach {
+                            enrichCooldownUntilMs.remove(it.orderNumber)
+                        }
                     }
-                } else {
-                    finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed)
+                    post {
+                        continueWithDetailPageNavigationOrFinish(
+                            attemptedOrderIds = attemptedOrderIds,
+                            scanGeneration = scanGeneration,
+                            reachedLimit = reachedLimit,
+                            paginationFailed = paginationFailed,
+                        )
+                    }
                 }
             }
         }
         enrichPollRunnable = runnable
         handler.postDelayed(runnable, DETAIL_ENRICH_POLL_MS)
+    }
+
+    private fun continueWithDetailPageNavigationOrFinish(
+        attemptedOrderIds: List<String>,
+        scanGeneration: Int,
+        reachedLimit: Boolean,
+        paginationFailed: Boolean,
+    ) {
+        if (!syncEnabled || !isSyncing || scanGeneration != generation) return
+        parserExecutor.execute {
+            if (!syncEnabled || !isSyncing || scanGeneration != generation) return@execute
+            val stillMissing = repository.findOrdersMissingDetails(platform, limit = DETAIL_ENRICH_MAX_ORDERS)
+                .filter { id -> id in attemptedOrderIds && PlatformOrderPageScript.detailUrlFor(platform, id) != null }
+                .take(DETAIL_NAV_MAX_ORDERS)
+            if (stillMissing.isEmpty()) {
+                val failUntil = System.currentTimeMillis() + ENRICH_FAIL_COOLDOWN_MS
+                val unresolved = repository.findOrdersMissingDetails(platform, limit = DETAIL_ENRICH_MAX_ORDERS).toSet()
+                attemptedOrderIds.forEach { id ->
+                    if (id in unresolved) enrichCooldownUntilMs[id] = failUntil else enrichCooldownUntilMs.remove(id)
+                }
+                post { finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed) }
+                return@execute
+            }
+            post {
+                startDetailPageNavigation(
+                    targets = stillMissing,
+                    scanGeneration = scanGeneration,
+                    reachedLimit = reachedLimit,
+                    paginationFailed = paginationFailed,
+                )
+            }
+        }
+    }
+
+    private fun startDetailPageNavigation(
+        targets: List<String>,
+        scanGeneration: Int,
+        reachedLimit: Boolean,
+        paginationFailed: Boolean,
+    ) {
+        if (!syncEnabled || !isSyncing || scanGeneration != generation) return
+        resetDetailNavState()
+        detailNavActive = true
+        detailNavGeneration = scanGeneration
+        detailNavReachedLimit = reachedLimit
+        detailNavPaginationFailed = paginationFailed
+        detailNavQueue.addAll(targets)
+        onStatusChanged(platform, "正在打开${platform.label}详情页补全收货地址…")
+        advanceDetailNavQueue()
+    }
+
+    private fun advanceDetailNavQueue() {
+        if (!syncEnabled || !isSyncing || !detailNavActive || detailNavGeneration != generation) return
+        cancelDetailNavPollsOnly()
+        val nextId = detailNavQueue.removeFirstOrNull()
+        if (nextId == null) {
+            finishDetailPageNavigation()
+            return
+        }
+        val url = PlatformOrderPageScript.detailUrlFor(platform, nextId)
+        if (url == null) {
+            advanceDetailNavQueue()
+            return
+        }
+        currentDetailOrderId = nextId
+        mainFrameLoadFailed = false
+        val stepTimeout = Runnable {
+            if (detailNavActive && detailNavGeneration == generation && currentDetailOrderId == nextId) {
+                enrichCooldownUntilMs[nextId] = System.currentTimeMillis() + ENRICH_FAIL_COOLDOWN_MS
+                advanceDetailNavQueue()
+            }
+        }
+        detailNavStepTimeoutRunnable = stepTimeout
+        handler.postDelayed(stepTimeout, DETAIL_NAV_STEP_TIMEOUT_MS)
+        loadUrl(url)
+    }
+
+    private fun scheduleDetailNavPoll(attempt: Int, expectedGen: Int) {
+        if (!syncEnabled || !isSyncing || !detailNavActive || expectedGen != generation) return
+        detailNavPollRunnable?.let { handler.removeCallbacks(it) }
+        val runnable = Runnable {
+            if (!syncEnabled || !isSyncing || !detailNavActive || expectedGen != generation) return@Runnable
+            val orderId = currentDetailOrderId ?: return@Runnable
+            evaluateJavascript(PlatformOrderPageScript.EXTRACT_ACTIVE_DETAIL_PAGE_SCRIPT) { encoded ->
+                if (!syncEnabled || !isSyncing || !detailNavActive || expectedGen != generation) return@evaluateJavascript
+                val json = WebSyncPayloadDecoder.parsePayload(encoded)
+                val ready = json?.optBoolean("ready", false) ?: false
+                val addr = json?.optString("shippingAddress").orEmpty().trim()
+                val track = json?.optString("trackingNo").orEmpty().trim()
+                val pCode = json?.optString("pickupCode").orEmpty().trim()
+                val pStation = json?.optString("pickupStation").orEmpty().trim()
+                val hasUsefulData = addr.isNotEmpty() || track.isNotEmpty() || pCode.isNotEmpty() || pStation.isNotEmpty()
+                if (!hasUsefulData && (!ready || attempt + 1 < DETAIL_NAV_MAX_POLLS)) {
+                    if (attempt + 1 < DETAIL_NAV_MAX_POLLS) {
+                        scheduleDetailNavPoll(attempt + 1, expectedGen)
+                        return@evaluateJavascript
+                    }
+                }
+                val patch = json?.let {
+                    OrderDetailPatch(
+                        orderNumber = orderId,
+                        title = it.optString("title").takeIf(String::isNotBlank),
+                        shippingAddress = addr.takeIf(String::isNotBlank),
+                        carrier = it.optString("carrier").takeIf(String::isNotBlank),
+                        trackingNo = track.takeIf(String::isNotBlank),
+                        variant = it.optString("variant").takeIf(String::isNotBlank),
+                        imageUrl = it.optString("imageUrl").takeIf(String::isNotBlank),
+                        pickupCode = pCode.takeIf(String::isNotBlank),
+                        pickupStation = pStation.takeIf(String::isNotBlank),
+                    )
+                }
+                if (patch != null && (
+                        patch.shippingAddress != null || patch.trackingNo != null ||
+                            patch.imageUrl != null || patch.pickupCode != null || patch.pickupStation != null
+                        )
+                ) {
+                    if (patch.shippingAddress != null) {
+                        enrichCooldownUntilMs.remove(orderId)
+                    } else {
+                        enrichCooldownUntilMs[orderId] = System.currentTimeMillis() + ENRICH_FAIL_COOLDOWN_MS
+                    }
+                    parserExecutor.execute {
+                        repository.applyDetailPatches(platform, listOf(patch))
+                        post { advanceDetailNavQueue() }
+                    }
+                } else {
+                    enrichCooldownUntilMs[orderId] = System.currentTimeMillis() + ENRICH_FAIL_COOLDOWN_MS
+                    advanceDetailNavQueue()
+                }
+            }
+        }
+        detailNavPollRunnable = runnable
+        handler.postDelayed(runnable, DETAIL_NAV_POLL_MS)
+    }
+
+    private fun skipCurrentDetailNavOrder() {
+        currentDetailOrderId?.let { id ->
+            enrichCooldownUntilMs[id] = System.currentTimeMillis() + ENRICH_FAIL_COOLDOWN_MS
+        }
+        advanceDetailNavQueue()
+    }
+
+    private fun finishDetailPageNavigation() {
+        val gen = detailNavGeneration
+        val reached = detailNavReachedLimit
+        val pagFailed = detailNavPaginationFailed
+        resetDetailNavState()
+        finalizeSyncSuccess(gen, reached, pagFailed)
+    }
+
+    private fun cancelDetailNavPollsOnly() {
+        detailNavPollRunnable?.let { handler.removeCallbacks(it) }
+        detailNavPollRunnable = null
+        detailNavStepTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        detailNavStepTimeoutRunnable = null
+    }
+
+    private fun resetDetailNavState() {
+        detailNavActive = false
+        currentDetailOrderId = null
+        detailNavQueue.clear()
+        cancelDetailNavPollsOnly()
     }
 
     private fun parseDetailPatches(array: JSONArray?): List<OrderDetailPatch> {
@@ -774,11 +995,14 @@ class PlatformAutoSyncWebView(
             if (number.isEmpty()) return@mapNotNull null
             OrderDetailPatch(
                 orderNumber = number,
+                title = obj.optString("title").takeIf(String::isNotBlank),
                 shippingAddress = obj.optString("shippingAddress").takeIf(String::isNotBlank),
                 carrier = obj.optString("carrier").takeIf(String::isNotBlank),
                 trackingNo = obj.optString("trackingNo").takeIf(String::isNotBlank),
                 variant = obj.optString("variant").takeIf(String::isNotBlank),
                 imageUrl = obj.optString("imageUrl").takeIf(String::isNotBlank),
+                pickupCode = obj.optString("pickupCode").takeIf(String::isNotBlank),
+                pickupStation = obj.optString("pickupStation").takeIf(String::isNotBlank),
             )
         }
     }
@@ -880,7 +1104,7 @@ class PlatformAutoSyncWebView(
         const val PAGE_POLL_DELAY_MS = 750L
         const val ACK_CALLBACK_TIMEOUT_MS = 5_000L
         const val EVAL_CALLBACK_TIMEOUT_MS = 6_000L
-        const val PLATFORM_SYNC_TIMEOUT_MS = 60_000L
+        const val PLATFORM_SYNC_TIMEOUT_MS = 90_000L
         const val EMPTY_PAGE_CHECK_LIMIT = 40
         const val GENERIC_FULL_MAX_TICKS = 14
         const val GENERIC_INCREMENTAL_MAX_TICKS = 4
@@ -890,12 +1114,13 @@ class PlatformAutoSyncWebView(
         const val DEFAULT_UNLIMITED_FULL_CAP = 200
         const val FULL_HARD_CAP = 1000
 
-        const val DETAIL_ENRICH_MAX_ORDERS = 6
-        const val DETAIL_ENRICH_POLL_MS = 400L
-        const val DETAIL_ENRICH_MAX_POLLS = 15
-
-        val sharedParserExecutor = Executors.newFixedThreadPool(4) { task ->
-            Thread(task, "shoppinghub-platform-sync").apply { isDaemon = true }
-        }
+        const val DETAIL_ENRICH_MAX_ORDERS = 8
+        const val DETAIL_ENRICH_POLL_MS = 500L
+        const val DETAIL_ENRICH_MAX_POLLS = 24
+        const val DETAIL_NAV_MAX_ORDERS = 4
+        const val DETAIL_NAV_POLL_MS = 900L
+        const val DETAIL_NAV_MAX_POLLS = 5
+        const val DETAIL_NAV_STEP_TIMEOUT_MS = 7_000L
+        const val ENRICH_FAIL_COOLDOWN_MS = 10 * 60_000L
     }
 }

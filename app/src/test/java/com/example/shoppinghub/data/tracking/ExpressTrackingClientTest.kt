@@ -56,4 +56,37 @@ class ExpressTrackingClientTest {
         assertFalse(failed.success)
         assertEquals("签名错误", failed.errorMessage)
     }
+
+    @Test
+    fun extractsPickupCodeAndDetailedStationFromExpressTracesAndFixesProxyStatus() {
+        val k100ProxyJson = """
+            {
+              "status": "200",
+              "state": "3",
+              "data": [
+                {"ftime": "2026-11-29 11:30:00", "context": "快件已暂存至杭州市西湖区文三路100号菜鸟驿站，凭取件码12-3-4567取件", "areaName": "杭州"}
+              ]
+            }
+        """.trimIndent()
+        val k100Result = ExpressTrackingClient.parseKuaidi100Response(k100ProxyJson, "中通快递", "781234567890", zone)
+        assertTrue(k100Result.success)
+        assertEquals(OrderStatus.SHIPPING, k100Result.suggestedStatus)
+        assertEquals("12-3-4567", k100Result.shipment?.pickupCode)
+        assertEquals("杭州市西湖区文三路100号菜鸟驿站", k100Result.shipment?.pickupStation)
+
+        val kdniaoLockerJson = """
+            {
+              "Success": true,
+              "State": "2",
+              "Traces": [
+                {"AcceptTime": "2026-11-29 12:00:00", "AcceptStation": "包裹已存入阳光花园3栋东门丰巢智能柜，取件码667788", "Location": "上海"}
+              ]
+            }
+        """.trimIndent()
+        val kdniaoResult = ExpressTrackingClient.parseKdniaoResponse(kdniaoLockerJson, "顺丰速运", "SF123456789012", zone)
+        assertTrue(kdniaoResult.success)
+        assertEquals(OrderStatus.SHIPPING, kdniaoResult.suggestedStatus)
+        assertEquals("667788", kdniaoResult.shipment?.pickupCode)
+        assertEquals("阳光花园3栋东门丰巢智能柜", kdniaoResult.shipment?.pickupStation)
+    }
 }

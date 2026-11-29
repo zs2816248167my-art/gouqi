@@ -238,4 +238,94 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
         assertEquals("JDX888999000", updated.shipment?.trackingNo)
         assertEquals("青轴", updated.items.single().variant)
     }
+
+    @Test
+    fun preventsAccessibilityCaptureFromOverwritingAuthoritativeOrderAndUpgradesLocalThumb() = runBlocking {
+        val storageFile = File(tempFolder.root, "protect_authoritative.json")
+        var persistedOrders = listOf(
+            Order(
+                id = "ORDER-PDD-261129-998877",
+                platform = ShoppingPlatform.PDD,
+                title = "全脂纯牛奶250ml*24盒",
+                items = listOf(
+                    OrderItem(
+                        title = "全脂纯牛奶250ml*24盒",
+                        variant = "整箱24盒",
+                        quantity = 1,
+                        imageUrl = "https://img.pddpic.com/milk.jpg",
+                    ),
+                ),
+                totalAmountFen = 5890,
+                status = OrderStatus.TO_SHIP,
+                createdAt = Instant.parse("2026-11-29T02:00:00Z"),
+                shippingAddress = null,
+            ),
+        )
+        val repository = LocalOrderRepository(
+            storageFile = storageFile,
+            asyncPreload = false,
+            readOrdersOverride = { persistedOrders },
+            writeOrdersOverride = { persistedOrders = it },
+        )
+
+        repository.upsertCapturedOrder(
+            CapturedCheckoutOrder(
+                platform = ShoppingPlatform.PDD,
+                orderNumber = "261129-998877",
+                title = "错误抓取标题不应覆盖",
+                items = listOf(OrderItem("错误抓取标题不应覆盖")),
+                totalAmountFen = 5890,
+                status = OrderStatus.SHIPPING,
+                createdAt = Instant.parse("2026-11-29T02:05:00Z"),
+                shippingAddress = "浙江省杭州市西湖区文三路100号",
+                dedupeKey = "261129-998877",
+            ),
+        )
+
+        val protectedOrder = repository.observeOrders().first().single()
+        assertEquals("全脂纯牛奶250ml*24盒", protectedOrder.title)
+        assertEquals("https://img.pddpic.com/milk.jpg", protectedOrder.items.single().imageUrl)
+        assertEquals(OrderStatus.SHIPPING, protectedOrder.status)
+        assertEquals("浙江省杭州市西湖区文三路100号", protectedOrder.shippingAddress)
+
+        // 本地截屏图应可被网页详情高清图替换，且取件地址应升级为更具体地址
+        repository.saveOrder(
+            Order(
+                id = "ORDER-TAOBAO-TB998877",
+                platform = ShoppingPlatform.TAOBAO,
+                title = "蓝牙鼠标",
+                items = listOf(OrderItem("蓝牙鼠标")),
+                totalAmountFen = 9900,
+                status = OrderStatus.SHIPPING,
+                createdAt = Instant.parse("2026-11-29T03:00:00Z"),
+                shipment = com.example.shoppinghub.data.model.Shipment(
+                    company = "中通快递",
+                    trackingNo = "781234567890",
+                    state = "运输中",
+                    pickupStation = "菜鸟驿站",
+                ),
+            ),
+        )
+        repository.updateCapturedThumbnail("ORDER-TAOBAO-TB998877", "file:///data/user/0/app/files/captured_thumbs/thumb.jpg")
+        assertEquals(
+            "file:///data/user/0/app/files/captured_thumbs/thumb.jpg",
+            repository.observeOrders().first().first { it.id == "ORDER-TAOBAO-TB998877" }.items.single().imageUrl,
+        )
+
+        repository.applyDetailPatches(
+            platform = ShoppingPlatform.TAOBAO,
+            patches = listOf(
+                OrderDetailPatch(
+                    orderNumber = "TB998877",
+                    imageUrl = "https://img.alicdn.com/mouse.jpg",
+                    pickupCode = "3-2-108",
+                    pickupStation = "杭州市西湖区文三路100号菜鸟驿站",
+                ),
+            ),
+        )
+        val upgraded = repository.observeOrders().first().first { it.id == "ORDER-TAOBAO-TB998877" }
+        assertEquals("https://img.alicdn.com/mouse.jpg", upgraded.items.single().imageUrl)
+        assertEquals("3-2-108", upgraded.shipment?.pickupCode)
+        assertEquals("杭州市西湖区文三路100号菜鸟驿站", upgraded.shipment?.pickupStation)
+    }
 }

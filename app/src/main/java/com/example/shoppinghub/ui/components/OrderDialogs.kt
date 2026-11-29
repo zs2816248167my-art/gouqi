@@ -1,6 +1,7 @@
 package com.example.shoppinghub.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,7 +10,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,16 +20,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -53,9 +57,13 @@ import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.model.parseYuanToFenOrNull
 import com.example.shoppinghub.data.model.toYuan
 import com.example.shoppinghub.data.tracking.ExpressCarrierDetector
-import com.example.shoppinghub.ui.theme.AppColors
+import com.example.shoppinghub.ui.theme.LinearHaptics
+import com.example.shoppinghub.ui.theme.LinearTheme
+import com.example.shoppinghub.ui.theme.LinearTokens
 import com.example.shoppinghub.ui.theme.TabularNumberStyle
+import com.example.shoppinghub.ui.theme.appleGlassBorder
 import com.example.shoppinghub.ui.theme.platformColor
+import com.example.shoppinghub.ui.theme.statusColor
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -64,6 +72,26 @@ import java.util.UUID
 private val OrderDateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 private val EventDateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
 
+@Composable
+private fun AppleSheetDragHandle() {
+    val colors = LinearTheme.colors
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp, bottom = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .width(38.dp)
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(colors.subtleInk.copy(alpha = 0.65f)),
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OrderDetailDialog(
     order: Order,
@@ -75,193 +103,319 @@ fun OrderDetailDialog(
     onCopied: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
+    val colors = LinearTheme.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val createdText = remember(order.createdAt) {
         order.createdAt.atZone(ZoneId.systemDefault()).format(OrderDateTimeFormatter)
     }
     val firstItem = order.items.firstOrNull()
-    AlertDialog(
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = LinearTokens.SheetRadius, topEnd = LinearTokens.SheetRadius),
+        containerColor = colors.sheetBg,
+        contentColor = colors.ink,
+        dragHandle = { AppleSheetDragHandle() },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // 顶部商品头卡
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 ProductThumbnail(
                     imageUrl = firstItem?.imageUrl,
                     title = order.title,
                     platform = order.platform,
-                    size = 56.dp,
+                    size = 58.dp,
                     quantity = firstItem?.quantity ?: 1,
                 )
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(order.platform.label, color = platformColor(order.platform), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        order.platform.label,
+                        color = platformColor(order.platform, colors.isDark),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                     Text(
                         order.title,
-                        color = AppColors.Ink,
+                        color = colors.ink,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp,
+                        fontSize = 16.sp,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                CopyableFieldRow(
-                    label = "订单号",
-                    value = order.displayOrderNumber(),
-                    onCopy = {
-                        context.copyPlainText(order.displayOrderNumber())
-                        onCopied("已复制订单号")
-                    },
-                )
-                CopyableFieldRow(
-                    label = "收货地址",
-                    value = order.shippingAddress?.takeIf(String::isNotBlank) ?: "暂未获取收货地址",
-                    copyEnabled = !order.shippingAddress.isNullOrBlank(),
-                    onCopy = {
-                        order.shippingAddress?.let { addr ->
-                            context.copyPlainText(addr)
-                            onCopied("已复制收货地址")
-                        }
-                    },
-                )
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("下单时间", color = AppColors.MutedInk, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                    Text(createdText, color = AppColors.Ink, fontSize = 13.sp, style = TabularNumberStyle)
-                }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("订单金额", color = AppColors.MutedInk, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                    Text("¥${order.totalAmountFen.toYuan()}", color = AppColors.Ink, fontWeight = FontWeight.Bold, style = TabularNumberStyle)
-                }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("当前状态", color = AppColors.MutedInk, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Column(horizontalAlignment = Alignment.End) {
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text("¥", color = colors.mutedInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.width(1.dp))
+                        AnimatedSplitCurrencyText(
+                            amountFen = order.totalAmountFen,
+                            color = colors.ink,
+                            integerFontSize = 20.sp,
+                            fractionFontSize = 13.sp,
+                        )
+                    }
+                    Spacer(Modifier.height(3.dp))
                     StatusBadge(order.status)
                 }
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // Apple Inset Grouped 基础信息块
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(colors.groupedRowBg)
+                        .border(appleGlassBorder(colors), RoundedCornerShape(16.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CopyableFieldRow(
+                        label = "订单号",
+                        value = order.displayOrderNumber(),
+                        onCopy = {
+                            context.copyPlainText(order.displayOrderNumber())
+                            onCopied("已复制订单号")
+                        },
+                    )
+                    HorizontalDivider(color = colors.divider)
+                    CopyableFieldRow(
+                        label = "收货地址",
+                        value = order.shippingAddress?.takeIf(String::isNotBlank) ?: "暂未获取收货地址",
+                        copyEnabled = !order.shippingAddress.isNullOrBlank(),
+                        onCopy = {
+                            order.shippingAddress?.let { addr ->
+                                context.copyPlainText(addr)
+                                onCopied("已复制收货地址")
+                            }
+                        },
+                    )
+                    HorizontalDivider(color = colors.divider)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("下单时间", color = colors.mutedInk, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        Text(createdText, color = colors.ink, fontSize = 12.sp, style = TabularNumberStyle)
+                    }
+                }
+
                 if (order.items.isNotEmpty()) {
-                    HorizontalDivider(color = AppColors.DividerLight)
-                    Text("商品明细", color = AppColors.Ink, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    order.items.forEach { item ->
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(item.title, color = AppColors.Ink, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                            Text(
-                                "${item.variant ?: "默认"} × ${item.quantity}",
-                                color = AppColors.MutedInk,
-                                fontSize = 12.sp,
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(colors.groupedRowBg)
+                            .border(appleGlassBorder(colors), RoundedCornerShape(16.dp))
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("商品明细", color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        order.items.forEachIndexed { idx, item ->
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(item.title, color = colors.secondaryInk, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                Text(
+                                    "${item.variant ?: "默认"} × ${item.quantity}",
+                                    color = colors.mutedInk,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            if (idx < order.items.lastIndex) {
+                                HorizontalDivider(color = colors.divider)
+                            }
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("快捷更新状态", color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OrderStatus.entries.forEach { candidate ->
+                            val accent = statusColor(candidate, colors)
+                            LinearFilterPill(
+                                label = candidate.label,
+                                selected = candidate == order.status,
+                                accentColor = accent,
+                                enabled = candidate != order.status,
+                                leadingContent = {
+                                    LinearStatusIcon(status = candidate, color = accent, size = 11.dp)
+                                },
+                                onClick = { if (candidate != order.status) onQuickStatusChange(candidate) },
                             )
                         }
                     }
                 }
-                HorizontalDivider(color = AppColors.DividerLight)
-                Text("快捷更新状态", color = AppColors.Ink, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OrderStatus.entries.forEach { candidate ->
-                        AssistChip(
-                            onClick = { if (candidate != order.status) onQuickStatusChange(candidate) },
-                            enabled = candidate != order.status,
-                            label = { Text(candidate.label, fontSize = 12.sp) },
-                        )
-                    }
-                }
+
                 order.shipment?.let { shipment ->
-                    HorizontalDivider(color = AppColors.DividerLight)
                     if (!shipment.pickupCode.isNullOrBlank()) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(AppColors.PickupBg)
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.pickupBg)
+                                .border(1.dp, colors.pickupBorder, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f)) {
                                 Text(
                                     "取件码：${shipment.pickupCode}",
-                                    color = AppColors.Amber,
+                                    color = colors.amber,
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 15.sp,
+                                    fontSize = 16.sp,
                                     style = TabularNumberStyle,
                                 )
                                 shipment.pickupStation?.let { station ->
-                                    Text(station, color = AppColors.MutedInk, fontSize = 12.sp)
+                                    Text(station, color = colors.mutedInk, fontSize = 12.sp)
                                 }
                             }
-                            TextButton(onClick = {
-                                context.copyPlainText(shipment.pickupCode)
-                                onCopied("已复制取件码")
-                            }) { Text("复制", fontSize = 12.sp) }
+                            CopyActionButton(
+                                onCopy = {
+                                    context.copyPlainText(shipment.pickupCode)
+                                    onCopied("已复制取件码")
+                                },
+                            )
                         }
                     }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("物流轨迹", color = AppColors.Ink, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                        if (shipment.trackingNo.isNotBlank()) {
-                            TextButton(onClick = onRefreshTracking) { Text("实时查件", fontSize = 12.sp) }
-                        }
-                    }
-                    if (shipment.trackingNo.isNotBlank()) {
-                        CopyableFieldRow(
-                            label = "运单号",
-                            value = listOfNotNull(shipment.displayCarrier, shipment.trackingNo).joinToString(" · "),
-                            onCopy = {
-                                context.copyPlainText(shipment.trackingNo)
-                                onCopied("已复制运单号")
-                            },
-                        )
-                    } else {
-                        Text(shipment.company.ifBlank { PLACEHOLDER_CARRIER }, color = AppColors.MutedInk, fontSize = 12.sp)
-                    }
-                    if (shipment.events.isEmpty()) {
-                        Text("暂无详细物流节点", color = AppColors.MutedInk, fontSize = 12.sp)
-                    } else {
-                        val sortedEvents = remember(shipment.events) {
-                            shipment.events.sortedByDescending { it.occurredAt }
-                        }
-                        sortedEvents.forEachIndexed { index, event ->
-                            Row(verticalAlignment = Alignment.Top) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Box(
-                                        Modifier
-                                            .size(if (index == 0) 10.dp else 7.dp)
-                                            .clip(CircleShape)
-                                            .background(if (index == 0) AppColors.Blue else Color(0xFFB9C2D0)),
-                                    )
-                                    if (index < sortedEvents.lastIndex) {
-                                        Box(Modifier.width(1.dp).height(28.dp).background(Color(0xFFDDE3EB)))
-                                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(colors.groupedRowBg)
+                            .border(appleGlassBorder(colors), RoundedCornerShape(16.dp))
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("物流轨迹", color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            if (shipment.trackingNo.isNotBlank()) {
+                                TextButton(onClick = {
+                                    LinearHaptics.tick(view)
+                                    onRefreshTracking()
+                                }) {
+                                    Text("实时查件", color = colors.accentBright, fontSize = 12.sp)
                                 }
-                                Spacer(Modifier.width(9.dp))
-                                Column {
-                                    Text(event.description, color = AppColors.Ink, fontSize = 13.sp)
-                                    Text(
-                                        listOfNotNull(
-                                            event.location,
-                                            event.occurredAt.atZone(ZoneId.systemDefault()).format(EventDateTimeFormatter),
-                                        ).joinToString(" · "),
-                                        color = AppColors.MutedInk,
-                                        fontSize = 11.sp,
-                                        style = TabularNumberStyle,
-                                    )
+                            }
+                        }
+                        if (shipment.trackingNo.isNotBlank()) {
+                            CopyableFieldRow(
+                                label = "运单号",
+                                value = listOfNotNull(shipment.displayCarrier, shipment.trackingNo).joinToString(" · "),
+                                onCopy = {
+                                    context.copyPlainText(shipment.trackingNo)
+                                    onCopied("已复制运单号")
+                                },
+                            )
+                        } else {
+                            Text(shipment.company.ifBlank { PLACEHOLDER_CARRIER }, color = colors.mutedInk, fontSize = 12.sp)
+                        }
+                        if (shipment.events.isEmpty()) {
+                            Text("暂无详细物流节点", color = colors.mutedInk, fontSize = 12.sp)
+                        } else {
+                            val sortedEvents = remember(shipment.events) {
+                                shipment.events.sortedByDescending { it.occurredAt }
+                            }
+                            sortedEvents.forEachIndexed { index, event ->
+                                Row(verticalAlignment = Alignment.Top) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        modifier = Modifier.width(16.dp),
+                                    ) {
+                                        if (index == 0) {
+                                            LivePulseDot(color = colors.accentBright, active = true, size = 7.dp)
+                                        } else {
+                                            Box(
+                                                Modifier
+                                                    .padding(top = 4.dp)
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(colors.subtleInk),
+                                            )
+                                        }
+                                        if (index < sortedEvents.lastIndex) {
+                                            Box(
+                                                Modifier
+                                                    .width(1.dp)
+                                                    .height(28.dp)
+                                                    .background(colors.borderStrong),
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Column(Modifier.padding(bottom = 6.dp)) {
+                                        Text(
+                                            event.description,
+                                            color = if (index == 0) colors.ink else colors.secondaryInk,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (index == 0) FontWeight.Medium else FontWeight.Normal,
+                                        )
+                                        Text(
+                                            listOfNotNull(
+                                                event.location,
+                                                event.occurredAt.atZone(ZoneId.systemDefault()).format(EventDateTimeFormatter),
+                                            ).joinToString(" · "),
+                                            color = colors.mutedInk,
+                                            fontSize = 11.sp,
+                                            style = TabularNumberStyle,
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } },
-        dismissButton = {
-            Row {
-                TextButton(onClick = onEdit) { Text("编辑") }
-                TextButton(onClick = onDelete) { Text("删除", color = AppColors.Rose) }
+
+            // 底部大拇指友好操作栏
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LinearGhostButton(
+                    onClick = onDelete,
+                    accentBorder = colors.rose.copy(alpha = 0.45f),
+                    modifier = Modifier.weight(0.8f),
+                ) {
+                    Text("删除", color = colors.rose, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+                LinearGhostButton(
+                    onClick = onEdit,
+                    modifier = Modifier.weight(0.9f),
+                ) {
+                    Text("编辑", color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+                LinearButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1.2f),
+                ) {
+                    Text("完成", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
-        },
-    )
+        }
+    }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OrderEditorDialog(
     order: Order?,
@@ -269,6 +423,9 @@ fun OrderEditorDialog(
     onDismiss: () -> Unit,
     onSave: (Order) -> Unit,
 ) {
+    val colors = LinearTheme.colors
+    val view = LocalView.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var platform by remember(order?.id) { mutableStateOf(order?.platform ?: ShoppingPlatform.JD) }
     var status by remember(order?.id) { mutableStateOf(order?.status ?: OrderStatus.TO_SHIP) }
     var platformMenu by remember { mutableStateOf(false) }
@@ -289,36 +446,181 @@ fun OrderEditorDialog(
     var removeShipment by remember(order?.id) { mutableStateOf(false) }
     var errorText by remember(order?.id) { mutableStateOf<String?>(null) }
 
-    AlertDialog(
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = colors.ink,
+        unfocusedTextColor = colors.ink,
+        disabledTextColor = colors.mutedInk,
+        focusedBorderColor = colors.accentBright,
+        unfocusedBorderColor = colors.borderStrong,
+        focusedLabelColor = colors.accentBright,
+        unfocusedLabelColor = colors.mutedInk,
+        cursorColor = colors.accentBright,
+    )
+
+    val attemptSave = {
+        val amountFen = parseYuanToFenOrNull(amount)
+        val parsedQuantity = quantityText.trim().toIntOrNull()
+        val normalizedNumber = orderNumber.trim()
+        when {
+            title.isBlank() -> errorText = "请填写商品名称"
+            parsedQuantity == null || parsedQuantity <= 0 -> errorText = "请输入有效的商品数量"
+            amountFen == null || amountFen < 0 -> errorText = "请输入有效的订单金额"
+            order == null && normalizedNumber.isNotEmpty() && existingOrders.any { existing ->
+                existing.platform == platform && existing.displayOrderNumber() == normalizedNumber
+            } -> errorText = "该平台下的订单号已存在"
+            else -> {
+                LinearHaptics.confirm(view)
+                val event = latestEvent.trim()
+                val previousEvents = order?.shipment?.events.orEmpty()
+                val previousLatest = previousEvents.maxByOrNull { it.occurredAt }
+                val normalizedLocation = location.trim().takeIf(String::isNotEmpty)
+                val eventChanged = event.isNotEmpty() &&
+                    (event != previousLatest?.description || normalizedLocation != previousLatest?.location)
+                val events = (previousEvents + if (eventChanged) {
+                    listOf(
+                        ShipmentEvent(
+                            description = event,
+                            location = normalizedLocation,
+                            occurredAt = Instant.now(),
+                        ),
+                    )
+                } else {
+                    emptyList()
+                }).distinctBy { it.occurredAt to it.description }
+                    .sortedByDescending { it.occurredAt }
+                val normalizedPickup = pickupCode.trim().takeIf(String::isNotEmpty)
+                val normalizedStation = pickupStation.trim().takeIf(String::isNotEmpty)
+                val shipment = if (removeShipment) {
+                    null
+                } else if (
+                    carrier.isNotBlank() || trackingNo.isNotBlank() || events.isNotEmpty() ||
+                    normalizedPickup != null || normalizedStation != null || order?.shipment != null
+                ) {
+                    Shipment(
+                        company = carrier.trim().ifBlank { PLACEHOLDER_CARRIER },
+                        trackingNo = trackingNo.trim(),
+                        state = status.label,
+                        eta = order?.shipment?.eta,
+                        events = events,
+                        pickupCode = normalizedPickup,
+                        pickupStation = normalizedStation,
+                    )
+                } else {
+                    null
+                }
+                val firstItem = OrderItem(
+                    title = title.trim(),
+                    variant = variant.trim().takeIf(String::isNotEmpty),
+                    quantity = parsedQuantity,
+                    imageUrl = imageUrl.trim().takeIf(String::isNotEmpty),
+                )
+                val items = order?.items?.let { existing ->
+                    if (existing.isEmpty()) listOf(firstItem) else listOf(firstItem) + existing.drop(1)
+                } ?: listOf(firstItem)
+                onSave(
+                    Order(
+                        id = order?.id ?: "ORDER-${platform.name}-${normalizedNumber.ifBlank { UUID.randomUUID().toString() }}",
+                        platform = platform,
+                        title = title.trim(),
+                        items = items,
+                        totalAmountFen = amountFen,
+                        status = status,
+                        createdAt = order?.createdAt ?: Instant.now(),
+                        shipment = shipment,
+                        isDemo = false,
+                        shippingAddress = shippingAddress.trim().takeIf(String::isNotEmpty),
+                    ),
+                )
+            }
+        }
+    }
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(if (order == null) "新增订单" else "编辑订单") },
-        text = {
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = LinearTokens.SheetRadius, topEnd = LinearTokens.SheetRadius),
+        containerColor = colors.sheetBg,
+        contentColor = colors.ink,
+        dragHandle = { AppleSheetDragHandle() },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Apple 风格 Sheet 顶部导航栏：取消 / 标题 / 保存
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text("取消", color = colors.mutedInk, fontSize = 14.sp)
+                }
+                Text(
+                    text = if (order == null) "新增订单" else "编辑订单",
+                    color = colors.ink,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp,
+                    modifier = Modifier.weight(1f),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+                TextButton(onClick = attemptSave) {
+                    Text("保存", color = colors.accentBright, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                }
+            }
+
             Column(
-                modifier = Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(Modifier.weight(1f)) {
-                        OutlinedButton(onClick = { platformMenu = true }, enabled = order == null, modifier = Modifier.fillMaxWidth()) {
-                            Text(platform.label, maxLines = 1)
+                        LinearGhostButton(
+                            onClick = { platformMenu = true },
+                            enabled = order == null,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                platform.label,
+                                color = if (order == null) colors.ink else colors.mutedInk,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                            )
                         }
-                        DropdownMenu(expanded = platformMenu, onDismissRequest = { platformMenu = false }) {
+                        DropdownMenu(
+                            expanded = platformMenu,
+                            onDismissRequest = { platformMenu = false },
+                            containerColor = colors.surfaceElevated,
+                        ) {
                             ShoppingPlatform.entries.forEach { choice ->
                                 DropdownMenuItem(
-                                    text = { Text(choice.label) },
+                                    text = { Text(choice.label, color = colors.ink) },
                                     onClick = { platform = choice; platformMenu = false },
                                 )
                             }
                         }
                     }
                     Box(Modifier.weight(1f)) {
-                        OutlinedButton(onClick = { statusMenu = true }, modifier = Modifier.fillMaxWidth()) {
-                            Text(status.label, maxLines = 1)
+                        LinearGhostButton(
+                            onClick = { statusMenu = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(status.label, color = colors.ink, fontSize = 13.sp, maxLines = 1)
                         }
-                        DropdownMenu(expanded = statusMenu, onDismissRequest = { statusMenu = false }) {
+                        DropdownMenu(
+                            expanded = statusMenu,
+                            onDismissRequest = { statusMenu = false },
+                            containerColor = colors.surfaceElevated,
+                        ) {
                             OrderStatus.entries.forEach { choice ->
                                 DropdownMenuItem(
-                                    text = { Text(choice.label) },
+                                    text = { Text(choice.label, color = colors.ink) },
                                     onClick = { status = choice; statusMenu = false },
                                 )
                             }
@@ -331,6 +633,8 @@ fun OrderEditorDialog(
                     label = { Text("平台订单号（留空自动生成）") },
                     singleLine = true,
                     readOnly = order != null,
+                    colors = fieldColors,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -338,6 +642,8 @@ fun OrderEditorDialog(
                     onValueChange = { title = it },
                     label = { Text("商品名称") },
                     singleLine = true,
+                    colors = fieldColors,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -346,6 +652,8 @@ fun OrderEditorDialog(
                         onValueChange = { variant = it },
                         label = { Text("规格（可选）") },
                         singleLine = true,
+                        colors = fieldColors,
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.weight(1.4f),
                     )
                     OutlinedTextField(
@@ -353,6 +661,8 @@ fun OrderEditorDialog(
                         onValueChange = { quantityText = it },
                         label = { Text("数量") },
                         singleLine = true,
+                        colors = fieldColors,
+                        shape = RoundedCornerShape(12.dp),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(0.8f),
                     )
@@ -362,6 +672,8 @@ fun OrderEditorDialog(
                     onValueChange = { amount = it },
                     label = { Text("订单金额（元）") },
                     singleLine = true,
+                    colors = fieldColors,
+                    shape = RoundedCornerShape(12.dp),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -370,6 +682,8 @@ fun OrderEditorDialog(
                     onValueChange = { shippingAddress = it },
                     label = { Text("收货地址（可选）") },
                     singleLine = true,
+                    colors = fieldColors,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -377,13 +691,15 @@ fun OrderEditorDialog(
                     onValueChange = { imageUrl = it },
                     label = { Text("商品图片链接（可选）") },
                     singleLine = true,
+                    colors = fieldColors,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Text("物流与取件信息", color = AppColors.Ink, fontWeight = FontWeight.SemiBold)
+                Text("物流与取件信息", color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 if (order?.shipment != null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = removeShipment, onCheckedChange = { removeShipment = it })
-                        Text("移除物流信息和轨迹", color = AppColors.MutedInk, fontSize = 13.sp)
+                        Text("移除物流信息和轨迹", color = colors.mutedInk, fontSize = 13.sp)
                     }
                 }
                 OutlinedTextField(
@@ -399,6 +715,8 @@ fun OrderEditorDialog(
                     label = { Text("运单号（输入可自动识别快递）") },
                     enabled = !removeShipment,
                     singleLine = true,
+                    colors = fieldColors,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -407,6 +725,8 @@ fun OrderEditorDialog(
                     label = { Text("快递公司") },
                     enabled = !removeShipment,
                     singleLine = true,
+                    colors = fieldColors,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -416,6 +736,8 @@ fun OrderEditorDialog(
                         label = { Text("取件码（可选）") },
                         enabled = !removeShipment,
                         singleLine = true,
+                        colors = fieldColors,
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.weight(1f),
                     )
                     OutlinedTextField(
@@ -424,6 +746,8 @@ fun OrderEditorDialog(
                         label = { Text("驿站/柜（可选）") },
                         enabled = !removeShipment,
                         singleLine = true,
+                        colors = fieldColors,
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -432,6 +756,8 @@ fun OrderEditorDialog(
                     onValueChange = { latestEvent = it },
                     label = { Text("最新物流动态") },
                     enabled = !removeShipment,
+                    colors = fieldColors,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                     minLines = 2,
                     maxLines = 3,
@@ -442,89 +768,12 @@ fun OrderEditorDialog(
                     label = { Text("物流地点（可选）") },
                     enabled = !removeShipment,
                     singleLine = true,
+                    colors = fieldColors,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                errorText?.let { Text(it, color = AppColors.Rose, fontSize = 12.sp) }
+                errorText?.let { Text(it, color = colors.rose, fontSize = 12.sp) }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val amountFen = parseYuanToFenOrNull(amount)
-                val parsedQuantity = quantityText.trim().toIntOrNull()
-                val normalizedNumber = orderNumber.trim()
-                when {
-                    title.isBlank() -> errorText = "请填写商品名称"
-                    parsedQuantity == null || parsedQuantity <= 0 -> errorText = "请输入有效的商品数量"
-                    amountFen == null || amountFen < 0 -> errorText = "请输入有效的订单金额"
-                    order == null && normalizedNumber.isNotEmpty() && existingOrders.any { existing ->
-                        existing.platform == platform && existing.displayOrderNumber() == normalizedNumber
-                    } -> errorText = "该平台下的订单号已存在"
-                    else -> {
-                        val event = latestEvent.trim()
-                        val previousEvents = order?.shipment?.events.orEmpty()
-                        val previousLatest = previousEvents.maxByOrNull { it.occurredAt }
-                        val normalizedLocation = location.trim().takeIf(String::isNotEmpty)
-                        val eventChanged = event.isNotEmpty() &&
-                            (event != previousLatest?.description || normalizedLocation != previousLatest?.location)
-                        val events = (previousEvents + if (eventChanged) {
-                            listOf(
-                                ShipmentEvent(
-                                    description = event,
-                                    location = normalizedLocation,
-                                    occurredAt = Instant.now(),
-                                ),
-                            )
-                        } else {
-                            emptyList()
-                        }).distinctBy { it.occurredAt to it.description }
-                            .sortedByDescending { it.occurredAt }
-                        val normalizedPickup = pickupCode.trim().takeIf(String::isNotEmpty)
-                        val normalizedStation = pickupStation.trim().takeIf(String::isNotEmpty)
-                        val shipment = if (removeShipment) {
-                            null
-                        } else if (
-                            carrier.isNotBlank() || trackingNo.isNotBlank() || events.isNotEmpty() ||
-                            normalizedPickup != null || normalizedStation != null || order?.shipment != null
-                        ) {
-                            Shipment(
-                                company = carrier.trim().ifBlank { PLACEHOLDER_CARRIER },
-                                trackingNo = trackingNo.trim(),
-                                state = status.label,
-                                eta = order?.shipment?.eta,
-                                events = events,
-                                pickupCode = normalizedPickup,
-                                pickupStation = normalizedStation,
-                            )
-                        } else {
-                            null
-                        }
-                        val firstItem = OrderItem(
-                            title = title.trim(),
-                            variant = variant.trim().takeIf(String::isNotEmpty),
-                            quantity = parsedQuantity,
-                            imageUrl = imageUrl.trim().takeIf(String::isNotEmpty),
-                        )
-                        val items = order?.items?.let { existing ->
-                            if (existing.isEmpty()) listOf(firstItem) else listOf(firstItem) + existing.drop(1)
-                        } ?: listOf(firstItem)
-                        onSave(
-                            Order(
-                                id = order?.id ?: "ORDER-${platform.name}-${normalizedNumber.ifBlank { UUID.randomUUID().toString() }}",
-                                platform = platform,
-                                title = title.trim(),
-                                items = items,
-                                totalAmountFen = amountFen,
-                                status = status,
-                                createdAt = order?.createdAt ?: Instant.now(),
-                                shipment = shipment,
-                                isDemo = false,
-                                shippingAddress = shippingAddress.trim().takeIf(String::isNotEmpty),
-                            ),
-                        )
-                    }
-                }
-            }) { Text("保存") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-    )
+        }
+    }
 }

@@ -4,56 +4,65 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentPasteSearch
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,11 +73,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -81,14 +93,24 @@ import com.example.shoppinghub.data.importer.OrderCsvImporter
 import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.ui.ShoppingHubViewModel
+import com.example.shoppinghub.ui.components.DynamicStatusPill
+import com.example.shoppinghub.ui.components.FloatingGlassBottomBar
+import com.example.shoppinghub.ui.components.LinearNavTabSpec
+import com.example.shoppinghub.ui.components.LinearSideNavRail
+import com.example.shoppinghub.ui.components.LivePulseDot
 import com.example.shoppinghub.ui.components.OrderDetailDialog
 import com.example.shoppinghub.ui.components.OrderEditorDialog
+import com.example.shoppinghub.ui.components.linearPressScale
 import com.example.shoppinghub.ui.components.readPlainClipboard
 import com.example.shoppinghub.ui.screens.DashboardScreen
 import com.example.shoppinghub.ui.screens.OrdersScreen
 import com.example.shoppinghub.ui.screens.SettingsScreen
-import com.example.shoppinghub.ui.theme.AppColors
+import com.example.shoppinghub.ui.theme.LinearHaptics
+import com.example.shoppinghub.ui.theme.LinearTheme
+import com.example.shoppinghub.ui.theme.LinearThemePrefs
+import com.example.shoppinghub.ui.theme.LinearTokens
 import com.example.shoppinghub.ui.theme.ShoppingHubTheme
+import com.example.shoppinghub.ui.theme.appleGlassBorder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -102,18 +124,12 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private data class NavTabSpec(
-    val label: String,
-    val icon: ImageVector,
-    val badgeCount: Int = 0,
-)
-
 @Composable
-@OptIn(ExperimentalMaterial3Api::class)
 private fun ShoppingHubApp(
     viewModel: ShoppingHubViewModel = viewModel(),
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -121,12 +137,28 @@ private fun ShoppingHubApp(
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
     val useRail = screenWidthDp >= 640
 
+    var isDarkTheme by remember { mutableStateOf(LinearThemePrefs.isDarkTheme(context)) }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var selectedOrderId by rememberSaveable { mutableStateOf<String?>(null) }
     var editorOrderId by rememberSaveable { mutableStateOf<String?>(null) }
     var showOrderEditor by rememberSaveable { mutableStateOf(false) }
     var pendingDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var requestedNotificationPerm by rememberSaveable { mutableStateOf(false) }
+
+    SideEffect {
+        val activity = context as? ComponentActivity ?: return@SideEffect
+        if (isDarkTheme) {
+            activity.enableEdgeToEdge(
+                statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+                navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            )
+        } else {
+            activity.enableEdgeToEdge(
+                statusBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
+                navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
+            )
+        }
+    }
 
     val selectedOrder = remember(uiState.orders, selectedOrderId) {
         selectedOrderId?.let { id -> uiState.orders.firstOrNull { it.id == id } }
@@ -266,268 +298,326 @@ private fun ShoppingHubApp(
     }
 
     val tabs = listOf(
-        NavTabSpec("首页", Icons.Filled.Home, uiState.metrics.pendingPickupCount),
-        NavTabSpec("订单", Icons.AutoMirrored.Filled.List, uiState.metrics.activeInProgressCount),
-        NavTabSpec("设置", Icons.Filled.Settings, uiState.platformNeedsRelogin.size),
+        LinearNavTabSpec("概览", Icons.Filled.Home, uiState.metrics.pendingPickupCount),
+        LinearNavTabSpec("订单", Icons.AutoMirrored.Filled.List, uiState.metrics.activeInProgressCount),
+        LinearNavTabSpec("控制", Icons.Filled.Settings, uiState.platformNeedsRelogin.size),
     )
 
     val pageTitle = when (selectedTab) {
-        0 -> "首页"
+        0 -> "购齐"
         1 -> "全部订单"
-        else -> "设置"
+        else -> "控制中心"
     }
     val instantCaptureActive = uiState.accessibilityServiceEnabled && uiState.accessibilityCaptureEnabled
+    val isSyncing = uiState.activeSyncPlatforms.isNotEmpty()
     val syncSubtitle = when {
         uiState.activeSyncPlatforms.size > 1 ->
-            "正在并行同步 ${uiState.activeSyncPlatforms.joinToString("、") { it.label }}…"
+            "并行同步 ${uiState.activeSyncPlatforms.joinToString("、") { it.label }}…"
         uiState.activeSyncPlatforms.size == 1 ->
             "正在同步 ${uiState.activeSyncPlatforms.first().label}…"
-        uiState.platformNeedsRelogin.isNotEmpty() -> "${uiState.platformNeedsRelogin.size} 个平台登录已过期"
+        uiState.platformNeedsRelogin.isNotEmpty() -> "${uiState.platformNeedsRelogin.size} 个平台需重新登录"
+        uiState.metrics.pendingPickupCount > 0 -> "${uiState.metrics.pendingPickupCount} 个驿站包裹待取"
         uiState.connectedPlatforms.isNotEmpty() && uiState.backgroundSyncEnabled && instantCaptureActive ->
-            "自动导入与网页同步已开启"
+            "自动导入与实时同步运行中"
         uiState.connectedPlatforms.isNotEmpty() && uiState.backgroundSyncEnabled ->
-            "网页同步已开启（${uiState.connectedPlatforms.size} 个平台）"
-        instantCaptureActive -> "自动导入新订单已开启"
+            "实时同步运行中（${uiState.connectedPlatforms.size} 平台）"
+        instantCaptureActive -> "下单自动导入已开启"
         uiState.connectedPlatforms.isNotEmpty() -> "后台同步已暂停"
         else -> "多平台订单与物流聚合"
     }
-    val statusDotColor = when {
-        uiState.activeSyncPlatforms.isNotEmpty() -> AppColors.Blue
-        uiState.platformNeedsRelogin.isNotEmpty() -> AppColors.Amber
-        (uiState.connectedPlatforms.isNotEmpty() && uiState.backgroundSyncEnabled) || instantCaptureActive -> AppColors.Mint
-        else -> AppColors.MutedInk
-    }
 
-    ShoppingHubTheme {
-        Row(Modifier.fillMaxSize().background(AppColors.CanvasBg)) {
+    val bottomOverlayPadding = if (useRail) 16.dp else 96.dp
+
+    ShoppingHubTheme(darkTheme = isDarkTheme) {
+        val colors = LinearTheme.colors
+        val statusDotColor = when {
+            isSyncing -> colors.blue
+            uiState.platformNeedsRelogin.isNotEmpty() -> colors.amber
+            uiState.metrics.pendingPickupCount > 0 -> colors.amber
+            (uiState.connectedPlatforms.isNotEmpty() && uiState.backgroundSyncEnabled) || instantCaptureActive -> colors.mint
+            else -> colors.mutedInk
+        }
+        val statusDotActive = isSyncing ||
+            uiState.platformNeedsRelogin.isNotEmpty() ||
+            uiState.metrics.pendingPickupCount > 0 ||
+            (uiState.connectedPlatforms.isNotEmpty() && uiState.backgroundSyncEnabled) ||
+            instantCaptureActive
+
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(colors.canvasBg),
+        ) {
             if (useRail) {
-                NavigationRail(
-                    containerColor = Color.White,
-                    header = {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(top = 8.dp, bottom = 12.dp),
-                        ) {
-                            FloatingActionButton(
-                                onClick = {
-                                    editorOrderId = null
-                                    showOrderEditor = true
-                                },
-                                containerColor = AppColors.Blue,
-                                contentColor = Color.White,
-                                shape = RoundedCornerShape(14.dp),
-                            ) {
-                                Icon(Icons.Filled.Add, contentDescription = "新增订单")
-                            }
-                        }
+                LinearSideNavRail(
+                    tabs = tabs,
+                    selectedIndex = selectedTab,
+                    onSelect = { selectedTab = it },
+                    onAddClick = {
+                        editorOrderId = null
+                        showOrderEditor = true
                     },
-                    modifier = Modifier.fillMaxHeight(),
-                ) {
-                    tabs.forEachIndexed { index, spec ->
-                        NavigationRailItem(
-                            selected = selectedTab == index,
-                            onClick = { selectedTab = index },
-                            icon = { NavTabIcon(spec) },
-                            label = { Text(spec.label, fontSize = 11.sp) },
-                        )
-                    }
-                    Spacer(Modifier.weight(1f))
-                }
+                )
             }
 
-            Scaffold(
-                containerColor = AppColors.CanvasBg,
-                contentWindowInsets = WindowInsets.safeDrawing,
-                snackbarHost = { SnackbarHost(snackbarHostState) },
-                topBar = {
-                    Column {
-                        TopAppBar(
-                            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
-                            title = {
-                                Column {
-                                    Text(pageTitle, fontWeight = FontWeight.Bold, color = AppColors.Ink, fontSize = 18.sp)
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    ) {
-                                        Box(Modifier.size(6.dp).clip(CircleShape).background(statusDotColor))
-                                        Text(syncSubtitle, fontSize = 11.sp, color = AppColors.MutedInk)
-                                    }
+            Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                Scaffold(
+                    containerColor = colors.canvasBg,
+                    contentWindowInsets = WindowInsets.safeDrawing,
+                    topBar = {
+                        AppleLinearTopBar(
+                            title = pageTitle,
+                            statusText = syncSubtitle,
+                            statusDotColor = statusDotColor,
+                            statusDotActive = statusDotActive,
+                            isSyncing = isSyncing,
+                            isDarkTheme = isDarkTheme,
+                            showAddButton = !useRail,
+                            onStatusPillClick = {
+                                when {
+                                    uiState.platformNeedsRelogin.isNotEmpty() -> selectedTab = 2
+                                    uiState.metrics.pendingPickupCount > 0 -> selectedTab = 0
+                                    else -> selectedTab = 2
                                 }
                             },
-                            actions = {
-                                IconButton(onClick = captureFromClipboardAction) {
-                                    Icon(Icons.Filled.ContentPasteSearch, contentDescription = "识别剪切板快递", tint = AppColors.Blue)
-                                }
-                                IconButton(onClick = { importPicker.launch(CSV_MIME_TYPES) }) {
-                                    Icon(Icons.Filled.UploadFile, contentDescription = "导入 CSV", tint = AppColors.SecondaryInk)
-                                }
-                                if (!useRail) {
-                                    IconButton(onClick = {
-                                        editorOrderId = null
-                                        showOrderEditor = true
-                                    }) {
-                                        Icon(Icons.Filled.Add, contentDescription = "新增订单", tint = AppColors.Ink)
-                                    }
-                                }
+                            onToggleTheme = {
+                                LinearHaptics.impact(view)
+                                val next = !isDarkTheme
+                                isDarkTheme = next
+                                LinearThemePrefs.setDarkTheme(context, next)
+                            },
+                            onCaptureClipboard = {
+                                LinearHaptics.tick(view)
+                                captureFromClipboardAction()
+                            },
+                            onImportCsv = {
+                                LinearHaptics.tick(view)
+                                importPicker.launch(CSV_MIME_TYPES)
+                            },
+                            onAddOrder = {
+                                LinearHaptics.impact(view)
+                                editorOrderId = null
+                                showOrderEditor = true
                             },
                         )
-                        HorizontalDivider(color = AppColors.CardBorder)
-                    }
-                },
-                bottomBar = {
-                    if (!useRail) {
-                        Column {
-                            HorizontalDivider(color = AppColors.CardBorder)
-                            NavigationBar(containerColor = Color.White, tonalElevation = 0.dp) {
-                                tabs.forEachIndexed { index, spec ->
-                                    NavigationBarItem(
-                                        selected = selectedTab == index,
-                                        onClick = { selectedTab = index },
-                                        icon = { NavTabIcon(spec) },
-                                        label = { Text(spec.label, fontSize = 11.sp) },
-                                    )
-                                }
-                            }
+                    },
+                ) { padding ->
+                    AnimatedContent(
+                        targetState = selectedTab,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(padding),
+                        transitionSpec = {
+                            val direction = if (targetState > initialState) 1 else -1
+                            (slideInHorizontally(
+                                animationSpec = tween(260),
+                                initialOffsetX = { fullWidth -> direction * (fullWidth / 10) },
+                            ) + fadeIn(tween(240)))
+                                .togetherWith(
+                                    slideOutHorizontally(
+                                        animationSpec = tween(200),
+                                        targetOffsetX = { fullWidth -> -direction * (fullWidth / 12) },
+                                    ) + fadeOut(tween(150)),
+                                )
+                        },
+                        label = "tabTransition",
+                    ) { tab ->
+                        when (tab) {
+                            0 -> DashboardScreen(
+                                metrics = uiState.metrics,
+                                filteredOrders = uiState.dashboardFilteredOrders,
+                                selectedPlatform = uiState.dashboardPlatform,
+                                selectedStatus = uiState.dashboardStatus,
+                                connectedPlatforms = uiState.connectedPlatforms,
+                                platformNeedsRelogin = uiState.platformNeedsRelogin,
+                                activeSyncPlatforms = uiState.activeSyncPlatforms,
+                                backgroundSyncEnabled = uiState.backgroundSyncEnabled,
+                                bottomOverlayPadding = bottomOverlayPadding,
+                                onPlatformSelected = viewModel::setDashboardPlatform,
+                                onStatusSelected = viewModel::setDashboardStatus,
+                                onImport = { importPicker.launch(CSV_MIME_TYPES) },
+                                onCaptureClipboard = captureFromClipboardAction,
+                                onRefreshAllTracking = {
+                                    viewModel.refreshAllShippingTracking { message ->
+                                        scope.launch { snackbarHostState.showSnackbar(message) }
+                                    }
+                                },
+                                onSyncAllNow = {
+                                    viewModel.syncAllPlatformsNow()
+                                    scope.launch { snackbarHostState.showSnackbar("已触发全部已连接平台后台同步") }
+                                },
+                                onConnectPlatform = { platform ->
+                                    webOrderReader.launch(PlatformWebActivity.createIntent(context, platform))
+                                },
+                                onOpenSyncSettings = { selectedTab = 2 },
+                                onNavigateToOrders = {
+                                    viewModel.navigateFilterToOrders(uiState.dashboardPlatform, uiState.dashboardStatus)
+                                    selectedTab = 1
+                                },
+                                onMarkPickedUp = { order ->
+                                    LinearHaptics.confirm(view)
+                                    viewModel.updateOrderStatus(
+                                        orderId = order.id,
+                                        newStatus = OrderStatus.DELIVERED,
+                                        eventDescription = "已取件签收",
+                                    ) { updated ->
+                                        if (updated) {
+                                            scope.launch { snackbarHostState.showSnackbar("已标记为已签收") }
+                                        }
+                                    }
+                                },
+                                onCopied = { message -> scope.launch { snackbarHostState.showSnackbar(message) } },
+                                onOrderClick = { selectedOrderId = it.id },
+                            )
+                            1 -> OrdersScreen(
+                                filteredOrders = uiState.ordersFilteredList,
+                                filteredAmountFen = uiState.ordersFilteredAmountFen,
+                                totalOrderCount = uiState.orders.size,
+                                searchQuery = uiState.ordersSearchQuery,
+                                selectedPlatform = uiState.ordersPlatform,
+                                selectedStatus = uiState.ordersStatus,
+                                sortOption = uiState.ordersSort,
+                                bottomOverlayPadding = bottomOverlayPadding,
+                                onSearchQueryChange = viewModel::setOrdersSearchQuery,
+                                onPlatformSelected = viewModel::setOrdersPlatform,
+                                onStatusSelected = viewModel::setOrdersStatus,
+                                onSortChanged = viewModel::setOrdersSort,
+                                onResetFilters = viewModel::clearOrdersFilters,
+                                onImport = { importPicker.launch(CSV_MIME_TYPES) },
+                                onCopied = { message -> scope.launch { snackbarHostState.showSnackbar(message) } },
+                                onOrderClick = { selectedOrderId = it.id },
+                            )
+                            else -> SettingsScreen(
+                                metrics = uiState.metrics,
+                                connectedPlatforms = uiState.connectedPlatforms,
+                                platformSyncStatuses = uiState.platformSyncStatuses,
+                                platformLastSyncAt = uiState.platformLastSyncAt,
+                                platformNeedsRelogin = uiState.platformNeedsRelogin,
+                                activeSyncPlatforms = uiState.activeSyncPlatforms,
+                                backgroundSyncEnabled = uiState.backgroundSyncEnabled,
+                                syncIntervalMs = uiState.syncIntervalMs,
+                                orderMaxAgeDays = uiState.orderMaxAgeDays,
+                                orderMaxCount = uiState.orderMaxCount,
+                                totalStoredOrderCount = uiState.totalStoredOrderCount,
+                                notificationCaptureEnabled = uiState.notificationCaptureEnabled,
+                                notificationPermissionGranted = uiState.notificationPermissionGranted,
+                                lastNotificationCapture = uiState.lastNotificationCapture,
+                                accessibilityCaptureEnabled = uiState.accessibilityCaptureEnabled,
+                                accessibilityServiceEnabled = uiState.accessibilityServiceEnabled,
+                                lastAccessibilityCapture = uiState.lastAccessibilityCapture,
+                                accessibilityCaptureCount = uiState.accessibilityCaptureCount,
+                                trackingConfig = uiState.trackingConfig,
+                                bottomOverlayPadding = bottomOverlayPadding,
+                                onImport = { importPicker.launch(CSV_MIME_TYPES) },
+                                onExportOrders = { ordersExporter.launch("购齐订单导出.csv") },
+                                onExportTemplate = { templateExporter.launch("购齐订单导入模板.csv") },
+                                onConnectPlatform = { platform ->
+                                    webOrderReader.launch(PlatformWebActivity.createIntent(context, platform))
+                                },
+                                onSyncPlatformNow = { platform ->
+                                    viewModel.syncPlatformNow(platform)
+                                    scope.launch { snackbarHostState.showSnackbar("正在后台同步${platform.label}订单…") }
+                                },
+                                onSyncAllNow = {
+                                    viewModel.syncAllPlatformsNow()
+                                    scope.launch { snackbarHostState.showSnackbar("已启动全部已连接平台后台同步") }
+                                },
+                                onToggleBackgroundSync = viewModel::setBackgroundSyncEnabled,
+                                onSelectSyncInterval = viewModel::setSyncIntervalMs,
+                                onSelectOrderMaxAgeDays = viewModel::setOrderMaxAgeDays,
+                                onSelectOrderMaxCount = viewModel::setOrderMaxCount,
+                                onDisconnectPlatform = { platform ->
+                                    viewModel.disconnectPlatform(platform)
+                                    scope.launch { snackbarHostState.showSnackbar("已断开${platform.label}自动同步") }
+                                },
+                                onOpenNotificationSettings = {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                                    }.onFailure {
+                                        scope.launch { snackbarHostState.showSnackbar("无法直接打开系统通知权限页，请在系统设置中搜索“通知使用权”") }
+                                    }
+                                },
+                                onToggleNotificationCapture = viewModel::setNotificationCaptureEnabled,
+                                onOpenAccessibilitySettings = {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                    }.onFailure {
+                                        scope.launch { snackbarHostState.showSnackbar("无法直接打开系统无障碍页，请在系统设置中搜索“无障碍”") }
+                                    }
+                                },
+                                onToggleAccessibilityCapture = viewModel::setAccessibilityCaptureEnabled,
+                                onCaptureFromClipboard = captureFromClipboardAction,
+                                onCaptureFromText = { text ->
+                                    viewModel.captureFromText(text) { _, message ->
+                                        scope.launch { snackbarHostState.showSnackbar(message) }
+                                    }
+                                },
+                                onSaveTrackingConfig = { config ->
+                                    viewModel.saveTrackingConfig(config)
+                                    scope.launch { snackbarHostState.showSnackbar("快递查询 API 配置已保存") }
+                                },
+                            )
                         }
                     }
-                },
-            ) { padding ->
-                when (selectedTab) {
-                    0 -> DashboardScreen(
-                        metrics = uiState.metrics,
-                        filteredOrders = uiState.dashboardFilteredOrders,
-                        selectedPlatform = uiState.dashboardPlatform,
-                        selectedStatus = uiState.dashboardStatus,
-                        connectedPlatforms = uiState.connectedPlatforms,
-                        platformNeedsRelogin = uiState.platformNeedsRelogin,
-                        activeSyncPlatforms = uiState.activeSyncPlatforms,
-                        backgroundSyncEnabled = uiState.backgroundSyncEnabled,
-                        onPlatformSelected = viewModel::setDashboardPlatform,
-                        onStatusSelected = viewModel::setDashboardStatus,
-                        onImport = { importPicker.launch(CSV_MIME_TYPES) },
-                        onCaptureClipboard = captureFromClipboardAction,
-                        onRefreshAllTracking = {
-                            viewModel.refreshAllShippingTracking { message ->
-                                scope.launch { snackbarHostState.showSnackbar(message) }
-                            }
-                        },
-                        onSyncAllNow = {
-                            viewModel.syncAllPlatformsNow()
-                            scope.launch { snackbarHostState.showSnackbar("已触发全部已连接平台后台同步") }
-                        },
-                        onConnectPlatform = { platform ->
-                            webOrderReader.launch(PlatformWebActivity.createIntent(context, platform))
-                        },
-                        onOpenSyncSettings = { selectedTab = 2 },
-                        onNavigateToOrders = {
-                            viewModel.navigateFilterToOrders(uiState.dashboardPlatform, uiState.dashboardStatus)
-                            selectedTab = 1
-                        },
-                        onMarkPickedUp = { order ->
-                            viewModel.updateOrderStatus(
-                                orderId = order.id,
-                                newStatus = OrderStatus.DELIVERED,
-                                eventDescription = "已取件签收",
-                            ) { updated ->
-                                if (updated) {
-                                    scope.launch { snackbarHostState.showSnackbar("已标记为已签收") }
-                                }
-                            }
-                        },
-                        onCopied = { message -> scope.launch { snackbarHostState.showSnackbar(message) } },
-                        onOrderClick = { selectedOrderId = it.id },
-                        modifier = Modifier.padding(padding),
+                }
+
+                // 窄屏：悬浮液态玻璃胶囊底栏叠放底部，滚动内容可从后方穿透
+                if (!useRail) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(106.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        Color.Transparent,
+                                        colors.canvasBg.copy(alpha = 0.72f),
+                                        colors.canvasBg.copy(alpha = 0.94f),
+                                    ),
+                                ),
+                            ),
                     )
-                    1 -> OrdersScreen(
-                        filteredOrders = uiState.ordersFilteredList,
-                        filteredAmountFen = uiState.ordersFilteredAmountFen,
-                        totalOrderCount = uiState.orders.size,
-                        searchQuery = uiState.ordersSearchQuery,
-                        selectedPlatform = uiState.ordersPlatform,
-                        selectedStatus = uiState.ordersStatus,
-                        sortOption = uiState.ordersSort,
-                        onSearchQueryChange = viewModel::setOrdersSearchQuery,
-                        onPlatformSelected = viewModel::setOrdersPlatform,
-                        onStatusSelected = viewModel::setOrdersStatus,
-                        onSortChanged = viewModel::setOrdersSort,
-                        onResetFilters = viewModel::clearOrdersFilters,
-                        onImport = { importPicker.launch(CSV_MIME_TYPES) },
-                        onCopied = { message -> scope.launch { snackbarHostState.showSnackbar(message) } },
-                        onOrderClick = { selectedOrderId = it.id },
-                        modifier = Modifier.padding(padding),
+                    FloatingGlassBottomBar(
+                        tabs = tabs,
+                        selectedIndex = selectedTab,
+                        onSelect = { selectedTab = it },
+                        modifier = Modifier.align(Alignment.BottomCenter),
                     )
-                    else -> SettingsScreen(
-                        metrics = uiState.metrics,
-                        connectedPlatforms = uiState.connectedPlatforms,
-                        platformSyncStatuses = uiState.platformSyncStatuses,
-                        platformLastSyncAt = uiState.platformLastSyncAt,
-                        platformNeedsRelogin = uiState.platformNeedsRelogin,
-                        activeSyncPlatforms = uiState.activeSyncPlatforms,
-                        backgroundSyncEnabled = uiState.backgroundSyncEnabled,
-                        syncIntervalMs = uiState.syncIntervalMs,
-                        orderMaxAgeDays = uiState.orderMaxAgeDays,
-                        orderMaxCount = uiState.orderMaxCount,
-                        totalStoredOrderCount = uiState.totalStoredOrderCount,
-                        notificationCaptureEnabled = uiState.notificationCaptureEnabled,
-                        notificationPermissionGranted = uiState.notificationPermissionGranted,
-                        lastNotificationCapture = uiState.lastNotificationCapture,
-                        accessibilityCaptureEnabled = uiState.accessibilityCaptureEnabled,
-                        accessibilityServiceEnabled = uiState.accessibilityServiceEnabled,
-                        lastAccessibilityCapture = uiState.lastAccessibilityCapture,
-                        accessibilityCaptureCount = uiState.accessibilityCaptureCount,
-                        trackingConfig = uiState.trackingConfig,
-                        onImport = { importPicker.launch(CSV_MIME_TYPES) },
-                        onExportOrders = { ordersExporter.launch("购齐订单导出.csv") },
-                        onExportTemplate = { templateExporter.launch("购齐订单导入模板.csv") },
-                        onConnectPlatform = { platform ->
-                            webOrderReader.launch(PlatformWebActivity.createIntent(context, platform))
-                        },
-                        onSyncPlatformNow = { platform ->
-                            viewModel.syncPlatformNow(platform)
-                            scope.launch { snackbarHostState.showSnackbar("正在后台同步${platform.label}订单…") }
-                        },
-                        onSyncAllNow = {
-                            viewModel.syncAllPlatformsNow()
-                            scope.launch { snackbarHostState.showSnackbar("已启动全部已连接平台后台同步") }
-                        },
-                        onToggleBackgroundSync = viewModel::setBackgroundSyncEnabled,
-                        onSelectSyncInterval = viewModel::setSyncIntervalMs,
-                        onSelectOrderMaxAgeDays = viewModel::setOrderMaxAgeDays,
-                        onSelectOrderMaxCount = viewModel::setOrderMaxCount,
-                        onDisconnectPlatform = { platform ->
-                            viewModel.disconnectPlatform(platform)
-                            scope.launch { snackbarHostState.showSnackbar("已断开${platform.label}自动同步") }
-                        },
-                        onOpenNotificationSettings = {
-                            runCatching {
-                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                            }.onFailure {
-                                scope.launch { snackbarHostState.showSnackbar("无法直接打开系统通知权限页，请在系统设置中搜索“通知使用权”") }
-                            }
-                        },
-                        onToggleNotificationCapture = viewModel::setNotificationCaptureEnabled,
-                        onOpenAccessibilitySettings = {
-                            runCatching {
-                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                            }.onFailure {
-                                scope.launch { snackbarHostState.showSnackbar("无法直接打开系统无障碍页，请在系统设置中搜索“无障碍”") }
-                            }
-                        },
-                        onToggleAccessibilityCapture = viewModel::setAccessibilityCaptureEnabled,
-                        onCaptureFromClipboard = captureFromClipboardAction,
-                        onCaptureFromText = { text ->
-                            viewModel.captureFromText(text) { _, message ->
-                                scope.launch { snackbarHostState.showSnackbar(message) }
-                            }
-                        },
-                        onSaveTrackingConfig = { config ->
-                            viewModel.saveTrackingConfig(config)
-                            scope.launch { snackbarHostState.showSnackbar("快递查询 API 配置已保存") }
-                        },
-                        modifier = Modifier.padding(padding),
-                    )
+                }
+
+                // 灵动全圆角玻璃胶囊通知浮条，位于悬浮底栏上方
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = if (useRail) 18.dp else 94.dp),
+                ) { data ->
+                    Surface(
+                        modifier = Modifier
+                            .padding(horizontal = 24.dp)
+                            .fillMaxWidth(),
+                        color = colors.glassBg,
+                        border = appleGlassBorder(colors, accentBorder = colors.accentBright.copy(alpha = 0.45f)),
+                        shape = CircleShape,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            LivePulseDot(color = colors.accentBright, active = true, size = 6.dp)
+                            Text(
+                                text = data.visuals.message,
+                                color = colors.ink,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -546,6 +636,7 @@ private fun ShoppingHubApp(
                     selectedOrderId = null
                 },
                 onQuickStatusChange = { newStatus ->
+                    LinearHaptics.tick(view)
                     viewModel.updateOrderStatus(
                         orderId = order.id,
                         newStatus = newStatus,
@@ -586,6 +677,7 @@ private fun ShoppingHubApp(
                 existingOrders = uiState.orders,
                 onDismiss = { showOrderEditor = false },
                 onSave = { order ->
+                    LinearHaptics.confirm(view)
                     viewModel.saveOrder(order) {
                         showOrderEditor = false
                         scope.launch { snackbarHostState.showSnackbar("订单已保存") }
@@ -597,36 +689,219 @@ private fun ShoppingHubApp(
         pendingDelete?.let { order ->
             AlertDialog(
                 onDismissRequest = { pendingDeleteId = null },
-                title = { Text("删除这笔订单？") },
-                text = { Text("${order.title}及其物流记录将从本机移除。") },
+                containerColor = colors.sheetBg,
+                titleContentColor = colors.ink,
+                textContentColor = colors.secondaryInk,
+                shape = RoundedCornerShape(22.dp),
+                title = { Text("删除这笔订单？", fontWeight = FontWeight.SemiBold, fontSize = 17.sp) },
+                text = { Text("${order.title}及其物流记录将从本机移除。", fontSize = 13.sp) },
                 confirmButton = {
                     TextButton(onClick = {
+                        LinearHaptics.confirm(view)
                         viewModel.deleteOrder(order.id) {
                             pendingDeleteId = null
                             scope.launch { snackbarHostState.showSnackbar("订单已删除") }
                         }
-                    }) { Text("删除", color = AppColors.Rose) }
+                    }) { Text("删除", color = colors.rose, fontWeight = FontWeight.SemiBold) }
                 },
-                dismissButton = { TextButton(onClick = { pendingDeleteId = null }) { Text("取消") } },
+                dismissButton = {
+                    TextButton(onClick = { pendingDeleteId = null }) {
+                        Text("取消", color = colors.mutedInk)
+                    }
+                },
             )
         }
     }
 }
 
 @Composable
-private fun NavTabIcon(spec: NavTabSpec) {
-    if (spec.badgeCount > 0) {
-        BadgedBox(
-            badge = {
-                Badge(containerColor = AppColors.Amber, contentColor = Color.White) {
-                    Text(if (spec.badgeCount > 99) "99+" else "${spec.badgeCount}", fontSize = 10.sp)
-                }
-            },
+private fun AppleLinearTopBar(
+    title: String,
+    statusText: String,
+    statusDotColor: Color,
+    statusDotActive: Boolean,
+    isSyncing: Boolean,
+    isDarkTheme: Boolean,
+    showAddButton: Boolean,
+    onStatusPillClick: () -> Unit,
+    onToggleTheme: () -> Unit,
+    onCaptureClipboard: () -> Unit,
+    onImportCsv: () -> Unit,
+    onAddOrder: () -> Unit,
+) {
+    val colors = LinearTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.chromeBg),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(imageVector = spec.icon, contentDescription = spec.label)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AnimatedContent(
+                    targetState = title,
+                    modifier = Modifier.weight(1f),
+                    transitionSpec = {
+                        fadeIn(tween(180)).togetherWith(fadeOut(tween(140)))
+                    },
+                    label = "topBarTitle",
+                ) { text ->
+                    Text(
+                        text = text,
+                        color = colors.ink,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 23.sp,
+                        letterSpacing = (-0.6).sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TopBarCircleChip(
+                        icon = Icons.Filled.ContentPasteSearch,
+                        contentDescription = "识别剪切板快递",
+                        tint = colors.accentBright,
+                        onClick = onCaptureClipboard,
+                    )
+                    TopBarCircleChip(
+                        icon = Icons.Filled.UploadFile,
+                        contentDescription = "导入 CSV",
+                        tint = colors.secondaryInk,
+                        onClick = onImportCsv,
+                    )
+                    TopBarThemeToggleChip(
+                        isDarkTheme = isDarkTheme,
+                        onClick = onToggleTheme,
+                    )
+                    if (showAddButton) {
+                        val addSource = remember { MutableInteractionSource() }
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .linearPressScale(interactionSource = addSource, pressedScale = 0.90f)
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(colors.accent.copy(alpha = 0.96f), colors.accent),
+                                    ),
+                                )
+                                .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                                .clickable(
+                                    interactionSource = addSource,
+                                    indication = null,
+                                    onClick = onAddOrder,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = "新增订单",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 自适应弹性形变的灵动状态胶囊
+            DynamicStatusPill(
+                text = statusText,
+                dotColor = statusDotColor,
+                isActive = statusDotActive,
+                isSyncing = isSyncing,
+                onClick = onStatusPillClick,
+            )
         }
-    } else {
-        Icon(imageVector = spec.icon, contentDescription = spec.label)
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(colors.border),
+        )
+    }
+}
+
+@Composable
+private fun TopBarCircleChip(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    val colors = LinearTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .linearPressScale(interactionSource = interactionSource, pressedScale = 0.90f)
+            .clip(CircleShape)
+            .background(colors.glassBg)
+            .border(appleGlassBorder(colors), CircleShape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(16.dp),
+        )
+    }
+}
+
+@Composable
+private fun TopBarThemeToggleChip(
+    isDarkTheme: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = LinearTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .linearPressScale(interactionSource = interactionSource, pressedScale = 0.90f)
+            .clip(CircleShape)
+            .background(colors.glassBg)
+            .border(appleGlassBorder(colors), CircleShape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        AnimatedContent(
+            targetState = isDarkTheme,
+            transitionSpec = {
+                (scaleIn(initialScale = 0.6f, animationSpec = LinearTokens.SpringBouncy) + fadeIn(tween(150)))
+                    .togetherWith(scaleOut(targetScale = 0.6f) + fadeOut(tween(120)))
+            },
+            label = "themeIcon",
+        ) { dark ->
+            Icon(
+                imageVector = if (dark) Icons.Filled.LightMode else Icons.Filled.DarkMode,
+                contentDescription = if (dark) "切换为浅色主题" else "切换为深色主题",
+                tint = if (dark) colors.amber else colors.accentBright,
+                modifier = Modifier.size(16.dp),
+            )
+        }
     }
 }
 

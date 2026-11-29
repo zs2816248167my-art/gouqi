@@ -4,6 +4,7 @@
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
     android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
     android:description="@string/accessibility_service_description"
     android:notificationTimeout="150"
     android:packageNames="com.taobao.taobao,com.tmall.wireless,com.jingdong.app.mall,com.jd.jrapp,com.xunmeng.pinduoduo,com.ss.android.ugc.aweme,com.ss.android.ugc.aweme.lite,com.tencent.mm,com.eg.android.AlipayGphone,com.unionpay" />

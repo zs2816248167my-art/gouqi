@@ -1,10 +1,28 @@
 package com.example.shoppinghub.ui.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,7 +33,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,7 +42,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentPasteSearch
-import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Payment
 import androidx.compose.material.icons.filled.QrCode2
@@ -39,16 +55,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,14 +80,15 @@ import com.example.shoppinghub.data.model.Order
 import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.PlatformBreakdown
 import com.example.shoppinghub.data.model.ShoppingPlatform
-import com.example.shoppinghub.data.model.toYuan
-import com.example.shoppinghub.ui.theme.AppColors
+import com.example.shoppinghub.ui.theme.LinearHaptics
+import com.example.shoppinghub.ui.theme.LinearTheme
+import com.example.shoppinghub.ui.theme.LinearTokens
 import com.example.shoppinghub.ui.theme.TabularNumberStyle
 import com.example.shoppinghub.ui.theme.platformColor
 import com.example.shoppinghub.ui.theme.statusColor
 import kotlin.math.roundToInt
 
-/** 统一仪表盘面板容器，提供微边框、统一圆角及标题动作栏。 */
+/** 统一 Linear × Apple 仪表盘面板容器，提供斜向镜面玻璃描边与温润圆角。 */
 @Composable
 fun DashboardPanel(
     title: String,
@@ -74,18 +97,23 @@ fun DashboardPanel(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Surface(
+    val colors = LinearTheme.colors
+    LinearCard(
         modifier = modifier.fillMaxWidth(),
-        color = AppColors.CardWhite,
-        border = BorderStroke(1.dp, AppColors.CardBorder),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(LinearTokens.CardRadius),
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(title, color = AppColors.Ink, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text(
+                        text = title,
+                        color = colors.ink,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                        letterSpacing = (-0.2).sp,
+                    )
                     if (!subtitle.isNullOrBlank()) {
-                        Text(subtitle, color = AppColors.MutedInk, fontSize = 11.sp)
+                        Text(subtitle, color = colors.mutedInk, fontSize = 11.sp)
                     }
                 }
                 action?.invoke()
@@ -95,7 +123,7 @@ fun DashboardPanel(
     }
 }
 
-/** 仪表盘顶部深色主消费驾驶舱卡片，展示近 30 天支出、实时同步状态与核心子指标。 */
+/** Apple Wallet 质感 × Linear 流光消费驾驶舱卡片，含点阵网格、斜向镜面高光与大小字号分离金额。 */
 @Composable
 fun SpendingHeroBanner(
     metrics: DashboardMetrics,
@@ -105,89 +133,203 @@ fun SpendingHeroBanner(
     onResetFilters: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(20.dp)
-    Box(
+    val colors = LinearTheme.colors
+    val view = LocalView.current
+    val shape = RoundedCornerShape(LinearTokens.HeroRadius)
+    val transition = rememberInfiniteTransition(label = "heroAmbient")
+    val driftPhase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 7600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "heroDrift",
+    )
+
+    val badgeInteraction = remember { MutableInteractionSource() }
+    val heroStart = Color(0xFF0C0E16)
+    val heroEnd = Color(0xFF14182D)
+    val indigoGlow = colors.accent
+    val cyanGlow = Color(0xFF38BDF8)
+
+    Surface(
         modifier = modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(Brush.linearGradient(listOf(AppColors.HeroStart, AppColors.HeroEnd))),
+            .shadow(
+                elevation = if (colors.isDark) 14.dp else 18.dp,
+                shape = shape,
+                ambientColor = colors.accent.copy(alpha = 0.25f),
+                spotColor = Color.Black.copy(alpha = 0.35f),
+            ),
+        shape = shape,
+        color = heroStart,
+        border = BorderStroke(
+            width = 1.dp,
+            brush = Brush.linearGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.28f),
+                    Color.White.copy(alpha = 0.08f),
+                    Color.White.copy(alpha = 0.16f),
+                ),
+                start = Offset.Zero,
+                end = Offset(600f, 450f),
+            ),
+        ),
     ) {
         Box(
             modifier = Modifier
-                .size(160.dp)
-                .align(Alignment.TopEnd)
-                .offset(x = 42.dp, y = (-42).dp)
-                .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.06f)),
-        )
-        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("近 30 天消费概览", color = Color(0xFFBFDBFE), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                .fillMaxWidth()
+                .background(Brush.linearGradient(listOf(heroStart, heroEnd))),
+        ) {
+            Canvas(modifier = Modifier.matchParentSize()) {
+                // 极细点阵网格纹理
+                val step = 18.dp.toPx()
+                val dotColor = Color.White.copy(alpha = 0.05f)
+                var x = step * 0.6f
+                while (x < size.width) {
+                    var y = step * 0.6f
+                    while (y < size.height) {
+                        drawCircle(color = dotColor, radius = 0.9.dp.toPx(), center = Offset(x, y))
+                        y += step
+                    }
+                    x += step
+                }
+
+                // 缓慢呼吸漂移的双径向环境光晕
+                val primaryCenter = Offset(
+                    x = size.width * (0.82f - driftPhase * 0.14f),
+                    y = size.height * (0.14f + driftPhase * 0.12f),
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(indigoGlow.copy(alpha = 0.36f), Color.Transparent),
+                        center = primaryCenter,
+                        radius = size.maxDimension * 0.56f,
+                    ),
+                    center = primaryCenter,
+                    radius = size.maxDimension * 0.56f,
+                )
+
+                val secondaryCenter = Offset(
+                    x = size.width * (0.18f + driftPhase * 0.16f),
+                    y = size.height * (0.88f - driftPhase * 0.10f),
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(cyanGlow.copy(alpha = 0.15f), Color.Transparent),
+                        center = secondaryCenter,
+                        radius = size.maxDimension * 0.45f,
+                    ),
+                    center = secondaryCenter,
+                    radius = size.maxDimension * 0.45f,
+                )
+
+                // Apple 玻璃斜向柔和镜面高光带
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.07f),
+                            Color.Transparent,
+                        ),
+                        start = Offset.Zero,
+                        end = Offset(size.width * 0.6f, size.height * 0.48f),
+                    ),
+                )
+            }
+
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(15.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "近 30 天消费概览",
+                            color = Color(0xFFD6DCFF),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            "${metrics.recent30DaysCount} 笔近月订单 · 共 ${metrics.totalCount} 笔",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 11.sp,
+                            style = TabularNumberStyle,
+                        )
+                    }
+
+                    val badgeText = when {
+                        activeSyncPlatforms.size > 1 -> "并行同步 ${activeSyncPlatforms.size} 平台"
+                        activeSyncPlatforms.size == 1 -> "同步 ${activeSyncPlatforms.first().label}"
+                        connectedCount > 0 && backgroundSyncEnabled -> "已连 $connectedCount 平台"
+                        connectedCount > 0 -> "同步已暂停"
+                        else -> "重置筛选"
+                    }
+                    val dotColor = when {
+                        activeSyncPlatforms.isNotEmpty() -> Color(0xFF60A5FA)
+                        connectedCount > 0 && backgroundSyncEnabled -> Color(0xFF34D399)
+                        else -> Color(0xFF94A3B8)
+                    }
+                    val dotActive = activeSyncPlatforms.isNotEmpty() || (connectedCount > 0 && backgroundSyncEnabled)
+
+                    Row(
+                        modifier = Modifier
+                            .linearPressScale(interactionSource = badgeInteraction, pressedScale = 0.94f)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.09f))
+                            .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                            .clickable(
+                                interactionSource = badgeInteraction,
+                                indication = null,
+                                onClick = {
+                                    LinearHaptics.tick(view)
+                                    onResetFilters()
+                                },
+                            )
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        LivePulseDot(color = dotColor, active = dotActive, size = 6.dp)
+                        Text(badgeText, color = Color(0xFFF1F5F9), fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+
+                // Apple Wallet 大小字号分离金额排版
+                Row(verticalAlignment = Alignment.Bottom) {
                     Text(
-                        "${metrics.recent30DaysCount} 笔近月订单 · 共 ${metrics.totalCount} 笔",
-                        color = Color(0xFF93C5FD),
-                        fontSize = 11.sp,
-                        style = TabularNumberStyle,
+                        "¥",
+                        color = Color(0xFFA5B4FC),
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(bottom = 5.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    AnimatedSplitCurrencyText(
+                        amountFen = metrics.recent30DaysAmountFen,
+                        color = Color.White,
+                        integerFontSize = 38.sp,
+                        fractionFontSize = 22.sp,
                     )
                 }
-                val badgeText = when {
-                    activeSyncPlatforms.size > 1 -> "并行同步 ${activeSyncPlatforms.size} 平台"
-                    activeSyncPlatforms.size == 1 -> "同步 ${activeSyncPlatforms.first().label}"
-                    connectedCount > 0 && backgroundSyncEnabled -> "已连 $connectedCount 平台"
-                    connectedCount > 0 -> "同步已暂停"
-                    else -> "全部订单"
-                }
-                val dotColor = when {
-                    activeSyncPlatforms.isNotEmpty() -> Color(0xFF60A5FA)
-                    connectedCount > 0 && backgroundSyncEnabled -> Color(0xFF34D399)
-                    else -> Color(0xFF94A3B8)
-                }
+
                 Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color.White.copy(alpha = 0.14f))
-                        .clickable(onClick = onResetFilters)
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
-                    Text(badgeText, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    HeroMiniStat(
+                        label = "近 7 天",
+                        amountFen = metrics.recent7DaysAmountFen,
+                        modifier = Modifier.weight(1f),
+                    )
+                    HeroMiniStat(
+                        label = "累计消费",
+                        amountFen = metrics.totalAmountFen,
+                        modifier = Modifier.weight(1f),
+                    )
+                    HeroMiniStat(
+                        label = "平均每单",
+                        amountFen = metrics.averageOrderAmountFen,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
-            }
-
-            Row(verticalAlignment = Alignment.Bottom) {
-                Text("¥", color = Color(0xFFDBEAFE), fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 4.dp))
-                Spacer(Modifier.width(3.dp))
-                Text(
-                    metrics.recent30DaysAmountFen.toYuan(),
-                    color = Color.White,
-                    fontSize = 34.sp,
-                    fontWeight = FontWeight.Bold,
-                    style = TabularNumberStyle,
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                HeroMiniStat(
-                    label = "近 7 天",
-                    value = "¥${metrics.recent7DaysAmountFen.toYuan()}",
-                    modifier = Modifier.weight(1f),
-                )
-                HeroMiniStat(
-                    label = "累计消费",
-                    value = "¥${metrics.totalAmountFen.toYuan()}",
-                    modifier = Modifier.weight(1f),
-                )
-                HeroMiniStat(
-                    label = "平均每单",
-                    value = "¥${metrics.averageOrderAmountFen.toYuan()}",
-                    modifier = Modifier.weight(1f),
-                )
             }
         }
     }
@@ -196,22 +338,34 @@ fun SpendingHeroBanner(
 @Composable
 private fun HeroMiniStat(
     label: String,
-    value: String,
+    amountFen: Long,
     modifier: Modifier = Modifier,
 ) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color.White.copy(alpha = 0.11f))
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.White.copy(alpha = 0.06f))
+            .border(1.dp, Color.White.copy(alpha = 0.11f), RoundedCornerShape(14.dp))
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Text(label, color = Color(0xFFCBD5E1), fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(value, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, style = TabularNumberStyle)
+        Text(
+            label,
+            color = Color(0xFF94A3B8),
+            fontSize = 10.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        AnimatedCurrencyText(
+            amountFen = amountFen,
+            prefix = "¥",
+            color = Color(0xFFF8FAFC),
+            style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Bold),
+        )
     }
 }
 
-/** 2×2 或 4 列响应式 Bento KPI 指标卡，点击联动筛选订单状态。 */
+/** 2×2 或 4 列响应式 Bento KPI 指标卡，点击联动筛选订单状态并带触觉回弹。 */
 @Composable
 fun BentoKpiGrid(
     metrics: DashboardMetrics,
@@ -220,49 +374,50 @@ fun BentoKpiGrid(
     onStatusToggle: (OrderStatus) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LinearTheme.colors
     val showAfterSale = metrics.afterSaleCount > 0
     val cards = listOf(
         KpiCardSpec(
             status = OrderStatus.SHIPPING,
             title = "运输中包裹",
-            value = "${metrics.shippingCount}",
+            count = metrics.shippingCount,
             hint = if (metrics.pendingPickupCount > 0) "${metrics.pendingPickupCount} 个待取件" else "实时跟踪",
             icon = Icons.Filled.LocalShipping,
-            accent = AppColors.Blue,
+            accent = colors.blue,
         ),
         KpiCardSpec(
             status = OrderStatus.TO_SHIP,
             title = "待商家发货",
-            value = "${metrics.toShipCount}",
+            count = metrics.toShipCount,
             hint = "等待揽收出库",
             icon = Icons.Filled.Schedule,
-            accent = AppColors.Amber,
+            accent = colors.amber,
         ),
         KpiCardSpec(
             status = OrderStatus.TO_PAY,
             title = "待付款订单",
-            value = "${metrics.toPayCount}",
+            count = metrics.toPayCount,
             hint = if (metrics.toPayCount > 0) "需确认支付" else "暂无待付",
             icon = Icons.Filled.Payment,
-            accent = AppColors.Rose,
+            accent = colors.rose,
         ),
         if (showAfterSale) {
             KpiCardSpec(
                 status = OrderStatus.AFTER_SALE,
                 title = "售后处理中",
-                value = "${metrics.afterSaleCount}",
+                count = metrics.afterSaleCount,
                 hint = "退款 / 售后单",
                 icon = Icons.Filled.Build,
-                accent = AppColors.Violet,
+                accent = colors.violet,
             )
         } else {
             KpiCardSpec(
                 status = OrderStatus.DELIVERED,
                 title = "已签收完成",
-                value = "${metrics.deliveredCount}",
+                count = metrics.deliveredCount,
                 hint = "签收率 ${(metrics.fulfillmentRate * 100).roundToInt()}%",
                 icon = Icons.Filled.CheckCircle,
-                accent = AppColors.Mint,
+                accent = colors.mint,
             )
         },
     )
@@ -289,7 +444,7 @@ fun BentoKpiGrid(
 private data class KpiCardSpec(
     val status: OrderStatus,
     val title: String,
-    val value: String,
+    val count: Int,
     val hint: String,
     val icon: ImageVector,
     val accent: Color,
@@ -302,41 +457,59 @@ private fun BentoKpiCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(16.dp)
-    Surface(
-        modifier = modifier
-            .clip(shape)
-            .clickable(onClick = onClick),
-        color = if (selected) spec.accent.copy(alpha = 0.08f) else AppColors.CardWhite,
-        border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) spec.accent else AppColors.CardBorder),
-        shape = shape,
+    val colors = LinearTheme.colors
+    LinearCard(
+        modifier = modifier,
+        shape = RoundedCornerShape(LinearTokens.CardRadius),
+        accentBorder = if (selected) spec.accent else null,
+        selected = selected,
+        glowColor = if (selected) spec.accent else null,
+        onClick = onClick,
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(spec.title, color = AppColors.MutedInk, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                Box(
-                    Modifier
-                        .size(28.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(spec.accent.copy(alpha = 0.12f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(spec.icon, contentDescription = null, tint = spec.accent, modifier = Modifier.size(16.dp))
-                }
+                Text(
+                    spec.title,
+                    color = colors.mutedInk,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f),
+                )
+                AppleIconBadge(
+                    icon = spec.icon,
+                    tint = spec.accent,
+                    size = 28.dp,
+                    iconSize = 15.dp,
+                    cornerRadius = 8.dp,
+                )
             }
-            Text(
-                spec.value,
-                color = AppColors.Ink,
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Bold,
-                style = TabularNumberStyle,
+            AnimatedCountText(
+                count = spec.count,
+                color = colors.ink,
+                style = TextStyle(
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.7).sp,
+                ),
             )
-            Text(spec.hint, color = if (selected) spec.accent else AppColors.MutedInk, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                LinearStatusIcon(status = spec.status, color = spec.accent, size = 11.dp)
+                Text(
+                    spec.hint,
+                    color = if (selected) spec.accent else colors.mutedInk,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
 
-/** 高亮驿站待取件票据看板。 */
+/** 高亮驿站待取件票据看板：呼吸琥珀边框 + 全圆角触觉复制与“已取”操作。 */
 @Composable
 fun PriorityPickupBoard(
     orders: List<Order>,
@@ -346,33 +519,81 @@ fun PriorityPickupBoard(
     onOrderClick: (Order) -> Unit,
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
+    val colors = LinearTheme.colors
+    val pulse = rememberInfiniteTransition(label = "pickupBorderPulse")
+    val borderAlpha by pulse.animateFloat(
+        initialValue = 0.32f,
+        targetValue = 0.72f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "pickupAlpha",
+    )
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        color = AppColors.PickupBg,
-        border = BorderStroke(1.dp, AppColors.PickupBorder),
-        shape = RoundedCornerShape(16.dp),
+        color = colors.pickupBg,
+        border = BorderStroke(1.dp, colors.amber.copy(alpha = borderAlpha)),
+        shape = RoundedCornerShape(LinearTokens.CardRadius),
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.QrCode2, contentDescription = null, tint = AppColors.Amber, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("驿站待取件", color = AppColors.Ink, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                Text("$totalPickupCount 个包裹待取", color = AppColors.Amber, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, style = TabularNumberStyle)
+                AppleIconBadge(
+                    icon = Icons.Filled.QrCode2,
+                    tint = colors.amber,
+                    size = 26.dp,
+                    iconSize = 15.dp,
+                    cornerRadius = 8.dp,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "驿站待取件",
+                    color = colors.ink,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    LivePulseDot(color = colors.amber, active = true, size = 5.dp)
+                    Text(
+                        "$totalPickupCount 个包裹待取",
+                        color = colors.amber,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                        style = TabularNumberStyle,
+                    )
+                }
             }
+
             orders.take(5).forEach { order ->
                 val shipment = order.shipment
                 val code = shipment?.pickupCode.orEmpty()
                 val station = shipment?.pickupStation?.takeIf(String::isNotBlank)
                     ?: shipment?.displayCarrier
                     ?: "快递驿站"
+                val rowInteraction = remember(order.id) { MutableInteractionSource() }
+                val pickupInteraction = remember(order.id) { MutableInteractionSource() }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.White)
-                        .border(1.dp, AppColors.PickupBorder.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
-                        .clickable { onOrderClick(order) }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .linearPressScale(interactionSource = rowInteraction, pressedScale = 0.985f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(colors.pickupItemBg)
+                        .border(1.dp, colors.pickupBorder.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = rowInteraction,
+                            indication = null,
+                        ) {
+                            LinearHaptics.tick(view)
+                            onOrderClick(order)
+                        }
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ProductThumbnail(
@@ -385,25 +606,42 @@ fun PriorityPickupBoard(
                     Column(Modifier.weight(1f)) {
                         Text(
                             code,
-                            color = AppColors.Amber,
+                            color = colors.amber,
                             fontWeight = FontWeight.Bold,
                             fontSize = 18.sp,
                             style = TabularNumberStyle,
                         )
                         Text(
                             "$station · ${order.title}",
-                            color = AppColors.SecondaryInk,
+                            color = colors.secondaryInk,
                             fontSize = 12.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    TextButton(onClick = {
-                        context.copyPlainText(code)
-                        onCopied("已复制取件码 $code")
-                    }) { Text("复制", fontSize = 12.sp) }
-                    TextButton(onClick = { onMarkPickedUp(order) }) {
-                        Text("已取", color = AppColors.Mint, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    CopyActionButton(
+                        onCopy = {
+                            context.copyPlainText(code)
+                            onCopied("已复制取件码 $code")
+                        },
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .linearPressScale(interactionSource = pickupInteraction, pressedScale = 0.93f)
+                            .clip(CircleShape)
+                            .background(colors.mint.copy(alpha = 0.14f))
+                            .border(1.dp, colors.mint.copy(alpha = 0.30f), CircleShape)
+                            .clickable(
+                                interactionSource = pickupInteraction,
+                                indication = null,
+                            ) {
+                                LinearHaptics.confirm(view)
+                                onMarkPickedUp(order)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text("已取", color = colors.mint, fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
                     }
                 }
             }
@@ -411,7 +649,7 @@ fun PriorityPickupBoard(
     }
 }
 
-/** 平台消费占比圆环图与交互式图例面板。 */
+/** 平台消费占比圆环图与交互式图例面板，支持入场扫掠与选中弧段高亮放大。 */
 @Composable
 fun PlatformDonutChartPanel(
     metrics: DashboardMetrics,
@@ -419,6 +657,8 @@ fun PlatformDonutChartPanel(
     onPlatformSelected: (ShoppingPlatform?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LinearTheme.colors
+    val view = LocalView.current
     val breakdownMap = remember(metrics.platformBreakdowns) {
         metrics.platformBreakdowns.associateBy(PlatformBreakdown::platform)
     }
@@ -427,13 +667,48 @@ fun PlatformDonutChartPanel(
     val centerAmount = selectedBreakdown?.totalAmountFen ?: metrics.totalAmountFen
     val centerCount = selectedBreakdown?.orderCount ?: metrics.totalCount
 
+    val sweepProgress = remember { Animatable(0f) }
+    LaunchedEffect(metrics.platformBreakdowns) {
+        sweepProgress.snapTo(0.15f)
+        sweepProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 680, easing = FastOutSlowInEasing),
+        )
+    }
+
+    val activeBreakdowns = remember(metrics.platformBreakdowns) {
+        metrics.platformBreakdowns.filter { it.totalAmountFen > 0L }
+    }
+    val segmentAlphas = activeBreakdowns.associate { item ->
+        val alpha by animateFloatAsState(
+            targetValue = if (selectedPlatform == null || selectedPlatform == item.platform) 1f else 0.22f,
+            animationSpec = tween(220),
+            label = "donutAlpha_${item.platform.name}",
+        )
+        item.platform to alpha
+    }
+    val segmentWidths = activeBreakdowns.associate { item ->
+        val widthDp by animateDpAsState(
+            targetValue = if (selectedPlatform == item.platform) 18.dp else 13.dp,
+            animationSpec = spring(dampingRatio = 0.65f, stiffness = 460f),
+            label = "donutWidth_${item.platform.name}",
+        )
+        item.platform to widthDp
+    }
+    val segmentColors = activeBreakdowns.associate { item ->
+        item.platform to platformColor(item.platform, colors.isDark)
+    }
+
     DashboardPanel(
         title = "平台消费占比",
         subtitle = "点击图例快速筛选对应平台",
         action = {
             if (selectedPlatform != null) {
-                TextButton(onClick = { onPlatformSelected(null) }) {
-                    Text("重置", fontSize = 12.sp)
+                TextButton(onClick = {
+                    LinearHaptics.tick(view)
+                    onPlatformSelected(null)
+                }) {
+                    Text("重置", color = colors.accentBright, fontSize = 12.sp)
                 }
             }
         },
@@ -445,67 +720,105 @@ fun PlatformDonutChartPanel(
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Box(
-                modifier = Modifier.size(116.dp),
+                modifier = Modifier.size(120.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Canvas(Modifier.fillMaxSize().padding(6.dp)) {
-                    val stroke = Stroke(width = 16.dp.toPx(), cap = StrokeCap.Butt)
-                    val activeBreakdowns = metrics.platformBreakdowns.filter { it.totalAmountFen > 0L }
+                val trackColor = colors.divider
+                Canvas(Modifier.fillMaxSize().padding(8.dp)) {
+                    val defaultStroke = Stroke(width = 13.dp.toPx(), cap = StrokeCap.Butt)
                     if (activeBreakdowns.isEmpty()) {
                         drawArc(
-                            color = AppColors.DividerLight,
+                            color = trackColor,
                             startAngle = -90f,
                             sweepAngle = 360f,
                             useCenter = false,
-                            style = stroke,
+                            style = defaultStroke,
                         )
                     } else {
                         var startAngle = -90f
-                        val gapAngle = if (activeBreakdowns.size > 1) 3f else 0f
+                        val gapAngle = if (activeBreakdowns.size > 1) 3.5f else 0f
+                        val progress = sweepProgress.value
                         activeBreakdowns.forEach { item ->
-                            val sweep = (item.shareRatio * 360f - gapAngle).coerceAtLeast(2f)
-                            val dimmed = selectedPlatform != null && selectedPlatform != item.platform
-                            val color = platformColor(item.platform).copy(alpha = if (dimmed) 0.25f else 1f)
+                            val fullSlice = item.shareRatio * 360f
+                            val sweep = ((fullSlice - gapAngle) * progress).coerceAtLeast(1.5f)
+                            val baseColor = segmentColors[item.platform] ?: Color.Gray
+                            val alpha = segmentAlphas[item.platform] ?: 1f
+                            val strokeWidthPx = (segmentWidths[item.platform] ?: 13.dp).toPx()
                             drawArc(
-                                color = color,
+                                color = baseColor.copy(alpha = alpha),
                                 startAngle = startAngle,
                                 sweepAngle = sweep,
                                 useCenter = false,
-                                style = stroke,
+                                style = Stroke(width = strokeWidthPx, cap = StrokeCap.Round),
                             )
-                            startAngle += item.shareRatio * 360f
+                            startAngle += fullSlice * progress
                         }
                     }
                 }
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(centerTitle, color = AppColors.MutedInk, fontSize = 10.sp)
-                    Text(
-                        "¥${centerAmount.toYuan()}",
-                        color = AppColors.Ink,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        style = TabularNumberStyle,
-                    )
-                    Text("$centerCount 笔", color = AppColors.MutedInk, fontSize = 10.sp, style = TabularNumberStyle)
+                AnimatedContent(
+                    targetState = Triple(centerTitle, centerAmount, centerCount),
+                    transitionSpec = {
+                        (scaleIn(initialScale = 0.90f, animationSpec = tween(200)) + fadeIn(tween(180)))
+                            .togetherWith(scaleOut(targetScale = 0.92f) + fadeOut(tween(140)))
+                    },
+                    label = "donutCenter",
+                ) { (titleText, amountFen, countValue) ->
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(titleText, color = colors.mutedInk, fontSize = 10.sp)
+                        AnimatedCurrencyText(
+                            amountFen = amountFen,
+                            prefix = "¥",
+                            color = colors.ink,
+                            style = TextStyle(fontWeight = FontWeight.Bold, fontSize = 13.sp),
+                        )
+                        Text(
+                            "$countValue 笔",
+                            color = colors.mutedInk,
+                            fontSize = 10.sp,
+                            style = TabularNumberStyle,
+                        )
+                    }
                 }
             }
 
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 ShoppingPlatform.entries.forEach { platform ->
                     val item = breakdownMap[platform]
-                    val accent = platformColor(platform)
+                    val accent = platformColor(platform, colors.isDark)
                     val isSelected = selectedPlatform == platform
                     val ratio = item?.shareRatio ?: 0f
                     val pct = (ratio * 100).roundToInt()
+                    val animatedRatio by animateFloatAsState(
+                        targetValue = ratio,
+                        animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing),
+                        label = "barRatio_${platform.name}",
+                    )
+                    val rowInteraction = remember(platform) { MutableInteractionSource() }
+                    val rowBg by animateColorAsState(
+                        targetValue = if (isSelected) accent.copy(alpha = if (colors.isDark) 0.14f else 0.10f) else Color.Transparent,
+                        animationSpec = tween(160),
+                        label = "legendBg_${platform.name}",
+                    )
 
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isSelected) accent.copy(alpha = 0.08f) else Color.Transparent)
-                            .clickable { onPlatformSelected(if (isSelected) null else platform) }
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                            .linearPressScale(interactionSource = rowInteraction, pressedScale = 0.97f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(rowBg)
+                            .border(
+                                1.dp,
+                                if (isSelected) accent.copy(alpha = 0.38f) else Color.Transparent,
+                                RoundedCornerShape(10.dp),
+                            )
+                            .clickable(
+                                interactionSource = rowInteraction,
+                                indication = null,
+                            ) {
+                                LinearHaptics.tick(view)
+                                onPlatformSelected(if (isSelected) null else platform)
+                            }
+                            .padding(horizontal = 7.dp, vertical = 4.dp),
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -513,14 +826,14 @@ fun PlatformDonutChartPanel(
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 platform.label,
-                                color = AppColors.Ink,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) colors.ink else colors.secondaryInk,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                 fontSize = 12.sp,
                                 modifier = Modifier.weight(1f),
                             )
                             Text(
                                 if (item != null) "${item.orderCount}笔 · $pct%" else "0笔",
-                                color = AppColors.MutedInk,
+                                color = colors.mutedInk,
                                 fontSize = 11.sp,
                                 style = TabularNumberStyle,
                             )
@@ -529,15 +842,15 @@ fun PlatformDonutChartPanel(
                             Modifier
                                 .fillMaxWidth()
                                 .height(4.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(AppColors.DividerLight),
+                                .clip(CircleShape)
+                                .background(colors.divider),
                         ) {
-                            if (ratio > 0f) {
+                            if (animatedRatio > 0f) {
                                 Box(
                                     Modifier
-                                        .fillMaxWidth(ratio.coerceAtLeast(0.04f))
+                                        .fillMaxWidth(animatedRatio.coerceAtLeast(0.04f))
                                         .fillMaxHeight()
-                                        .clip(RoundedCornerShape(2.dp))
+                                        .clip(CircleShape)
                                         .background(accent),
                                 )
                             }
@@ -549,7 +862,7 @@ fun PlatformDonutChartPanel(
     }
 }
 
-/** 订单履约分段条 + 快捷控制台 + 后台同步状态横幅。 */
+/** 订单履约分段条 + 快捷控制台 + 后台同步动态状态条。 */
 @Composable
 fun FulfillmentAndQuickControlPanel(
     metrics: DashboardMetrics,
@@ -565,6 +878,8 @@ fun FulfillmentAndQuickControlPanel(
     onOpenSyncSettings: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val colors = LinearTheme.colors
+    val view = LocalView.current
     val total = metrics.totalCount.coerceAtLeast(1)
     val segments = buildList {
         add(OrderStatus.DELIVERED to metrics.deliveredCount)
@@ -583,23 +898,30 @@ fun FulfillmentAndQuickControlPanel(
         subtitle = if (metrics.activeInProgressCount > 0) "${metrics.activeInProgressCount} 笔订单进行中" else "全部订单已完结",
         modifier = modifier,
     ) {
-        // 水平分段进度条
+        // 水平分段进度条（各段比例平滑动画）
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(10.dp)
-                .clip(RoundedCornerShape(5.dp))
-                .background(AppColors.DividerLight),
+                .height(9.dp)
+                .clip(CircleShape)
+                .background(colors.divider),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             if (metrics.totalCount > 0) {
                 segments.forEach { (status, count) ->
-                    if (count > 0) {
+                    val targetWeight = if (count > 0) count.toFloat() / total.toFloat() else 0f
+                    val animatedWeight by animateFloatAsState(
+                        targetValue = targetWeight,
+                        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+                        label = "segment_${status.name}",
+                    )
+                    if (animatedWeight > 0.001f) {
                         Box(
                             Modifier
-                                .weight(count.toFloat() / total.toFloat())
+                                .weight(animatedWeight)
                                 .fillMaxHeight()
-                                .background(statusColor(status)),
+                                .clip(CircleShape)
+                                .background(statusColor(status, colors)),
                         )
                     }
                 }
@@ -611,9 +933,17 @@ fun FulfillmentAndQuickControlPanel(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             segments.forEach { (status, count) ->
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Box(Modifier.size(6.dp).clip(CircleShape).background(statusColor(status)))
-                    Text("${status.label.take(2)} $count", color = AppColors.MutedInk, fontSize = 10.sp, style = TabularNumberStyle)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(statusColor(status, colors)))
+                    Text(
+                        "${status.label.take(2)} $count",
+                        color = colors.mutedInk,
+                        fontSize = 10.sp,
+                        style = TabularNumberStyle,
+                    )
                 }
             }
         }
@@ -623,17 +953,17 @@ fun FulfillmentAndQuickControlPanel(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(AppColors.PickupBg)
-                    .border(1.dp, AppColors.PickupBorder, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.pickupBg)
+                    .border(1.dp, colors.pickupBorder, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = AppColors.Amber, modifier = Modifier.size(16.dp))
+                Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = colors.amber, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(
                     "$expiredNames 登录态过期",
-                    color = AppColors.Ink,
+                    color = colors.ink,
                     fontSize = 12.sp,
                     modifier = Modifier.weight(1f),
                     maxLines = 1,
@@ -641,16 +971,20 @@ fun FulfillmentAndQuickControlPanel(
                 )
                 Text(
                     "重新登录",
-                    color = AppColors.Amber,
+                    color = colors.amber,
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { onConnectPlatform(platformNeedsRelogin.first()) }
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .clip(CircleShape)
+                        .clickable {
+                            LinearHaptics.tick(view)
+                            onConnectPlatform(platformNeedsRelogin.first())
+                        }
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
                 )
             }
         } else if (connectedPlatforms.isNotEmpty()) {
+            val isSyncing = activeSyncPlatforms.isNotEmpty()
             val syncText = when {
                 activeSyncPlatforms.size > 1 ->
                     "正在并行同步 ${activeSyncPlatforms.joinToString("、") { it.label }}…"
@@ -659,22 +993,30 @@ fun FulfillmentAndQuickControlPanel(
                 !backgroundSyncEnabled -> "后台自动同步已暂停 · 已连 ${connectedPlatforms.size} 个平台"
                 else -> "后台实时同步运行中 · 已连 ${connectedPlatforms.size} 个平台"
             }
+            val syncTint = if (isSyncing) colors.blue else if (backgroundSyncEnabled) colors.mint else colors.mutedInk
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(AppColors.LogisticsTint)
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surfaceSubtle)
+                    .border(1.dp, colors.border, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    Icons.Filled.Sync,
-                    contentDescription = null,
-                    tint = if (activeSyncPlatforms.isNotEmpty()) AppColors.Blue else if (backgroundSyncEnabled) AppColors.Mint else AppColors.MutedInk,
-                    modifier = Modifier.size(15.dp),
+                SpinningSyncIcon(isSpinning = isSyncing, tint = syncTint, size = 15.dp)
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    syncText,
+                    color = colors.secondaryInk,
+                    fontSize = 11.sp,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.width(6.dp))
-                Text(syncText, color = AppColors.SecondaryInk, fontSize = 11.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (backgroundSyncEnabled && !isSyncing) {
+                    LivePulseDot(color = colors.mint, active = true, size = 5.dp)
+                }
             }
         }
 
@@ -684,14 +1026,14 @@ fun FulfillmentAndQuickControlPanel(
                 QuickControlButton(
                     icon = Icons.Filled.ContentPasteSearch,
                     label = "识别复制的快递",
-                    accent = AppColors.Blue,
+                    accent = colors.blue,
                     onClick = onCaptureClipboard,
                     modifier = Modifier.weight(1f),
                 )
                 QuickControlButton(
                     icon = Icons.Filled.Refresh,
                     label = "刷新物流进度",
-                    accent = AppColors.Mint,
+                    accent = colors.mint,
                     onClick = onRefreshAllTracking,
                     modifier = Modifier.weight(1f),
                 )
@@ -700,14 +1042,14 @@ fun FulfillmentAndQuickControlPanel(
                 QuickControlButton(
                     icon = Icons.Filled.Sync,
                     label = if (connectedPlatforms.isNotEmpty()) "同步平台订单" else "登录平台同步",
-                    accent = AppColors.Violet,
+                    accent = colors.violet,
                     onClick = if (connectedPlatforms.isNotEmpty()) onSyncAllNow else onOpenSyncSettings,
                     modifier = Modifier.weight(1f),
                 )
                 QuickControlButton(
                     icon = Icons.Filled.UploadFile,
                     label = "导入订单表格",
-                    accent = AppColors.Amber,
+                    accent = colors.amber,
                     onClick = onImport,
                     modifier = Modifier.weight(1f),
                 )
@@ -724,18 +1066,43 @@ private fun QuickControlButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LinearTheme.colors
+    val view = LocalView.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(12.dp)
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(AppColors.LogisticsTint)
-            .border(1.dp, AppColors.CardBorder, RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
+            .linearPressScale(interactionSource = interactionSource, pressedScale = 0.96f)
+            .clip(shape)
+            .background(colors.surfaceElevated)
+            .border(1.dp, colors.border, shape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = {
+                    LinearHaptics.tick(view)
+                    onClick()
+                },
+            )
             .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        Icon(icon, contentDescription = label, tint = accent, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(label, color = AppColors.Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        AppleIconBadge(
+            icon = icon,
+            tint = accent,
+            size = 22.dp,
+            iconSize = 13.dp,
+            cornerRadius = 6.dp,
+        )
+        Spacer(Modifier.width(7.dp))
+        Text(
+            label,
+            color = colors.ink,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }

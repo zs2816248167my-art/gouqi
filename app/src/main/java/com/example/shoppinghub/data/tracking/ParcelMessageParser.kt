@@ -2,6 +2,7 @@ package com.example.shoppinghub.data.tracking
 
 import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.PLACEHOLDER_CARRIER
+import com.example.shoppinghub.data.model.ShipmentEvent
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import java.security.MessageDigest
 
@@ -15,6 +16,11 @@ data class CapturedParcel(
     val status: OrderStatus,
     val eventDescription: String,
     val dedupeKey: String,
+)
+
+data class ExtractedPickupInfo(
+    val pickupCode: String?,
+    val pickupStation: String?,
 )
 
 object ParcelMessageParser {
@@ -41,11 +47,27 @@ object ParcelMessageParser {
             "|\\b(7[3578]\\d{10,14}|4[36]\\d{11,13}|31\\d{11,13}|9[78]\\d{11,13})\\b",
     )
     private val pickupCodePattern = Regex(
-        "(?:取件码|提货码|取货码|取件密码|凭码)\\s*(?:为|是|:|：)?\\s*([A-Za-z0-9]{1,4}(?:-[A-Za-z0-9]{1,6}){1,3}|[0-9]{4,8}|[A-Za-z]\\d{3,6})",
+        "(?:取件码|提货码|取货码|取件密码|凭证码|开箱码|取件号|凭码)\\s*(?:为|是|:|：)?\\s*([A-Za-z0-9]{1,4}(?:-[A-Za-z0-9]{1,6}){1,3}|[0-9]{4,8}|[A-Za-z]\\d{3,6})",
     )
-    private val stationPattern = Regex("(菜鸟驿站|丰巢快递柜|丰巢柜|丰巢|兔喜生活|兔喜超市|兔喜|妈妈驿站|熊猫快收|快宝驿站|京东自提柜|京东帮|快递驿站|快递柜|自提点)")
+    private val stationSuffixKeywords = "菜鸟驿站|丰巢快递柜|丰巢智能柜|丰巢柜|丰巢|兔喜生活|兔喜超市|兔喜|妈妈驿站|熊猫快收|快宝驿站|京东自提柜|京东帮|快递驿站|快递柜|智能柜|自提柜|驿站|自提点|代收点|服务站"
+    private val specificStationActionPattern = Regex(
+        "(?:暂存至|暂存于|已存入|存入|已放入|放入|投递至|投递到|送达至|已到达|到达|代收点为|已代收于|已由|放至|放到)\\s*[【\\[]?([^，。,！!；;\\n（）()]{2,52}?(?:$stationSuffixKeywords)[^，。,！!；;\\n（）()]{0,16})[】\\]]?",
+    )
+    private val specificStationLabelPattern = Regex(
+        "(?:取件地址|取件地点|驿站地址|自提点|代收点|签收人)\\s*[:：为是]?\\s*[【\\[]?([^，。,！!；;\\n（）()]{3,52}?(?:$stationSuffixKeywords)[^，。,！!；;\\n（）()]{0,16})[】\\]]?",
+    )
+    private val bracketSpecificStationPattern = Regex(
+        "[【\\[]([^】\\]]{4,48}?(?:$stationSuffixKeywords)[^】\\]]{0,12})[】\\]]",
+    )
+    private val stationPattern = Regex("($stationSuffixKeywords)")
     private val bracketTitlePattern = Regex("[「【\\[《]([^」】\\]》]{2,40})[」】\\]》]")
     private val quotedGoodsPattern = Regex("(?:购买的|您购买的|商品)\\s*[:：]?\\s*[「【\"']?([^，。,！!\\n]{2,36})")
+    private val phoneTrimPattern = Regex("\\s*(?:电话|手机|联系|Tel|tel)?\\s*1[3-9]\\d[\\d*\\-]{4,10}.*$")
+    private val stationBrandOnlySet = setOf(
+        "菜鸟驿站", "丰巢快递柜", "丰巢智能柜", "丰巢柜", "丰巢",
+        "兔喜生活", "兔喜超市", "兔喜", "妈妈驿站", "熊猫快收", "快宝驿站",
+        "京东自提柜", "京东帮", "快递驿站", "快递柜", "智能柜", "自提柜", "驿站", "自提点", "代收点", "服务站",
+    )
 
     fun parse(
         text: String,
@@ -63,8 +85,8 @@ object ParcelMessageParser {
         if (otpRejectPattern.containsMatchIn(combined) && !hasTrackingKeyword) return null
 
         val trackingNo = extractTrackingNo(combined)
-        val pickupCode = pickupCodePattern.find(combined)?.groupValues?.getOrNull(1)?.trim()
-        val pickupStation = stationPattern.find(combined)?.groupValues?.getOrNull(1)?.trim()
+        val pickupCode = extractPickupCode(combined)
+        val pickupStation = extractPickupStation(combined)
 
         if (trackingNo.isEmpty() && pickupCode == null && !isExplicitShipmentMessage(combined)) {
             return null
@@ -91,6 +113,88 @@ object ParcelMessageParser {
             eventDescription = combined.take(120),
             dedupeKey = dedupeSeed,
         )
+    }
+
+    /**
+     * 从物流轨迹列表中自动提取取件码和具体取件地址/驿站。
+     * 按时间倒序扫描前 5 条最新节点，确保优先取到最近一次投柜/暂存记录。
+     */
+    fun extractPickupInfo(
+        events: List<ShipmentEvent>,
+        isDelivered: Boolean = false,
+    ): ExtractedPickupInfo {
+        if (events.isEmpty()) return ExtractedPickupInfo(null, null)
+        val recent = events.sortedByDescending(ShipmentEvent::occurredAt).take(5)
+        val latestDesc = recent.firstOrNull()?.description.orEmpty()
+        val proxyPending = isProxyPickupDelivered(latestDesc)
+
+        var bestCode: String? = null
+        var bestStation: String? = null
+
+        for (event in recent) {
+            val fullText = listOfNotNull(event.location?.trim(), event.description.trim())
+                .filter(String::isNotEmpty)
+                .joinToString(" ")
+            if (bestCode == null) {
+                bestCode = extractPickupCode(fullText)
+            }
+            val station = extractPickupStation(fullText)
+            if (station != null) {
+                if (bestStation == null ||
+                    (bestStation in stationBrandOnlySet && station !in stationBrandOnlySet) ||
+                    (station.length > bestStation.length && station.contains(bestStation))
+                ) {
+                    bestStation = station
+                }
+            }
+        }
+
+        val finalCode = if (isDelivered && !proxyPending) null else bestCode
+        return ExtractedPickupInfo(
+            pickupCode = finalCode,
+            pickupStation = bestStation,
+        )
+    }
+
+    /** 判断最新轨迹是否属于驿站/快递柜代收待取件（尚未由本人取走） */
+    fun isProxyPickupDelivered(latestEventDesc: String): Boolean {
+        val text = latestEventDesc.trim()
+        if (text.isEmpty()) return false
+        if (listOf("本人签收", "签收人：本人", "签收人:本人", "已取件", "已取出", "取件成功").any(text::contains)) {
+            return false
+        }
+        val hasStationMarker = stationPattern.containsMatchIn(text)
+        val hasProxyAction = listOf("暂存", "存入", "已放入", "待取件", "代收", "取件码", "提货码", "凭码")
+            .any(text::contains)
+        return hasStationMarker && hasProxyAction
+    }
+
+    fun extractPickupCode(text: String): String? =
+        pickupCodePattern.find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun extractPickupStation(text: String): String? {
+        val actionMatch = specificStationActionPattern.find(text)?.groupValues?.getOrNull(1)
+            ?.let(::cleanStationName)
+        if (!actionMatch.isNullOrBlank()) return actionMatch
+
+        val labelMatch = specificStationLabelPattern.find(text)?.groupValues?.getOrNull(1)
+            ?.let(::cleanStationName)
+        if (!labelMatch.isNullOrBlank()) return labelMatch
+
+        val bracketMatch = bracketSpecificStationPattern.find(text)?.groupValues?.getOrNull(1)
+            ?.let(::cleanStationName)
+        if (!bracketMatch.isNullOrBlank()) return bracketMatch
+
+        return stationPattern.find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun cleanStationName(raw: String): String {
+        return raw
+            .replace(phoneTrimPattern, "")
+            .replace(Regex("^(?:的|在|于|至|到)\\s*"), "")
+            .replace(Regex("(?:保管|代收|待取件|请及时|凭码).*$"), "")
+            .trim(' ', '，', '。', '、', ',', '.', '：', ':', '【', '】', '[', ']')
+            .take(60)
     }
 
     private fun isExplicitShipmentMessage(text: String): Boolean {
@@ -123,7 +227,8 @@ object ParcelMessageParser {
     private fun detectStatus(text: String, pickupCode: String?): OrderStatus = when {
         listOf("已退款", "退款成功").any { text.contains(it) } -> OrderStatus.REFUNDED
         listOf("退款", "售后").any { text.contains(it) } -> OrderStatus.AFTER_SALE
-        listOf("已签收", "已取件", "已代收", "签收成功").any { text.contains(it) } -> OrderStatus.DELIVERED
+        listOf("已签收", "已取件", "已代收", "签收成功").any { text.contains(it) } &&
+            !isProxyPickupDelivered(text) -> OrderStatus.DELIVERED
         pickupCode != null || listOf("待取件", "派送中", "正在派送", "已发货", "已揽收", "到达", "已入库", "包裹")
             .any { text.contains(it) } -> OrderStatus.SHIPPING
         else -> OrderStatus.SHIPPING

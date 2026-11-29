@@ -15,17 +15,23 @@ object PddOrderPageScript {
             (value && typeof value === 'object' ? Object.values(value).flatMap((items) => Array.isArray(items) ? items : []) : []);
           const cleanText = (value, limit) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, limit);
           const pickAddress = (order) => {
-            const addrObj = order.addressInfo ?? order.address_info ?? order.receiveAddress ?? order.receive_address ?? order;
-            const region = [
-              addrObj.provinceName ?? addrObj.province_name ?? order.provinceName ?? order.province_name,
-              addrObj.cityName ?? addrObj.city_name ?? order.cityName ?? order.city_name,
-              addrObj.districtName ?? addrObj.district_name ?? order.districtName ?? order.district_name,
-              addrObj.streetName ?? addrObj.street_name ?? addrObj.townName ?? addrObj.town_name,
-              addrObj.shippingAddress ?? addrObj.shipping_address ?? addrObj.address ?? addrObj.detailAddress ?? addrObj.detail_address ?? order.shippingAddress ?? order.shipping_address ?? order.address,
+            const addrObj = order.addressInfo ?? order.address_info ?? order.receiveAddress ?? order.receive_address ??
+              order.consignee ?? order.receiverInfo ?? order.receiver_info ?? order;
+            const rawStr = typeof addrObj === 'string' ? addrObj : '';
+            const region = rawStr || [
+              addrObj.provinceName ?? addrObj.province_name ?? addrObj.province ?? order.provinceName ?? order.province_name,
+              addrObj.cityName ?? addrObj.city_name ?? addrObj.city ?? order.cityName ?? order.city_name,
+              addrObj.districtName ?? addrObj.district_name ?? addrObj.district ?? addrObj.area ?? order.districtName ?? order.district_name,
+              addrObj.streetName ?? addrObj.street_name ?? addrObj.townName ?? addrObj.town_name ?? addrObj.town,
+              addrObj.shippingAddress ?? addrObj.shipping_address ?? addrObj.fullAddress ?? addrObj.full_address ??
+                addrObj.address ?? addrObj.detailAddress ?? addrObj.detail_address ?? addrObj.receiveAddress ?? addrObj.receive_address ??
+                order.shippingAddress ?? order.shipping_address ?? order.receiveAddress ?? order.receive_address ?? order.address,
             ].filter(Boolean).join('');
             const receiver = [
-              addrObj.receiveName ?? addrObj.receive_name ?? addrObj.receiverName ?? addrObj.receiver_name ?? order.receiveName ?? order.receive_name,
-              addrObj.mobile ?? addrObj.phone ?? addrObj.receiveMobile ?? addrObj.receive_mobile ?? order.mobile,
+              addrObj.receiveName ?? addrObj.receive_name ?? addrObj.receiverName ?? addrObj.receiver_name ?? addrObj.name ??
+                order.receiveName ?? order.receive_name ?? order.receiverName ?? order.receiver_name,
+              addrObj.mobile ?? addrObj.phone ?? addrObj.receiveMobile ?? addrObj.receive_mobile ?? addrObj.receiverMobile ?? addrObj.receiver_mobile ??
+                order.mobile ?? order.receiveMobile ?? order.receive_mobile,
             ].filter(Boolean).join(' ');
             return cleanText(receiver ? (region ? region + '（' + receiver + '）' : receiver) : region, 120);
           };
@@ -112,6 +118,21 @@ object PddOrderPageScript {
                     trackingNo: cleanText(captured.trackingNo, 80),
                     imageUrl: cleanText(captured.imageUrl, 512),
                     shippingAddress: cleanText(captured.shippingAddress, 120),
+                  });
+                }
+              }
+              if (window.__shoppingHubCapturedDetails instanceof Map) {
+                for (const detail of window.__shoppingHubCapturedDetails.values()) {
+                  const id = cleanText(detail.orderNumber, 80);
+                  if (!id || !records.has(id)) continue;
+                  const prev = records.get(id);
+                  records.set(id, {
+                    ...prev,
+                    variant: prev.variant || cleanText(detail.variant, 60),
+                    carrier: prev.carrier || cleanText(detail.carrier, 40),
+                    trackingNo: prev.trackingNo || cleanText(detail.trackingNo, 80),
+                    imageUrl: prev.imageUrl || cleanText(detail.imageUrl, 512),
+                    shippingAddress: prev.shippingAddress || cleanText(detail.shippingAddress, 120),
                   });
                 }
               }

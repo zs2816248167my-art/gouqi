@@ -192,4 +192,60 @@ class CheckoutCaptureEngineTest {
         assertEquals("SF1234567890123", detailOrder.trackingNo)
         assertEquals(OrderStatus.SHIPPING, detailOrder.status)
     }
+
+    @Test
+    fun filtersPddMarketingNoiseAndBindsProductImageBoundsAndCutsRecommendations() {
+        val clock = MutableTestClock(Instant.parse("2026-11-29T06:00:00Z"))
+        val engine = CheckoutCaptureEngine(clock)
+
+        val nodes = listOf(
+            CapturedScreenNode("订单详情", ScreenBounds(20, 120, 300, 170)),
+            CapturedScreenNode("待发货", ScreenBounds(20, 180, 200, 230)),
+            CapturedScreenNode("订单号：261129-1234567890123", ScreenBounds(20, 240, 700, 280)),
+            CapturedScreenNode("发起了拼单，在等你一起拼哦", ScreenBounds(20, 290, 800, 340)),
+            CapturedScreenNode("", ScreenBounds(30, 360, 210, 540), className = "android.widget.ImageView", isImage = true),
+            CapturedScreenNode("认养一头牛全脂纯牛奶250ml*24盒整箱", ScreenBounds(230, 360, 960, 420)),
+            CapturedScreenNode("规格：24盒整箱装", ScreenBounds(230, 430, 600, 470)),
+            CapturedScreenNode("x1", ScreenBounds(900, 430, 980, 470)),
+            CapturedScreenNode("实付款 ¥58.90", ScreenBounds(600, 480, 980, 530)),
+            CapturedScreenNode("34.29万人评价#常温乳制品是正品", ScreenBounds(40, 560, 820, 600)),
+            CapturedScreenNode("1小时内下单最快明天达", ScreenBounds(40, 610, 700, 650)),
+            CapturedScreenNode(", 后天未送达必赔", ScreenBounds(40, 660, 600, 700)),
+            CapturedScreenNode("3天内热销445件", ScreenBounds(40, 710, 500, 750)),
+            CapturedScreenNode("猜你喜欢", ScreenBounds(300, 820, 700, 870)),
+            CapturedScreenNode("底部推荐干扰商品不要抓取", ScreenBounds(40, 900, 800, 960)),
+            CapturedScreenNode("¥19.90", ScreenBounds(40, 970, 200, 1010)),
+        )
+
+        val result = engine.onScreenNodes(
+            packageName = "com.xunmeng.pinduoduo",
+            className = "com.xunmeng.pinduoduo.ui.activity.OrderDetailActivity",
+            nodes = nodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+        )
+
+        assertNotNull(result)
+        assertEquals(1, result!!.items.size)
+        assertEquals("认养一头牛全脂纯牛奶250ml*24盒整箱", result.title)
+        assertEquals("24盒整箱装", result.items.single().variant)
+        assertEquals(5890L, result.totalAmountFen)
+        assertEquals(ScreenBounds(30, 360, 210, 540), result.productImageBounds)
+
+        // 纯营销噪音且无金额与有效商品时不入库
+        clock.advanceSeconds(20)
+        val noiseOnly = engine.onScreenNodes(
+            packageName = "com.xunmeng.pinduoduo",
+            className = "com.xunmeng.pinduoduo.ui.activity.ShareActivity",
+            nodes = listOf(
+                CapturedScreenNode("拼单成功"),
+                CapturedScreenNode("发起了拼单，在等你一起拼哦"),
+                CapturedScreenNode("34.29万人评价#常温乳制品是正品"),
+                CapturedScreenNode("1小时内下单最快明天达"),
+                CapturedScreenNode(", 后天未送达必赔"),
+                CapturedScreenNode("3天内热销445件"),
+            ),
+        )
+        assertNull(noiseOnly)
+    }
 }

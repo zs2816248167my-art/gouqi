@@ -9,6 +9,27 @@ import java.security.MessageDigest
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
+import kotlin.math.abs
+
+data class ScreenBounds(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+) {
+    val width: Int get() = (right - left).coerceAtLeast(0)
+    val height: Int get() = (bottom - top).coerceAtLeast(0)
+    val centerY: Int get() = (top + bottom) / 2
+
+    fun isValid(): Boolean = width > 0 && height > 0
+}
+
+data class CapturedScreenNode(
+    val text: String,
+    val bounds: ScreenBounds? = null,
+    val className: String? = null,
+    val isImage: Boolean = false,
+)
 
 data class CapturedCheckoutOrder(
     val platform: ShoppingPlatform,
@@ -24,7 +45,21 @@ data class CapturedCheckoutOrder(
     val trackingNo: String? = null,
     val pickupCode: String? = null,
     val pickupStation: String? = null,
+    val imageUrl: String? = null,
+    val productImageBounds: ScreenBounds? = null,
+    val confidence: Int = 100,
     val dedupeKey: String,
+)
+
+private data class NormalizedTextNode(
+    val text: String,
+    val bounds: ScreenBounds? = null,
+)
+
+private data class ExtractedItemsResult(
+    val items: List<OrderItem>,
+    val primaryImageBounds: ScreenBounds?,
+    val confidence: Int,
 )
 
 private data class PendingCheckoutSnapshot(
@@ -33,6 +68,8 @@ private data class PendingCheckoutSnapshot(
     val items: List<OrderItem>,
     val amountFen: Long,
     val shippingAddress: String?,
+    val imageBounds: ScreenBounds? = null,
+    val localThumbPath: String? = null,
     val capturedAt: Instant,
 )
 
@@ -66,14 +103,30 @@ class CheckoutCaptureEngine(
         className: String?,
         rawLines: List<String>,
     ): CapturedCheckoutOrder? {
+        val nodes = rawLines.map { CapturedScreenNode(text = it) }
+        return onScreenNodes(
+            packageName = packageName,
+            className = className,
+            nodes = nodes,
+        )
+    }
+
+    fun onScreenNodes(
+        packageName: String?,
+        className: String?,
+        nodes: List<CapturedScreenNode>,
+        screenWidth: Int = 0,
+        screenHeight: Int = 0,
+    ): CapturedCheckoutOrder? {
         val pkg = packageName?.trim()?.lowercase().orEmpty()
         if (pkg.isEmpty()) return null
         val ecommercePlatform = PACKAGE_PLATFORM_MAP[pkg]
         val isPaymentPackage = pkg in PAYMENT_PACKAGES
         if (ecommercePlatform == null && !isPaymentPackage) return null
 
-        val lines = normalizeLines(rawLines)
-        if (lines.isEmpty()) return null
+        val (textNodes, imageNodes) = normalizeAndFilterNodes(nodes, screenHeight)
+        if (textNodes.isEmpty()) return null
+        val lines = textNodes.map { it.text }
         val fullText = lines.joinToString("\n")
 
         // 隐私硬边界：绝不解析微信聊天等非支付界面
@@ -94,6 +147,8 @@ class CheckoutCaptureEngine(
             if (isPaymentSuccessScreen(fullText)) {
                 return handlePaymentSuccessScreenLocked(
                     ecommercePlatform = ecommercePlatform,
+                    textNodes = textNodes,
+                    imageNodes = imageNodes,
                     lines = lines,
                     fullText = fullText,
                     now = now,
@@ -101,13 +156,15 @@ class CheckoutCaptureEngine(
             }
 
             if (ecommercePlatform != null && isCheckoutConfirmationScreen(fullText)) {
-                capturePendingCheckoutLocked(ecommercePlatform, lines, now)
+                capturePendingCheckoutLocked(ecommercePlatform, textNodes, imageNodes, lines, now)
                 return null
             }
 
             if (ecommercePlatform != null) {
                 return handleOrderDetailScreenLocked(
                     platform = ecommercePlatform,
+                    textNodes = textNodes,
+                    imageNodes = imageNodes,
                     lines = lines,
                     fullText = fullText,
                     now = now,
@@ -173,6 +230,8 @@ class CheckoutCaptureEngine(
                 status = OrderStatus.TO_SHIP,
                 createdAt = now,
                 shippingAddress = matched?.shippingAddress,
+                productImageBounds = matched?.imageBounds,
+                confidence = if (matched != null) 95 else 75,
                 dedupeKey = dedupeSeed,
             )
         }
@@ -224,6 +283,8 @@ class CheckoutCaptureEngine(
 
     private fun capturePendingCheckoutLocked(
         platform: ShoppingPlatform,
+        textNodes: List<NormalizedTextNode>,
+        imageNodes: List<ScreenBounds>,
         lines: List<String>,
         now: Instant,
     ) {
@@ -231,11 +292,11 @@ class CheckoutCaptureEngine(
         val amountFen = extractAmountFen(fullText) ?: return
         if (amountFen <= 0L) return
 
-        val items = extractOrderItems(lines)
-        if (items.isEmpty()) return
+        val extracted = extractOrderItems(textNodes, imageNodes)
+        if (extracted.items.isEmpty()) return
 
         val address = extractShippingAddress(lines)
-        val title = items.first().title
+        val title = extracted.items.first().title
 
         // 30 秒内同平台确认页微调（例如切换规格、用券后金额变化）直接覆盖旧候选
         pendingCheckouts.removeAll {
@@ -246,9 +307,10 @@ class CheckoutCaptureEngine(
             PendingCheckoutSnapshot(
                 platform = platform,
                 title = title,
-                items = items,
+                items = extracted.items,
                 amountFen = amountFen,
                 shippingAddress = address,
+                imageBounds = extracted.primaryImageBounds,
                 capturedAt = now,
             ),
         )
@@ -259,6 +321,8 @@ class CheckoutCaptureEngine(
 
     private fun handlePaymentSuccessScreenLocked(
         ecommercePlatform: ShoppingPlatform?,
+        textNodes: List<NormalizedTextNode>,
+        imageNodes: List<ScreenBounds>,
         lines: List<String>,
         fullText: String,
         now: Instant,
@@ -273,13 +337,19 @@ class CheckoutCaptureEngine(
         val resolvedAmountFen = paidFen?.takeIf { it > 0L } ?: matched?.amountFen ?: 0L
         if (resolvedAmountFen <= 0L && matched == null) return null
 
-        val extractedItems = if (matched == null && ecommercePlatform != null) extractOrderItems(lines) else emptyList()
+        val extracted = if (matched == null && ecommercePlatform != null) {
+            extractOrderItems(textNodes, imageNodes)
+        } else {
+            null
+        }
+        val extractedItems = extracted?.items.orEmpty()
         val resolvedTitle = matched?.title
             ?: extractedItems.firstOrNull()?.title
             ?: "${resolvedPlatform.label}新购商品"
         val resolvedItems = matched?.items
             ?: extractedItems.ifEmpty { listOf(OrderItem(title = resolvedTitle)) }
         val resolvedAddress = matched?.shippingAddress ?: extractShippingAddress(lines)
+        val resolvedBounds = matched?.imageBounds ?: extracted?.primaryImageBounds
 
         if (isDuplicateCommitLocked(resolvedPlatform, orderNumber, transactionId, resolvedAmountFen, now)) {
             return null
@@ -307,12 +377,16 @@ class CheckoutCaptureEngine(
             trackingNo = parcel?.trackingNo?.takeIf { it.isNotBlank() },
             pickupCode = parcel?.pickupCode,
             pickupStation = parcel?.pickupStation,
+            productImageBounds = resolvedBounds,
+            confidence = if (matched != null || extractedItems.isNotEmpty()) 95 else 70,
             dedupeKey = dedupeSeed,
         )
     }
 
     private fun handleOrderDetailScreenLocked(
         platform: ShoppingPlatform,
+        textNodes: List<NormalizedTextNode>,
+        imageNodes: List<ScreenBounds>,
         lines: List<String>,
         fullText: String,
         now: Instant,
@@ -322,12 +396,16 @@ class CheckoutCaptureEngine(
         // 仅自动导入已付款/已发货/已签收/售后中订单，忽略“待付款”锁单
         if (status == OrderStatus.TO_PAY) return null
 
+        val anchorCount = DETAIL_ANCHOR_KEYWORDS.count { fullText.contains(it) }
+        if (anchorCount < 2) return null
+
         val detailFp = sha256Short("${platform.name}|$orderNumber|${status.name}|$fullText")
         if (detailFp == lastDetailFingerprint && Duration.between(lastDetailAt, now).seconds < DETAIL_THROTTLE_SECONDS) {
             return null
         }
 
-        val items = extractOrderItems(lines)
+        val extracted = extractOrderItems(textNodes, imageNodes)
+        val items = extracted.items
         val amountFen = extractAmountFen(fullText) ?: 0L
         val parcel = ParcelMessageParser.parse(fullText)
         if (items.isEmpty() && amountFen <= 0L && parcel?.trackingNo.isNullOrBlank()) {
@@ -339,6 +417,7 @@ class CheckoutCaptureEngine(
         val resolvedTitle = items.firstOrNull()?.title ?: "${platform.label}订单 $orderNumber"
         val resolvedItems = items.ifEmpty { listOf(OrderItem(title = resolvedTitle)) }
         val resolvedAddress = extractShippingAddress(lines)
+        val confidence = if (items.isNotEmpty()) extracted.confidence else 60
 
         recordCommittedLocked(platform, orderNumber, null, amountFen, now)
 
@@ -356,6 +435,8 @@ class CheckoutCaptureEngine(
             trackingNo = parcel?.trackingNo?.takeIf { it.isNotBlank() },
             pickupCode = parcel?.pickupCode,
             pickupStation = parcel?.pickupStation,
+            productImageBounds = extracted.primaryImageBounds,
+            confidence = confidence,
             dedupeKey = orderNumber,
         )
     }
@@ -431,19 +512,69 @@ class CheckoutCaptureEngine(
         recentCommitted.removeAll { Duration.between(it.committedAt, now).toMinutes() > COMMITTED_TTL_MINUTES }
     }
 
-    private fun normalizeLines(rawLines: List<String>): List<String> {
-        val result = ArrayList<String>(rawLines.size.coerceAtMost(120))
-        val seen = HashSet<String>()
-        for (raw in rawLines) {
-            raw.split('\n', '\r').forEach { segment ->
-                val cleaned = segment.replace(WHITESPACE_REGEX, " ").trim()
-                if (cleaned.isNotEmpty() && cleaned.length <= 160 && seen.add(cleaned)) {
-                    result.add(cleaned)
+    private fun normalizeAndFilterNodes(
+        nodes: List<CapturedScreenNode>,
+        screenHeight: Int,
+    ): Pair<List<NormalizedTextNode>, List<ScreenBounds>> {
+        val textNodes = ArrayList<NormalizedTextNode>(nodes.size.coerceAtMost(120))
+        val imageNodes = ArrayList<ScreenBounds>(24)
+        val seenTexts = HashSet<String>()
+        val topStatusBarCutoff = if (screenHeight > 0) (screenHeight * 0.06f).toInt() else 0
+        var recommendCutoffTop: Int? = null
+        var hitRecommendMarker = false
+
+        for (node in nodes) {
+            val bounds = node.bounds
+            if (bounds != null && topStatusBarCutoff > 0 && bounds.bottom in 1..topStatusBarCutoff) {
+                continue
+            }
+            if (hitRecommendMarker) {
+                if (recommendCutoffTop == null || bounds == null || bounds.top >= recommendCutoffTop) {
+                    continue
                 }
             }
-            if (result.size >= 120) break
+
+            if (node.isImage) {
+                if (bounds != null && isLikelyThumbnailBounds(bounds)) {
+                    imageNodes.add(bounds)
+                }
+                continue
+            }
+
+            val segments = node.text.split('\n', '\r')
+            for (segment in segments) {
+                val cleaned = segment.replace(WHITESPACE_REGEX, " ").trim()
+                if (cleaned.isEmpty() || cleaned.length > 160) continue
+
+                if (RECOMMENDATION_SECTION_MARKERS.any { cleaned == it || (cleaned.length <= 16 && cleaned.contains(it)) }) {
+                    hitRecommendMarker = true
+                    if (bounds != null && bounds.isValid()) {
+                        recommendCutoffTop = bounds.top
+                    }
+                    break
+                }
+
+                if (seenTexts.add(cleaned)) {
+                    textNodes.add(NormalizedTextNode(text = cleaned, bounds = bounds))
+                }
+                if (textNodes.size >= 120) break
+            }
+            if (textNodes.size >= 120) break
         }
-        return result
+
+        val finalImages = if (recommendCutoffTop != null) {
+            imageNodes.filter { it.bottom <= recommendCutoffTop + 16 }
+        } else {
+            imageNodes
+        }
+        return textNodes to finalImages
+    }
+
+    private fun isLikelyThumbnailBounds(bounds: ScreenBounds): Boolean {
+        if (!bounds.isValid()) return false
+        if (bounds.width !in 72..520 || bounds.height !in 72..520) return false
+        val ratio = bounds.width.toFloat() / bounds.height.toFloat()
+        return ratio in 0.65f..1.55f
     }
 
     private fun extractAmountFen(text: String): Long? {
@@ -498,37 +629,132 @@ class CheckoutCaptureEngine(
         else -> null
     }
 
-    private fun extractOrderItems(lines: List<String>): List<OrderItem> {
-        val candidates = mutableListOf<OrderItem>()
-        for (i in lines.indices) {
-            val line = lines[i]
+    private fun extractOrderItems(
+        textNodes: List<NormalizedTextNode>,
+        imageNodes: List<ScreenBounds>,
+    ): ExtractedItemsResult {
+        data class ScoredCandidate(
+            val index: Int,
+            val item: OrderItem,
+            val score: Int,
+            val hasIndependentAnchor: Boolean,
+            val matchedImageBounds: ScreenBounds?,
+        )
+
+        val hasScreenStructure = textNodes.any {
+            CURRENCY_PRICE_PATTERN.containsMatchIn(it.text) ||
+                YUAN_UNIT_PRICE_PATTERN.containsMatchIn(it.text) ||
+                QUANTITY_PATTERN.containsMatchIn(it.text) ||
+                isLikelyVariantLine(it.text)
+        } || imageNodes.isNotEmpty()
+
+        val candidates = mutableListOf<ScoredCandidate>()
+        for (i in textNodes.indices) {
+            val node = textNodes[i]
+            val line = node.text
             if (!isLikelyProductTitle(line)) continue
 
             var variant: String? = null
             var quantity = 1
-            for (lookAhead in (i + 1)..minOf(lines.lastIndex, i + 4)) {
-                val next = lines[lookAhead]
-                if (quantity == 1) {
-                    QUANTITY_PATTERN.find(next)?.let { m ->
-                        val parsed = (1..3).firstNotNullOfOrNull { idx ->
-                            m.groupValues.getOrNull(idx)?.toIntOrNull()
+            var hasPriceNear = false
+            var hasQuantityNear = false
+            var hasVariantNear = false
+
+            for (lookAhead in (i + 1)..minOf(textNodes.lastIndex, i + 5)) {
+                val next = textNodes[lookAhead].text
+                if (!hasPriceNear && (CURRENCY_PRICE_PATTERN.containsMatchIn(next) || YUAN_UNIT_PRICE_PATTERN.containsMatchIn(next))) {
+                    hasPriceNear = true
+                }
+                if (lookAhead <= i + 4) {
+                    if (quantity == 1) {
+                        QUANTITY_PATTERN.find(next)?.let { m ->
+                            val parsed = (1..3).firstNotNullOfOrNull { idx ->
+                                m.groupValues.getOrNull(idx)?.toIntOrNull()
+                            }
+                            if (parsed != null && parsed in 1..999) {
+                                quantity = parsed
+                                hasQuantityNear = true
+                            }
                         }
-                        if (parsed != null && parsed in 1..999) quantity = parsed
+                    } else if (QUANTITY_PATTERN.containsMatchIn(next)) {
+                        hasQuantityNear = true
+                    }
+                    if (variant == null && isLikelyVariantLine(next)) {
+                        variant = next
+                            .removePrefix("规格：").removePrefix("规格:")
+                            .removePrefix("颜色分类：").removePrefix("颜色分类:")
+                            .removePrefix("已选：").removePrefix("已选:")
+                            .trim()
+                            .takeIf { it.isNotEmpty() }
+                        if (variant != null) hasVariantNear = true
                     }
                 }
-                if (variant == null && isLikelyVariantLine(next)) {
-                    variant = next
-                        .removePrefix("规格：").removePrefix("规格:")
-                        .removePrefix("颜色分类：").removePrefix("颜色分类:")
-                        .removePrefix("已选：").removePrefix("已选:")
-                        .trim()
-                        .takeIf { it.isNotEmpty() }
-                }
             }
-            candidates.add(OrderItem(title = line.take(64), variant = variant, quantity = quantity))
-            if (candidates.size >= 5) break
+
+            val matchedImage = findBestProductImageBounds(node.bounds, imageNodes)
+            var score = 0
+            if (hasPriceNear) score += 35
+            if (hasQuantityNear) score += 25
+            if (hasVariantNear) score += 25
+            if (matchedImage != null) score += 30
+            if (line.length in 8..55) score += 10
+            if (COLLOQUIAL_MARKETING_PATTERN.containsMatchIn(line)) score -= 40
+
+            if (hasScreenStructure && score < 20) continue
+            if (!hasScreenStructure && score < 0) continue
+
+            candidates.add(
+                ScoredCandidate(
+                    index = i,
+                    item = OrderItem(title = line.take(64), variant = variant, quantity = quantity),
+                    score = score,
+                    hasIndependentAnchor = hasPriceNear || hasQuantityNear,
+                    matchedImageBounds = matchedImage,
+                ),
+            )
         }
-        return candidates.distinctBy { it.title }
+
+        if (candidates.isEmpty()) {
+            return ExtractedItemsResult(emptyList(), null, 0)
+        }
+
+        val best = candidates.maxByOrNull { it.score }!!
+        val selected = mutableListOf(best)
+
+        // 仅当页面存在多组“独立价格/数量锚点”的强商品候选时，才收入多条商品，防止把同区块多句文案误拆成多件商品
+        val strongMulti = candidates
+            .filter { it.score >= 30 && it.hasIndependentAnchor }
+            .distinctBy { it.item.title }
+        if (strongMulti.size > 1) {
+            selected.clear()
+            var lastAcceptedIndex = -10
+            for (cand in strongMulti) {
+                if (cand.index - lastAcceptedIndex >= 3) {
+                    selected.add(cand)
+                    lastAcceptedIndex = cand.index
+                }
+                if (selected.size >= 5) break
+            }
+        }
+
+        val finalItems = selected.map { it.item }.distinctBy { it.title }
+        val primaryBounds = selected.firstOrNull { it.matchedImageBounds != null }?.matchedImageBounds
+        val confidence = best.score.coerceIn(40, 100)
+        return ExtractedItemsResult(finalItems, primaryBounds, confidence)
+    }
+
+    private fun findBestProductImageBounds(
+        titleBounds: ScreenBounds?,
+        imageNodes: List<ScreenBounds>,
+    ): ScreenBounds? {
+        if (titleBounds == null || !titleBounds.isValid() || imageNodes.isEmpty()) return null
+        return imageNodes
+            .filter { img ->
+                val toLeft = img.right <= titleBounds.left + 40 || img.left < titleBounds.left
+                val verticalDist = abs(img.centerY - titleBounds.centerY)
+                toLeft && verticalDist <= maxOf(img.height, titleBounds.height) + 80
+            }
+            .minByOrNull { abs(it.centerY - titleBounds.centerY) }
     }
 
     private fun isLikelyProductTitle(line: String): Boolean {
@@ -537,9 +763,12 @@ class CheckoutCaptureEngine(
         if (PHONE_PATTERN.containsMatchIn(line)) return false
         if (PURE_PRICE_LINE.matches(line) || PURE_QUANTITY_LINE.matches(line)) return false
         if (line.startsWith("¥") || line.startsWith("￥")) return false
+        if (LEADING_PUNCTUATION_PATTERN.containsMatchIn(line)) return false
+        if (line.contains("#")) return false
         if (TITLE_NOISE_PREFIXES.any { line.startsWith(it) }) return false
         if (TITLE_NOISE_SUFFIXES.any { line.endsWith(it) }) return false
         if (TITLE_NOISE_KEYWORDS.any { line.contains(it) }) return false
+        if (TITLE_NOISE_PATTERNS.any { it.containsMatchIn(line) }) return false
         if (isLikelyAddressLine(line) || isLikelyVariantLine(line)) return false
         return true
     }
@@ -629,6 +858,13 @@ class CheckoutCaptureEngine(
         private val PAYMENT_NOTIFY_NEGATIVE = listOf(
             "验证码", "退款", "失败", "撤销", "红包", "转账",
         )
+        private val DETAIL_ANCHOR_KEYWORDS = listOf(
+            "订单详情", "订单编号", "订单号", "实付款", "实付金额", "应付", "商品总价",
+            "下单时间", "成交时间", "付款时间", "物流", "收货地址", "配送",
+        )
+        private val RECOMMENDATION_SECTION_MARKERS = listOf(
+            "猜你喜欢", "为你推荐", "相似推荐", "大家都在买", "看了又看", "精选推荐", "更多好物", "发现好物",
+        )
 
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val CJK_PATTERN = Regex("[\\u4e00-\\u9fff]")
@@ -647,20 +883,33 @@ class CheckoutCaptureEngine(
         private val ADDRESS_TOKENS = listOf("省", "市", "区", "县", "街道", "路", "镇", "号", "栋", "单元", "室")
         private val BRACKET_GOODS_PATTERN = Regex("[「【\\[《]([^」】\\]》]{2,40})[」】\\]》]")
         private val QUOTED_GOODS_PATTERN = Regex("(?:购买的|您购买的|商品)\\s*[:：]?\\s*[「【\"']?([^，。,！!\\n]{2,36})")
+        private val LEADING_PUNCTUATION_PATTERN = Regex("^[,，、·.。!！?？:：;；~～\\-—]+")
+        private val COLLOQUIAL_MARKETING_PATTERN = Regex("(?:哦|呀|呢|啦|吧|！)$|^[\\s\\S]*[，,][\\s\\S]*(?:一起|赶紧|快来|必赔|包赔)")
 
         private val TITLE_NOISE_PREFIXES = listOf(
             "确认订单", "提交订单", "订单编号", "订单号", "订单状态", "实付款", "合计", "应付",
             "共", "配送", "运费", "优惠", "支付方式", "微信支付", "支付宝", "收货人", "收货地址",
-            "买家留言", "订单备注", "发票", "客服", "联系卖家", "店铺",
+            "买家留言", "订单备注", "发票", "客服", "联系卖家", "店铺", "发起了拼单", "去拼单", "发起拼单",
         )
         private val TITLE_NOISE_SUFFIXES = listOf("旗舰店", "专卖店", "自营店", "官方店", "小店")
         private val TITLE_NOISE_KEYWORDS = listOf(
             "立即支付", "去支付", "提交订单", "确认订单", "免密支付", "极速支付", "支付成功", "付款成功",
-            "拼单成功", "运费险", "优惠券", "立减", "满减", "包邮", "7天无理由", "极速退款",
+            "拼单成功", "发起了拼单", "等你一起拼", "一起拼", "去拼单", "发起拼单", "邀请好友",
+            "万人评价", "人评价", "好评率", "回头客", "复购", "下单最快", "最快明天达", "最快明日达",
+            "未送达必赔", "晚发必赔", "坏果包赔", "天内热销", "已拼", "全网低价", "百亿补贴",
+            "先享后付", "退货包运费", "退换无忧", "假一赔", "正品险", "官方正品", "顺丰包邮",
+            "极速发货", "小时内发货", "店铺评分", "物流服务", "服务态度", "商品描述",
+            "运费险", "优惠券", "立减", "满减", "包邮", "7天无理由", "极速退款",
             "先用后付", "支付宝", "微信支付", "京东支付", "多多支付", "抖音支付", "花呗", "白条",
             "查看订单", "返回首页", "再来一单", "修改地址", "默认地址", "公司", "家", "学校",
             "平台优惠", "商品总价", "实付金额", "付款方式", "创建时间", "付款时间", "成交时间",
             "店铺优惠", "订单详情", "申请售后", "查看物流", "延长收货",
+        )
+        private val TITLE_NOISE_PATTERNS = listOf(
+            Regex("^\\d+(?:\\.\\d+)?万?人.*"),
+            Regex("^\\d+(?:小时|天|分钟)内.*"),
+            Regex(".*(?:必赔|包赔|明天达|明日达|次日达|热销\\d+|已售\\d+|月销\\d+).*"),
+            Regex(".*还差\\d+人成团.*"),
         )
 
         @Volatile

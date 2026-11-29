@@ -76,7 +76,6 @@ object ExpressTrackingClient {
         }
 
         val stateCode = root["state"]?.toString().orEmpty()
-        val suggestedStatus = mapExpressState(stateCode)
         val data = root["data"] as? List<Any?> ?: emptyList()
         val events = data.mapNotNull { item ->
             val obj = item as? Map<String, Any?> ?: return@mapNotNull null
@@ -88,6 +87,15 @@ object ExpressTrackingClient {
             ShipmentEvent(description = desc, location = area, occurredAt = occurredAt)
         }.sortedByDescending(ShipmentEvent::occurredAt)
 
+        val rawStatus = mapExpressState(stateCode)
+        val latestDesc = events.firstOrNull()?.description.orEmpty()
+        val suggestedStatus = if (rawStatus == OrderStatus.DELIVERED && ParcelMessageParser.isProxyPickupDelivered(latestDesc)) {
+            OrderStatus.SHIPPING
+        } else {
+            rawStatus
+        }
+        val pickupInfo = ParcelMessageParser.extractPickupInfo(events, isDelivered = suggestedStatus == OrderStatus.DELIVERED)
+
         return ExpressQueryResult(
             success = true,
             shipment = Shipment(
@@ -95,6 +103,8 @@ object ExpressTrackingClient {
                 trackingNo = trackingNo,
                 state = suggestedStatus.label,
                 events = events,
+                pickupCode = pickupInfo.pickupCode,
+                pickupStation = pickupInfo.pickupStation,
             ),
             suggestedStatus = suggestedStatus,
         )
@@ -115,7 +125,6 @@ object ExpressTrackingClient {
         }
 
         val stateCode = root["State"]?.toString().orEmpty()
-        val suggestedStatus = mapExpressState(stateCode)
         val traces = root["Traces"] as? List<Any?> ?: emptyList()
         val events = traces.mapNotNull { item ->
             val obj = item as? Map<String, Any?> ?: return@mapNotNull null
@@ -126,6 +135,15 @@ object ExpressTrackingClient {
             ShipmentEvent(description = desc, location = location, occurredAt = occurredAt)
         }.sortedByDescending(ShipmentEvent::occurredAt)
 
+        val rawStatus = mapExpressState(stateCode)
+        val latestDesc = events.firstOrNull()?.description.orEmpty()
+        val suggestedStatus = if (rawStatus == OrderStatus.DELIVERED && ParcelMessageParser.isProxyPickupDelivered(latestDesc)) {
+            OrderStatus.SHIPPING
+        } else {
+            rawStatus
+        }
+        val pickupInfo = ParcelMessageParser.extractPickupInfo(events, isDelivered = suggestedStatus == OrderStatus.DELIVERED)
+
         return ExpressQueryResult(
             success = true,
             shipment = Shipment(
@@ -133,6 +151,8 @@ object ExpressTrackingClient {
                 trackingNo = trackingNo,
                 state = suggestedStatus.label,
                 events = events,
+                pickupCode = pickupInfo.pickupCode,
+                pickupStation = pickupInfo.pickupStation,
             ),
             suggestedStatus = suggestedStatus,
         )

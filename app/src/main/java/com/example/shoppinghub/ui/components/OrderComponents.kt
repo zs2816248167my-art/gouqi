@@ -4,8 +4,15 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -14,6 +21,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,16 +29,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LocalShipping
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -40,8 +42,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -50,7 +53,9 @@ import com.example.shoppinghub.data.model.Order
 import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.model.toYuan
-import com.example.shoppinghub.ui.theme.AppColors
+import com.example.shoppinghub.ui.theme.LinearHaptics
+import com.example.shoppinghub.ui.theme.LinearTheme
+import com.example.shoppinghub.ui.theme.LinearTokens
 import com.example.shoppinghub.ui.theme.TabularNumberStyle
 import com.example.shoppinghub.ui.theme.platformColor
 import com.example.shoppinghub.ui.theme.statusColor
@@ -77,15 +82,16 @@ fun SectionTitle(
     trailing: String,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LinearTheme.colors
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
             title,
-            color = AppColors.Ink,
-            fontWeight = FontWeight.Bold,
-            fontSize = 17.sp,
+            color = colors.ink,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 16.sp,
             modifier = Modifier.weight(1f),
         )
-        Text(trailing, color = AppColors.MutedInk, fontSize = 12.sp, style = TabularNumberStyle)
+        Text(trailing, color = colors.mutedInk, fontSize = 12.sp, style = TabularNumberStyle)
     }
 }
 
@@ -94,32 +100,25 @@ fun PlatformFilterRow(
     selectedPlatform: ShoppingPlatform?,
     onSelected: (ShoppingPlatform?) -> Unit,
 ) {
+    val colors = LinearTheme.colors
     Row(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        FilterChip(
+        LinearFilterPill(
+            label = "全部平台",
             selected = selectedPlatform == null,
+            accentColor = colors.accentBright,
             onClick = { onSelected(null) },
-            label = { Text("全部平台", fontSize = 12.sp) },
-            colors = FilterChipDefaults.filterChipColors(
-                selectedContainerColor = AppColors.Blue.copy(alpha = 0.12f),
-                selectedLabelColor = AppColors.Blue,
-            ),
         )
         ShoppingPlatform.entries.forEach { platform ->
-            val accent = platformColor(platform)
-            FilterChip(
+            val accent = platformColor(platform, colors.isDark)
+            LinearFilterPill(
+                label = platform.label,
                 selected = selectedPlatform == platform,
+                accentColor = accent,
+                leadingDotColor = accent,
                 onClick = { onSelected(if (selectedPlatform == platform) null else platform) },
-                leadingIcon = {
-                    Box(Modifier.size(7.dp).clip(CircleShape).background(accent))
-                },
-                label = { Text(platform.label, fontSize = 12.sp) },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = accent.copy(alpha = 0.12f),
-                    selectedLabelColor = AppColors.Ink,
-                ),
             )
         }
     }
@@ -130,29 +129,27 @@ fun StatusFilterRow(
     selectedStatus: OrderStatus?,
     onSelected: (OrderStatus?) -> Unit,
 ) {
+    val colors = LinearTheme.colors
     Row(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        FilterChip(
+        LinearFilterPill(
+            label = "全部状态",
             selected = selectedStatus == null,
+            accentColor = colors.accentBright,
             onClick = { onSelected(null) },
-            label = { Text("全部状态", fontSize = 12.sp) },
-            colors = FilterChipDefaults.filterChipColors(
-                selectedContainerColor = AppColors.Blue.copy(alpha = 0.12f),
-                selectedLabelColor = AppColors.Blue,
-            ),
         )
         OrderStatus.entries.forEach { status ->
-            val accent = statusColor(status)
-            FilterChip(
+            val accent = statusColor(status, colors)
+            LinearFilterPill(
+                label = status.label,
                 selected = selectedStatus == status,
+                accentColor = accent,
+                leadingContent = {
+                    LinearStatusIcon(status = status, color = accent, size = 12.dp)
+                },
                 onClick = { onSelected(if (selectedStatus == status) null else status) },
-                label = { Text(status.label, fontSize = 12.sp) },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = accent.copy(alpha = 0.12f),
-                    selectedLabelColor = accent,
-                ),
             )
         }
     }
@@ -165,47 +162,56 @@ fun OrderCard(
     onCopied: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val accent = platformColor(order.platform)
+    val colors = LinearTheme.colors
+    val view = LocalView.current
+    val accent = platformColor(order.platform, colors.isDark)
     val context = LocalContext.current
     var expanded by remember(order.id) { mutableStateOf(false) }
     val createdText = remember(order.createdAt) {
         order.createdAt.atZone(ZoneId.systemDefault()).format(CompactDateFormatter)
     }
     val firstItem = order.items.firstOrNull()
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = LinearTokens.SpringBouncy,
+        label = "expandArrow",
+    )
 
-    Surface(
-        modifier = modifier.fillMaxWidth().clickable { onClick(order) },
-        color = AppColors.CardWhite,
-        border = BorderStroke(1.dp, AppColors.CardBorder),
-        shape = RoundedCornerShape(16.dp),
+    LinearCard(
+        modifier = modifier,
+        shape = RoundedCornerShape(LinearTokens.CardRadius),
+        accentBorder = if (expanded) colors.accentBright.copy(alpha = 0.55f) else null,
+        onClick = { onClick(order) },
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     Modifier
                         .size(22.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(accent.copy(alpha = 0.14f)),
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(accent.copy(alpha = if (colors.isDark) 0.18f else 0.14f))
+                        .border(1.dp, accent.copy(alpha = 0.25f), RoundedCornerShape(7.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(order.platform.label.take(1), color = accent, fontWeight = FontWeight.Bold, fontSize = 11.sp)
                 }
                 Spacer(Modifier.width(7.dp))
-                Text(order.platform.label, color = AppColors.Ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Text(order.platform.label, color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 Spacer(Modifier.width(6.dp))
-                Text(createdText, color = AppColors.MutedInk, fontSize = 11.sp, style = TabularNumberStyle)
+                Text(createdText, color = colors.mutedInk, fontSize = 11.sp, style = TabularNumberStyle)
                 order.shipment?.pickupCode?.takeIf { !order.status.isTerminal }?.let { code ->
                     Spacer(Modifier.width(6.dp))
                     Text(
                         "取件 $code",
-                        color = AppColors.Amber,
+                        color = colors.amber,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
                         style = TabularNumberStyle,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(AppColors.Amber.copy(alpha = 0.14f))
-                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                            .clip(CircleShape)
+                            .background(colors.amber.copy(alpha = 0.14f))
+                            .border(1.dp, colors.amber.copy(alpha = 0.26f), CircleShape)
+                            .padding(horizontal = 6.dp, vertical = 1.5.dp),
                     )
                 }
                 Spacer(Modifier.weight(1f))
@@ -217,14 +223,14 @@ fun OrderCard(
                     imageUrl = firstItem?.imageUrl,
                     title = order.title,
                     platform = order.platform,
-                    size = 68.dp,
+                    size = 66.dp,
                     quantity = firstItem?.quantity ?: 1,
                 )
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         order.title,
-                        color = AppColors.Ink,
+                        color = colors.ink,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 14.sp,
                         lineHeight = 19.sp,
@@ -237,17 +243,17 @@ fun OrderCard(
                     } ?: "默认规格"
                     Text(
                         specText,
-                        color = AppColors.MutedInk,
+                        color = colors.mutedInk,
                         fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Row(verticalAlignment = Alignment.Bottom) {
-                        Text("¥", color = AppColors.Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.width(1.dp))
+                        Text("¥", color = colors.mutedInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.width(2.dp))
                         Text(
                             order.totalAmountFen.toYuan(),
-                            color = AppColors.Ink,
+                            color = colors.ink,
                             fontWeight = FontWeight.Bold,
                             fontSize = 17.sp,
                             style = TabularNumberStyle,
@@ -276,21 +282,22 @@ fun OrderCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(AppColors.LogisticsTint)
+                    .clip(RoundedCornerShape(LinearTokens.InnerRadius))
+                    .background(colors.surfaceSubtle)
+                    .border(1.dp, colors.border, RoundedCornerShape(LinearTokens.InnerRadius))
                     .padding(horizontal = 10.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
                     imageVector = Icons.Filled.LocalShipping,
                     contentDescription = null,
-                    tint = statusColor(order.status),
+                    tint = statusColor(order.status, colors),
                     modifier = Modifier.size(14.dp),
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
                     receiptSummary,
-                    color = AppColors.SecondaryInk,
+                    color = colors.secondaryInk,
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -299,32 +306,47 @@ fun OrderCard(
                 Spacer(Modifier.width(8.dp))
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { expanded = !expanded }
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .clip(CircleShape)
+                        .background(colors.accent.copy(alpha = 0.12f))
+                        .clickable {
+                            LinearHaptics.tick(view)
+                            expanded = !expanded
+                        }
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         if (expanded) "收起" else "单号/地址",
-                        color = AppColors.Blue,
+                        color = colors.accentBright,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                     )
                     Icon(
-                        imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                        imageVector = Icons.Filled.KeyboardArrowDown,
                         contentDescription = null,
-                        tint = AppColors.Blue,
-                        modifier = Modifier.size(15.dp),
+                        tint = colors.accentBright,
+                        modifier = Modifier
+                            .size(15.dp)
+                            .graphicsLayer { rotationZ = arrowRotation },
                     )
                 }
             }
 
-            AnimatedVisibility(visible = expanded) {
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(
+                    animationSpec = spring(dampingRatio = 0.78f, stiffness = 460f),
+                ) + fadeIn(tween(180)),
+                exit = shrinkVertically(
+                    animationSpec = spring(dampingRatio = 0.85f, stiffness = 500f),
+                ) + fadeOut(tween(140)),
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(AppColors.LogisticsTint)
+                        .clip(RoundedCornerShape(LinearTokens.InnerRadius))
+                        .background(colors.surfaceSubtle)
+                        .border(1.dp, colors.border, RoundedCornerShape(LinearTokens.InnerRadius))
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -369,7 +391,7 @@ fun OrderCard(
                             }
                         },
                     )
-                    HorizontalDivider(color = AppColors.CardBorder)
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(colors.divider))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -377,11 +399,12 @@ fun OrderCard(
                     ) {
                         Text(
                             "复制全部信息",
-                            color = AppColors.MutedInk,
+                            color = colors.mutedInk,
                             fontSize = 12.sp,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(CircleShape)
                                 .clickable {
+                                    LinearHaptics.confirm(view)
                                     val summary = buildList {
                                         add("平台：${order.platform.label}")
                                         add("商品：${order.title}")
@@ -394,17 +417,20 @@ fun OrderCard(
                                     context.copyPlainText(summary)
                                     onCopied("已复制全部订单信息")
                                 }
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
                         )
                         Text(
                             "完整详情与物流轨迹 ›",
-                            color = AppColors.Blue,
+                            color = colors.accentBright,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable { onClick(order) }
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                .clip(CircleShape)
+                                .clickable {
+                                    LinearHaptics.tick(view)
+                                    onClick(order)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
                         )
                     }
                 }
@@ -420,59 +446,52 @@ fun CopyableFieldRow(
     copyEnabled: Boolean = true,
     onCopy: () -> Unit,
 ) {
+    val colors = LinearTheme.colors
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             label,
-            color = AppColors.MutedInk,
+            color = colors.mutedInk,
             fontSize = 12.sp,
             modifier = Modifier.width(62.dp),
         )
         Text(
             value,
-            color = if (copyEnabled) AppColors.Ink else AppColors.MutedInk,
+            color = if (copyEnabled) colors.ink else colors.subtleInk,
             fontSize = 12.sp,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).padding(end = 8.dp),
         )
         if (copyEnabled) {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(AppColors.Blue.copy(alpha = 0.1f))
-                    .clickable(onClick = onCopy)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.ContentCopy,
-                    contentDescription = "复制$label",
-                    tint = AppColors.Blue,
-                    modifier = Modifier.size(12.dp),
-                )
-                Spacer(Modifier.width(4.dp))
-                Text("复制", color = AppColors.Blue, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-            }
+            CopyActionButton(onCopy = onCopy)
         }
     }
 }
 
 @Composable
 fun StatusBadge(status: OrderStatus) {
-    val color = statusColor(status)
-    Text(
-        status.label,
-        color = color,
-        fontSize = 11.sp,
-        fontWeight = FontWeight.SemiBold,
+    val colors = LinearTheme.colors
+    val color = statusColor(status, colors)
+    Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(color.copy(alpha = 0.12f))
-            .padding(horizontal = 8.dp, vertical = 3.dp),
-    )
+            .clip(CircleShape)
+            .background(color.copy(alpha = if (colors.isDark) 0.14f else 0.11f))
+            .border(1.dp, color.copy(alpha = 0.28f), CircleShape)
+            .padding(horizontal = 8.dp, vertical = 3.5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        LinearStatusIcon(status = status, color = color, size = 11.dp)
+        Text(
+            status.label,
+            color = color,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
 }
 
 @Composable
@@ -481,19 +500,29 @@ fun EmptyOrders(
     title: String = "还没有符合条件的订单",
     subtitle: String = "导入订单文件、登录同步或识别快递短信后，这里会显示订单和物流进度",
 ) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        color = AppColors.CardWhite,
-        border = BorderStroke(1.dp, AppColors.CardBorder),
-        shape = RoundedCornerShape(16.dp),
+    val colors = LinearTheme.colors
+    LinearCard(
+        shape = RoundedCornerShape(LinearTokens.CardRadius),
+        glowColor = colors.accent,
     ) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 36.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 34.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(title, color = AppColors.Ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-            Text(subtitle, color = AppColors.MutedInk, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
-            OutlinedButton(onClick = onImport, modifier = Modifier.padding(top = 14.dp)) { Text("导入订单 CSV") }
+            AppleIconBadge(
+                icon = Icons.Filled.Inbox,
+                tint = colors.accentBright,
+                size = 46.dp,
+                iconSize = 22.dp,
+                cornerRadius = 14.dp,
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(title, color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Text(subtitle, color = colors.mutedInk, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+            Spacer(Modifier.height(14.dp))
+            LinearGhostButton(onClick = onImport) {
+                Text("导入订单 CSV", color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            }
         }
     }
 }

@@ -27,11 +27,14 @@ import java.time.LocalDate
 
 data class OrderDetailPatch(
     val orderNumber: String,
+    val title: String? = null,
     val shippingAddress: String? = null,
     val carrier: String? = null,
     val trackingNo: String? = null,
     val variant: String? = null,
     val imageUrl: String? = null,
+    val pickupCode: String? = null,
+    val pickupStation: String? = null,
 )
 
 class LocalOrderRepository internal constructor(
@@ -136,8 +139,13 @@ class LocalOrderRepository internal constructor(
                         val prevItem = mergedPrev.items.getOrNull(idx)
                         val existingImg = prevItem?.imageUrl
                         val existingVariant = prevItem?.variant
+                        val preferredImg = when {
+                            item.imageUrl?.startsWith("https://", ignoreCase = true) == true -> item.imageUrl
+                            item.imageUrl.isNullOrBlank() && !existingImg.isNullOrBlank() -> existingImg
+                            else -> item.imageUrl ?: existingImg
+                        }
                         item.copy(
-                            imageUrl = if (item.imageUrl.isNullOrBlank() && !existingImg.isNullOrBlank()) existingImg else item.imageUrl,
+                            imageUrl = preferredImg,
                             variant = if (item.variant.isNullOrBlank() && !existingVariant.isNullOrBlank()) existingVariant else item.variant,
                         )
                     }
@@ -333,18 +341,43 @@ class LocalOrderRepository internal constructor(
         }
         val mergedShipment = mergeShipment(baseOrder?.shipment, incomingShipment)
 
+        val isBaseAuthoritative = baseOrder != null &&
+            !baseOrder.id.contains("-AUTO-") &&
+            !baseOrder.id.contains("-TRACK-") &&
+            !baseOrder.id.contains("-PICKUP-") &&
+            !baseOrder.title.endsWith("新购商品") &&
+            !baseOrder.title.startsWith("${captured.platform.label}订单 ") &&
+            !baseOrder.title.endsWith("包裹") &&
+            !baseOrder.title.contains("包裹（") &&
+            (baseOrder.items.any { !it.imageUrl.isNullOrBlank() || !it.variant.isNullOrBlank() } || baseOrder.totalAmountFen > 0L)
+
         val mergedItems = if (baseOrder != null) {
             val incomingHasFallbackTitle = captured.title.endsWith("新购商品") || captured.title.startsWith("${captured.platform.label}订单 ")
-            val sourceItems = if (incomingHasFallbackTitle && baseOrder.items.isNotEmpty() && !baseOrder.title.endsWith("新购商品")) {
+            val sourceItems = if (isBaseAuthoritative || (incomingHasFallbackTitle && baseOrder.items.isNotEmpty() && !baseOrder.title.endsWith("新购商品"))) {
                 baseOrder.items
             } else {
                 captured.items
             }
             sourceItems.mapIndexed { idx, item ->
                 val prev = baseOrder.items.getOrNull(idx)
+                val incomingItem = captured.items.getOrNull(idx)
+                val bestVariant = if (isBaseAuthoritative) {
+                    item.variant?.takeIf { it.isNotBlank() } ?: incomingItem?.variant?.takeIf { it.isNotBlank() }
+                } else {
+                    item.variant?.takeIf { it.isNotBlank() } ?: prev?.variant
+                }
+                val bestImage = if (isBaseAuthoritative) {
+                    item.imageUrl?.takeIf { it.isNotBlank() } ?: incomingItem?.imageUrl?.takeIf { it.isNotBlank() }
+                } else {
+                    when {
+                        item.imageUrl?.startsWith("https://", ignoreCase = true) == true -> item.imageUrl
+                        prev?.imageUrl?.startsWith("https://", ignoreCase = true) == true -> prev.imageUrl
+                        else -> item.imageUrl?.takeIf { it.isNotBlank() } ?: prev?.imageUrl
+                    }
+                }
                 item.copy(
-                    variant = item.variant?.takeIf { it.isNotBlank() } ?: prev?.variant,
-                    imageUrl = item.imageUrl?.takeIf { it.isNotBlank() } ?: prev?.imageUrl,
+                    variant = bestVariant,
+                    imageUrl = bestImage,
                 )
             }
         } else {
@@ -352,6 +385,7 @@ class LocalOrderRepository internal constructor(
         }
 
         val resolvedTitle = when {
+            isBaseAuthoritative -> baseOrder!!.title
             baseOrder != null &&
                 !baseOrder.title.endsWith("新购商品") &&
                 (captured.title.endsWith("新购商品") || captured.title.startsWith("${captured.platform.label}订单 ")) -> baseOrder.title
@@ -519,7 +553,7 @@ class LocalOrderRepository internal constructor(
             .toList()
     }
 
-    /** 合并详情页补抓到的缺失字段（仅补齐空缺，不覆盖已有有效数据） */
+    /** 合并详情页补抓到的缺失字段（仅补齐空缺，不覆盖已有有效数据；支持本地截屏图升级为网页图） */
     fun applyDetailPatches(platform: ShoppingPlatform, patches: List<OrderDetailPatch>): Int = synchronized(lock) {
         ensureLoadedLocked()
         if (patches.isEmpty()) return@synchronized 0
@@ -530,6 +564,13 @@ class LocalOrderRepository internal constructor(
             val number = existing.displayOrderNumber()
             val patch = patchMap[number] ?: return@map existing
 
+            val isPlaceholderTitle = existing.title.endsWith("新购商品") ||
+                existing.title.startsWith("${platform.label}订单 ") ||
+                existing.title.endsWith("包裹") ||
+                existing.title.contains("包裹（")
+            val patchTitle = patch.title?.trim()?.takeIf { it.length >= 2 }?.take(100)
+            val newTitle = if (isPlaceholderTitle && patchTitle != null) patchTitle else existing.title
+
             val newAddress = if (existing.shippingAddress.isNullOrBlank() && !patch.shippingAddress.isNullOrBlank()) {
                 patch.shippingAddress.trim().take(120)
             } else {
@@ -538,18 +579,41 @@ class LocalOrderRepository internal constructor(
 
             val patchCarrier = patch.carrier?.trim()?.takeIf { it.isNotBlank() && it != PLACEHOLDER_CARRIER }
             val patchTracking = patch.trackingNo?.trim()?.takeIf { it.isNotBlank() }
+            val patchPickupCode = patch.pickupCode?.trim()?.takeIf { it.isNotBlank() }
+            val patchPickupStation = patch.pickupStation?.trim()?.takeIf { it.isNotBlank() }?.take(80)
             val currentShipment = existing.shipment
             val newShipment = when {
-                currentShipment == null && (patchCarrier != null || patchTracking != null) -> Shipment(
+                currentShipment == null && (
+                    patchCarrier != null || patchTracking != null ||
+                        patchPickupCode != null || patchPickupStation != null
+                    ) -> Shipment(
                     company = patchCarrier ?: PLACEHOLDER_CARRIER,
                     trackingNo = patchTracking.orEmpty(),
                     state = existing.status.label,
+                    pickupCode = if (existing.status == OrderStatus.DELIVERED) null else patchPickupCode,
+                    pickupStation = patchPickupStation,
                 )
                 currentShipment != null -> {
                     val resolvedCarrier = currentShipment.displayCarrier ?: patchCarrier ?: currentShipment.company
                     val resolvedTracking = currentShipment.trackingNo.ifBlank { patchTracking.orEmpty() }
-                    if (resolvedCarrier != currentShipment.company || resolvedTracking != currentShipment.trackingNo) {
-                        currentShipment.copy(company = resolvedCarrier, trackingNo = resolvedTracking)
+                    val resolvedPickupCode = when {
+                        existing.status == OrderStatus.DELIVERED -> currentShipment.pickupCode
+                        !currentShipment.pickupCode.isNullOrBlank() -> currentShipment.pickupCode
+                        else -> patchPickupCode
+                    }
+                    val resolvedStation = selectMoreSpecificStation(currentShipment.pickupStation, patchPickupStation)
+                    if (
+                        resolvedCarrier != currentShipment.company ||
+                        resolvedTracking != currentShipment.trackingNo ||
+                        resolvedPickupCode != currentShipment.pickupCode ||
+                        resolvedStation != currentShipment.pickupStation
+                    ) {
+                        currentShipment.copy(
+                            company = resolvedCarrier,
+                            trackingNo = resolvedTracking,
+                            pickupCode = resolvedPickupCode,
+                            pickupStation = resolvedStation,
+                        )
                     } else {
                         currentShipment
                     }
@@ -558,23 +622,33 @@ class LocalOrderRepository internal constructor(
             }
 
             val patchVariant = patch.variant?.trim()?.takeIf { it.isNotBlank() }?.take(60)
-            val patchImage = patch.imageUrl?.trim()?.takeIf {
-                it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+            val patchImage = patch.imageUrl?.trim()?.let { raw ->
+                when {
+                    raw.startsWith("https://", ignoreCase = true) -> raw
+                    raw.startsWith("http://", ignoreCase = true) -> "https://${raw.substring(7)}"
+                    else -> null
+                }
             }
-            val newItems = if (existing.items.isNotEmpty() && (patchVariant != null || patchImage != null)) {
+            val newItems = if (existing.items.isNotEmpty() && (patchVariant != null || patchImage != null || newTitle != existing.title)) {
                 val first = existing.items.first()
+                val canReplaceImage = patchImage != null &&
+                    (first.imageUrl.isNullOrBlank() || first.imageUrl.startsWith("file://", ignoreCase = true))
                 val updatedFirst = first.copy(
+                    title = if (isPlaceholderTitle && patchTitle != null) patchTitle else first.title,
                     variant = if (first.variant.isNullOrBlank() && patchVariant != null) patchVariant else first.variant,
-                    imageUrl = if (first.imageUrl.isNullOrBlank() && patchImage != null) patchImage else first.imageUrl,
+                    imageUrl = if (canReplaceImage) patchImage else first.imageUrl,
                 )
                 if (updatedFirst != first) listOf(updatedFirst) + existing.items.drop(1) else existing.items
             } else {
                 existing.items
             }
 
-            if (newAddress != existing.shippingAddress || newShipment != existing.shipment || newItems != existing.items) {
+            if (newTitle != existing.title || newAddress != existing.shippingAddress ||
+                newShipment != existing.shipment || newItems != existing.items
+            ) {
                 changedCount++
                 existing.copy(
+                    title = newTitle,
                     shippingAddress = newAddress,
                     shipment = newShipment,
                     items = newItems,
@@ -588,6 +662,25 @@ class LocalOrderRepository internal constructor(
             saveOrders(updated)
         }
         changedCount
+    }
+
+    /** 仅当订单首项尚无缩略图时，写入无障碍截屏裁剪的本地缩略图 URI */
+    fun updateCapturedThumbnail(orderId: String, fileUri: String): Boolean = synchronized(lock) {
+        ensureLoadedLocked()
+        if (!fileUri.startsWith("file://", ignoreCase = true)) return@synchronized false
+        val index = orders.value.indexOfFirst { it.id == orderId }
+        if (index < 0) return@synchronized false
+        val existing = orders.value[index]
+        val first = existing.items.firstOrNull() ?: return@synchronized false
+        if (!first.imageUrl.isNullOrBlank()) return@synchronized false
+
+        val updatedItems = listOf(first.copy(imageUrl = fileUri)) + existing.items.drop(1)
+        val updated = orders.value.toMutableList().apply {
+            this[index] = existing.copy(items = updatedItems)
+        }
+        orders.value = updated
+        saveOrders(updated)
+        true
     }
 
     private fun ensureLoadedLocked() {
@@ -658,9 +751,21 @@ class LocalOrderRepository internal constructor(
             company = incoming.displayCarrier ?: existing.company,
             trackingNo = incoming.trackingNo.ifBlank { existing.trackingNo },
             pickupCode = incoming.pickupCode ?: existing.pickupCode,
-            pickupStation = incoming.pickupStation ?: existing.pickupStation,
+            pickupStation = selectMoreSpecificStation(existing.pickupStation, incoming.pickupStation),
             events = events,
         )
+    }
+
+    private fun selectMoreSpecificStation(current: String?, incoming: String?): String? {
+        val left = current?.trim()?.takeIf(String::isNotEmpty)
+        val right = incoming?.trim()?.takeIf(String::isNotEmpty)
+        if (left == null) return right
+        if (right == null) return left
+        return when {
+            right.length > left.length && right.contains(left, ignoreCase = true) -> right
+            right.length > left.length + 4 && left in GENERIC_STATION_BRANDS -> right
+            else -> left
+        }
     }
 
     private fun findMatchingToShipOrderForParcel(parcel: CapturedParcel): Order? {
@@ -787,6 +892,10 @@ class LocalOrderRepository internal constructor(
         private const val PREFERENCES_NAME = "shopping_hub"
         private const val KEY_ORDERS = "orders_v1"
         private const val STORAGE_FILE_NAME = "orders_v1.json"
+        private val GENERIC_STATION_BRANDS = setOf(
+            "菜鸟驿站", "丰巢快递柜", "丰巢柜", "丰巢", "兔喜生活", "兔喜超市", "兔喜",
+            "妈妈驿站", "熊猫快收", "快宝驿站", "京东自提柜", "京东帮", "快递驿站", "快递柜", "自提点",
+        )
 
         @Volatile
         private var instance: LocalOrderRepository? = null

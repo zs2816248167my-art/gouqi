@@ -63,4 +63,28 @@ class ParcelMessageParserTest {
         assertEquals("顺丰速运", parcel.carrier)
         assertEquals("SF1234567890123", parcel.trackingNo)
     }
+
+    @Test
+    fun extractsDetailedPickupAddressAndCodeFromTraceEvents() {
+        val t1 = java.time.Instant.parse("2026-11-29T04:00:00Z")
+        val events = listOf(
+            com.example.shoppinghub.data.model.ShipmentEvent(
+                description = "快件已暂存至杭州市西湖区文三路100号菜鸟驿站，凭取件码5-2-3018取件",
+                location = "杭州市",
+                occurredAt = t1,
+            ),
+            com.example.shoppinghub.data.model.ShipmentEvent(
+                description = "杭州西湖派件员正在派件",
+                location = "杭州市",
+                occurredAt = t1.minusSeconds(3600),
+            ),
+        )
+
+        val info = ParcelMessageParser.extractPickupInfo(events, isDelivered = false)
+        assertEquals("5-2-3018", info.pickupCode)
+        assertEquals("杭州市西湖区文三路100号菜鸟驿站", info.pickupStation)
+
+        val lockerStation = ParcelMessageParser.extractPickupStation("包裹已存入阳光花园3栋丰巢智能柜，取件码884920")
+        assertEquals("阳光花园3栋丰巢智能柜", lockerStation)
+    }
 }
