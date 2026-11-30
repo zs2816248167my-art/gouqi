@@ -14,11 +14,14 @@ android {
         applicationId = "io.github.zs2816248167myart.gouqi"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.1.6"
+        versionCode = 8
+        versionName = "0.1.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {
@@ -70,6 +73,9 @@ android {
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
 }
