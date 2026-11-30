@@ -192,25 +192,26 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     /** 静默调度单笔订单的平台详情页与物流轨迹页补全查询，供打开订单详情或手动查询时自动调用。 */
     fun enrichOrderDetailsInBackground(
         order: Order,
-        onComplete: (Boolean, String) -> Unit,
+        refreshLogistics: Boolean = false,
+        onComplete: (Boolean, Boolean, String, Boolean) -> Unit,
     ) {
         runOnMain {
             val platform = order.platform
             val orderNo = order.displayOrderNumber().trim()
             if (platform !in ShoppingPlatform.syncablePlatforms || platform == ShoppingPlatform.DOUYIN) {
-                onComplete(false, "${platform.label}不支持自动网页详情同步")
+                onComplete(false, false, "${platform.label}不支持自动网页详情同步", false)
                 return@runOnMain
             }
             if (!PlatformSessionStore.isConnected(appContext, platform)) {
-                onComplete(false, "${platform.label}未连接网页自动同步")
+                onComplete(false, false, "${platform.label}未连接网页自动同步", false)
                 return@runOnMain
             }
             if (interactiveLoginActive) {
-                onComplete(false, "正在进行登录操作，请稍后再试")
+                onComplete(false, false, "正在进行登录操作，请稍后再试", false)
                 return@runOnMain
             }
             if (!isNetworkAvailable()) {
-                onComplete(false, "当前无网络连接")
+                onComplete(false, false, "当前无网络连接", false)
                 return@runOnMain
             }
             if (orderNo.isBlank() ||
@@ -218,7 +219,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                 orderNo.startsWith("TRACK-") ||
                 orderNo.startsWith("PICKUP-")
             ) {
-                onComplete(false, "缺少正式平台订单号，无法从平台补全详情")
+                onComplete(false, false, "缺少正式平台订单号，无法从平台补全详情", false)
                 return@runOnMain
             }
 
@@ -227,7 +228,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
             val safetyTimeout = Runnable {
                 if (!finished) {
                     finished = true
-                    onComplete(false, "平台详情查询超时")
+                    onComplete(false, false, "平台详情查询超时", true)
                 }
             }
             mainHandler.postDelayed(safetyTimeout, SINGLE_ENRICH_SAFETY_TIMEOUT_MS)
@@ -236,9 +237,9 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
             ensureWorker(platform).enrichSingleOrder(
                 orderNumber = orderNo,
                 needAddress = missing.needAddress,
-                needLogistics = missing.needLogistics,
+                needLogistics = missing.needLogistics || refreshLogistics,
                 needImage = missing.needImage,
-            ) { updated ->
+            ) { updated, logisticsProvided ->
                 if (!finished) {
                     finished = true
                     mainHandler.removeCallbacks(safetyTimeout)
@@ -247,7 +248,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                     } else {
                         "暂未从${platform.label}获取到新的详情或物流"
                     }
-                    onComplete(updated, msg)
+                    onComplete(updated, logisticsProvided, msg, false)
                 }
             }
         }

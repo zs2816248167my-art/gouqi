@@ -4,6 +4,8 @@ import com.example.shoppinghub.data.capture.CapturedCheckoutOrder
 import com.example.shoppinghub.data.model.Order
 import com.example.shoppinghub.data.model.OrderItem
 import com.example.shoppinghub.data.model.OrderStatus
+import com.example.shoppinghub.data.model.Shipment
+import com.example.shoppinghub.data.model.ShipmentEvent
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.tracking.CapturedParcel
 import kotlinx.coroutines.flow.first
@@ -389,6 +391,53 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
     }
 
     @Test
+    fun findOrdersMissingDetailsRequestsImagesForTaobaoAndTmall() = runBlocking {
+        val storageFile = File(tempFolder.root, "marketplace_missing_images.json")
+        val orders = listOf(
+            Order(
+                id = "ORDER-TAOBAO-TB001",
+                platform = ShoppingPlatform.TAOBAO,
+                title = "淘宝商品",
+                items = listOf(OrderItem("淘宝商品")),
+                totalAmountFen = 3900,
+                status = OrderStatus.TO_PAY,
+                createdAt = Instant.parse("2026-11-29T05:00:00Z"),
+                shippingAddress = "浙江省杭州市余杭区文一西路969号",
+            ),
+            Order(
+                id = "ORDER-TMALL-TM001",
+                platform = ShoppingPlatform.TMALL,
+                title = "天猫商品",
+                items = listOf(OrderItem("天猫商品")),
+                totalAmountFen = 4900,
+                status = OrderStatus.TO_PAY,
+                createdAt = Instant.parse("2026-11-29T04:00:00Z"),
+                shippingAddress = "广东省深圳市南山区科技路88号",
+            ),
+            Order(
+                id = "ORDER-PDD-PDD001",
+                platform = ShoppingPlatform.PDD,
+                title = "拼多多商品",
+                items = listOf(OrderItem("拼多多商品")),
+                totalAmountFen = 2900,
+                status = OrderStatus.TO_PAY,
+                createdAt = Instant.parse("2026-11-29T03:00:00Z"),
+                shippingAddress = "北京市海淀区中关村大街1号",
+            ),
+        )
+        val repository = LocalOrderRepository(
+            storageFile = storageFile,
+            asyncPreload = false,
+            readOrdersOverride = { orders },
+            writeOrdersOverride = {},
+        )
+
+        assertEquals(listOf("TB001"), repository.findOrdersMissingDetails(ShoppingPlatform.TAOBAO))
+        assertEquals(listOf("TM001"), repository.findOrdersMissingDetails(ShoppingPlatform.TMALL))
+        assertEquals(emptyList<String>(), repository.findOrdersMissingDetails(ShoppingPlatform.PDD))
+    }
+
+    @Test
     fun supportsOtherPlatformParcelsAndMatchesUniqueToShipOrderAcrossPlatforms() = runBlocking {
         val storageFile = File(tempFolder.root, "other_parcel.json")
         var persistedOrders = listOf(
@@ -440,4 +489,253 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
         assertEquals(ShoppingPlatform.PDD, matched.platform)
         assertEquals("ORDER-PDD-261129-778899", matched.id)
     }
+
+    @Test
+    fun clearsSharedJdPlaceholderImageOnSyncAndAllowsDetailImageReplacement() = runBlocking {
+        val storageFile = File(tempFolder.root, "shared_jd_placeholder.json")
+        val sharedImage = "https://img12.360buyimg.com/n1/jfs/t1/shared.png"
+        var persistedOrders = (1..4).map { index ->
+            val orderNumber = "JD2026113000$index"
+            val title = "不同商品$index"
+            Order(
+                id = "ORDER-JD-$orderNumber",
+                platform = ShoppingPlatform.JD,
+                title = title,
+                items = listOf(OrderItem(title, imageUrl = sharedImage)),
+                totalAmountFen = 2990,
+                status = OrderStatus.DELIVERED,
+                createdAt = Instant.parse("2026-11-30T02:00:00Z"),
+            )
+        }
+        val repository = LocalOrderRepository(
+            storageFile = storageFile,
+            asyncPreload = false,
+            readOrdersOverride = { persistedOrders },
+            writeOrdersOverride = { persistedOrders = it },
+        )
+
+        repository.applyDetailPatches(
+            platform = ShoppingPlatform.JD,
+            patches = listOf(
+                OrderDetailPatch(
+                    orderNumber = "JD20261130001",
+                    imageUrl = "https://img12.360buyimg.com/n1/product-1.jpg",
+                ),
+            ),
+        )
+        val patched = repository.observeOrders().first().first { it.id == "ORDER-JD-JD20261130001" }
+        assertEquals("https://img12.360buyimg.com/n1/product-1.jpg", patched.items.single().imageUrl)
+
+        val csv = buildString {
+            appendLine("platform,orderId,title,variant,quantity,imageUrl,amount,status,createdAt,carrier,trackingNo,shippingAddress,event,location,eventAt")
+            (1..4).forEach { index ->
+                appendLine("JD,JD2026113000$index,不同商品$index,,1,,29.90,已完成,2026-11-30T02:00:00Z,,,,,,")
+            }
+        }
+        repository.importCsv(csv, fromWebSync = true)
+
+        val updated = repository.observeOrders().first()
+        assertEquals("https://img12.360buyimg.com/n1/product-1.jpg", updated.first { it.id == "ORDER-JD-JD20261130001" }.items.single().imageUrl)
+        assertEquals(true, updated.filterNot { it.id == "ORDER-JD-JD20261130001" }.all { it.items.single().imageUrl == null })
+    }
+
+    @Test
+    fun findsAllCurrentScanOrdersNeedingDetailsOrLiveLogisticsWithoutFixedLimit() {
+        val shippingOrders = (1..16).map { index -> detailSyncOrder("PDD-$index") }
+        val delivered = detailSyncOrder("DELIVERED", status = OrderStatus.DELIVERED)
+        val deliveredMissing = delivered.copy(id = "ORDER-PDD-DELIVERED-MISSING", shippingAddress = null)
+        val toShip = detailSyncOrder("TO-SHIP", status = OrderStatus.TO_SHIP)
+        val toPay = detailSyncOrder("TO-PAY", status = OrderStatus.TO_PAY)
+        val canceled = detailSyncOrder("CANCELED", status = OrderStatus.CANCELED).copy(shippingAddress = null)
+        val temporary = detailSyncOrder("AUTO-TEMP").copy(shippingAddress = null)
+        val otherPlatform = detailSyncOrder("OTHER-PLATFORM").copy(platform = ShoppingPlatform.JD)
+        val notScanned = detailSyncOrder("NOT-SCANNED").copy(shippingAddress = null)
+        val allOrders = shippingOrders + listOf(delivered, deliveredMissing, toShip, toPay, canceled, temporary, otherPlatform, notScanned)
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "detail_sync_candidates.json"),
+            asyncPreload = false,
+            readOrdersOverride = { allOrders },
+            writeOrdersOverride = {},
+        )
+        val scannedNumbers = allOrders.filterNot { it == notScanned }.map { it.displayOrderNumber() }.toSet()
+
+        val candidates = repository.findOrdersForDetailSync(ShoppingPlatform.PDD, scannedNumbers)
+
+        assertEquals((shippingOrders + delivered + deliveredMissing).map { it.id }.toSet(), candidates.map { it.id }.toSet())
+        assertEquals(18, candidates.size)
+        assertEquals(emptyList<Order>(), repository.findOrdersForDetailSync(ShoppingPlatform.PDD, emptySet()))
+        assertEquals(false, repository.getOrderMissingInfo(shippingOrders.first()).needEvents)
+    }
+
+    @Test
+    fun includesDeliveredOrderWithOnlyListSummaryForLogisticsRefresh() {
+        val delivered = detailSyncOrder("DELIVERED-SUMMARY", status = OrderStatus.DELIVERED).let { order ->
+            order.copy(
+                shipment = order.shipment!!.copy(
+                    events = listOf(ShipmentEvent(description = "包裹已签收", occurredAt = Instant.parse("2026-11-30T02:00:00Z"))),
+                ),
+            )
+        }
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "delivered_summary_candidates.json"),
+            asyncPreload = false,
+            readOrdersOverride = { listOf(delivered) },
+            writeOrdersOverride = {},
+        )
+
+        assertEquals(false, repository.getOrderMissingInfo(delivered).hasAnyMissing)
+        assertEquals(
+            listOf(delivered),
+            repository.findOrdersForDetailSync(ShoppingPlatform.PDD, setOf(delivered.displayOrderNumber())),
+        )
+    }
+
+    @Test
+    fun filtersHistoricalMissingDetailsByCutoffBeforeApplyingLimit() {
+        val cutoff = Instant.parse("2026-11-29T00:00:00Z")
+        val oldShipping = detailSyncOrder("OLD-SHIPPING").copy(
+            shippingAddress = null,
+            createdAt = cutoff.minusSeconds(1),
+        )
+        val boundary = detailSyncOrder("BOUNDARY", status = OrderStatus.DELIVERED).copy(
+            shippingAddress = null,
+            createdAt = cutoff,
+        )
+        val recent = detailSyncOrder("RECENT", status = OrderStatus.DELIVERED).copy(
+            shippingAddress = null,
+            createdAt = cutoff.plusSeconds(1),
+        )
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "historical_missing_cutoff.json"),
+            asyncPreload = false,
+            readOrdersOverride = { listOf(oldShipping, boundary, recent) },
+            writeOrdersOverride = {},
+        )
+
+        assertEquals(
+            listOf("RECENT", "BOUNDARY"),
+            repository.findOrdersMissingDetails(ShoppingPlatform.PDD, limit = 2, cutoff = cutoff),
+        )
+    }
+
+    @Test
+    fun limitsHistoricalMissingDetailsWithoutTruncatingOrDuplicatingCurrentScanRefresh() {
+        val currentRefreshOrders = (1..16).map { index -> detailSyncOrder("CURRENT-$index") }
+        val sharedMissing = detailSyncOrder("SHARED-MISSING").copy(
+            shippingAddress = null,
+            createdAt = Instant.parse("2026-11-30T03:00:00Z"),
+        )
+        val historicalMissing = detailSyncOrder("HISTORICAL-MISSING").copy(
+            shippingAddress = null,
+            createdAt = Instant.parse("2026-11-30T02:00:00Z"),
+        )
+        val overHistoricalLimit = detailSyncOrder("OVER-HISTORY-LIMIT").copy(shippingAddress = null)
+        val currentOrders = currentRefreshOrders + sharedMissing
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "historical_missing_union.json"),
+            asyncPreload = false,
+            readOrdersOverride = { currentOrders + listOf(historicalMissing, overHistoricalLimit) },
+            writeOrdersOverride = {},
+        )
+        val currentNumbers = currentOrders.map(Order::displayOrderNumber).toSet()
+
+        val historicalNumbers = repository.findOrdersMissingDetails(ShoppingPlatform.PDD, limit = 2)
+        val candidates = repository.findOrdersForDetailSync(ShoppingPlatform.PDD, currentNumbers + historicalNumbers)
+
+        assertEquals(listOf("SHARED-MISSING", "HISTORICAL-MISSING"), historicalNumbers)
+        assertEquals((currentOrders + historicalMissing).map { it.id }.toSet(), candidates.map { it.id }.toSet())
+        assertEquals(18, candidates.size)
+        assertEquals(1, candidates.count { it.id == sharedMissing.id })
+        assertEquals(emptyList<String>(), repository.findOrdersMissingDetails(ShoppingPlatform.PDD, limit = 0))
+    }
+
+    @Test
+    fun cleansHistoricalRecommendedProductsWhilePreservingCityTracesAndPersonalNotes() = runBlocking {
+        val realDescriptions = listOf(
+            "【西安市】您的快件已到达西安转运中心，正在安排下一程运输",
+            "Shipment arrived at the destination facility",
+            "下午再送到门口，已与值班人员确认",
+        )
+        val order = detailSyncOrder("HISTORY").copy(
+            shipment = detailSyncOrder("HISTORY").shipment!!.copy(
+                events = (recommendedProductDescriptions() + realDescriptions).map {
+                    ShipmentEvent(description = it, occurredAt = Instant.parse("2026-11-30T02:00:00Z"))
+                },
+            ),
+        )
+        var writtenBack = emptyList<Order>()
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "historical_recommendations.json"),
+            asyncPreload = false,
+            readOrdersOverride = { listOf(order) },
+            writeOrdersOverride = { writtenBack = it },
+        )
+
+        val loaded = repository.observeOrders().first().single()
+
+        assertEquals(realDescriptions, loaded.shipment!!.events.map { it.description })
+        assertEquals(listOf(loaded), writtenBack)
+        assertEquals(false, repository.getOrderMissingInfo(loaded).needEvents)
+        val pollutedOnly = order.copy(shipment = order.shipment!!.copy(events = order.shipment!!.events.take(4)))
+        assertEquals(true, repository.getOrderMissingInfo(pollutedOnly).needEvents)
+    }
+
+    @Test
+    fun filtersRecommendationsFromDetailPatchAndPersistsRealLogisticsImmediately() = runBlocking {
+        val initial = detailSyncOrder("PATCH").copy(shipment = null)
+        var persistedOrders = listOf(initial)
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "detail_patch_recommendations.json"),
+            asyncPreload = false,
+            readOrdersOverride = { persistedOrders },
+            writeOrdersOverride = { persistedOrders = it },
+        )
+        val descriptions = listOf(
+            "【西安市】快件已由配送员揽收，正在送往西安转运中心",
+            "Delivery instructions updated by the recipient",
+        )
+
+        val patched = repository.applyDetailPatches(
+            ShoppingPlatform.PDD,
+            listOf(
+                OrderDetailPatch(
+                    orderNumber = "PATCH",
+                    carrier = "顺丰速运",
+                    trackingNo = "SF1234567890",
+                    events = (recommendedProductDescriptions() + descriptions).map {
+                        ShipmentEvent(description = it, occurredAt = Instant.parse("2026-11-30T03:00:00Z"))
+                    },
+                ),
+            ),
+        )
+
+        assertEquals(1, patched)
+        assertEquals(descriptions, repository.observeOrders().first().single().shipment!!.events.map { it.description })
+        assertEquals(descriptions, persistedOrders.single().shipment!!.events.map { it.description })
+        assertEquals("SF1234567890", persistedOrders.single().shipment!!.trackingNo)
+    }
+
+    private fun detailSyncOrder(number: String, status: OrderStatus = OrderStatus.SHIPPING): Order = Order(
+        id = "ORDER-PDD-$number",
+        platform = ShoppingPlatform.PDD,
+        title = "测试商品",
+        items = listOf(OrderItem("测试商品")),
+        totalAmountFen = 3990,
+        status = status,
+        createdAt = Instant.parse("2026-11-30T01:00:00Z"),
+        shippingAddress = "陕西省西安市雁塔区科技路100号",
+        shipment = Shipment(
+            company = "顺丰速运",
+            trackingNo = "SF1234567890",
+            state = status.label,
+            events = listOf(ShipmentEvent(description = "包裹运输中", occurredAt = Instant.parse("2026-11-30T02:00:00Z"))),
+        ),
+    )
+
+    private fun recommendedProductDescriptions(): List<String> = listOf(
+        "【海底捞】11月新货牛油火锅面127g桶装速食夜宵免煮冲泡即食速食（承诺明天送达）",
+        "【新口味】百事可乐开心果巧克力味330ml*4罐无糖可乐汽水包邮",
+        "【顺丰】四川大凉山草莓新鲜露天草莓新鲜水果红颜草莓鲜香甜软糯【15天内发货】",
+        "【2提】11月伊利安慕希黄桃燕麦酸奶200g*8盒整箱营养",
+    )
 }

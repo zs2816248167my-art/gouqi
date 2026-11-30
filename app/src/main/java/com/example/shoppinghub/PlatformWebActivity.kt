@@ -61,6 +61,7 @@ class PlatformWebActivity : ComponentActivity() {
     private lateinit var platform: ShoppingPlatform
     private lateinit var startUrl: String
     private var inspectOnly: Boolean = false
+    private var browseMode: Boolean = false
     private var inspectOrderId: String? = null
     private var inspectOrderNumber: String? = null
     private var inspectTrackingNo: String? = null
@@ -100,6 +101,7 @@ class PlatformWebActivity : ComponentActivity() {
             ?: PlatformOrderPageScript.ORDER_URLS[platform]
             ?: "https://www.douyin.com/"
         inspectOnly = intent.getBooleanExtra(EXTRA_INSPECT_ONLY, false)
+        browseMode = intent.getBooleanExtra(EXTRA_BROWSE_MODE, false)
         inspectOrderId = intent.getStringExtra(EXTRA_ORDER_ID)?.takeIf(String::isNotBlank)
         inspectOrderNumber = intent.getStringExtra(EXTRA_ORDER_NUMBER)?.takeIf(String::isNotBlank)
         inspectTrackingNo = intent.getStringExtra(EXTRA_TRACKING_NO)?.takeIf(String::isNotBlank)
@@ -156,6 +158,7 @@ class PlatformWebActivity : ComponentActivity() {
             text = when {
                 phoneLookup && lookupTitle.isNotBlank() -> "$lookupTitle · 手机号查件"
                 inspectOnly -> "实时快递查询"
+                browseMode -> "${platform.label}网页"
                 else -> "${platform.label}登录授权"
             }
             textSize = 17f
@@ -204,6 +207,7 @@ class PlatformWebActivity : ComponentActivity() {
                     "正在加载$lookupTitle · 将自动预填手机号 ${ExpressPhoneLookup.maskPhone(userPhone)}，登录后自动同步快件"
                 phoneLookup -> "正在加载$lookupTitle · 登录后可点击下方“提取快件”同步到购齐"
                 inspectOnly -> "正在加载物流查询页面…"
+                browseMode -> "打开${platform.label}订单页 · 可直接浏览，网页不会自动关闭"
                 platform == ShoppingPlatform.PDD -> "当前为网页浏览器模式（避免挤掉手机端拼多多），可登录或导入浏览器 Cookie…"
                 else -> "请完成${platform.label}登录，登录后每次进入购齐将自动扫描同步…"
             }
@@ -248,8 +252,12 @@ class PlatformWebActivity : ComponentActivity() {
                 override fun onPageFinished(view: WebView, url: String) {
                     val host = Uri.parse(url).host.orEmpty()
                     if (!inspectOnly) {
+                        installLoginPageHorizontalPan(view)
                         view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
-                        if (!scanActive) {
+                        if (browseMode) {
+                            if (!scanActive) startAutomaticLoginMonitor()
+                            else pageStatus.text = "网页已加载 · $host，正在确认登录状态…"
+                        } else if (!scanActive) {
                             startAutomaticLoginMonitor()
                         } else {
                             pageStatus.text = "页面已加载 · $host，正在检测登录态…"
@@ -395,6 +403,59 @@ class PlatformWebActivity : ComponentActivity() {
         webView.loadUrl(uri.toString())
     }
 
+    private fun installLoginPageHorizontalPan(view: WebView) {
+        if (desktopUaMode && platform in setOf(ShoppingPlatform.TAOBAO, ShoppingPlatform.TMALL)) {
+            view.evaluateJavascript(
+                """
+                (() => {
+                  const root = document.documentElement;
+                  if (!root || root.dataset.shoppingHubPan === 'true') return;
+                  root.dataset.shoppingHubPan = 'true';
+
+                  const style = document.createElement('style');
+                  style.textContent = 'html { transform: translate3d(var(--shoppinghub-pan-x, 0px), 0, 0) !important; transform-origin: 0 0 !important; }';
+                  (document.head || root).appendChild(style);
+
+                  let offsetX = 0;
+                  let startX = 0;
+                  let startY = 0;
+                  let lastX = 0;
+                  let dragging = false;
+                  const maxPan = Math.max(window.innerWidth * 0.8, 240);
+                  const clamp = (value) => Math.max(-maxPan, Math.min(maxPan, value));
+
+                  document.addEventListener('touchstart', (event) => {
+                    if (event.touches.length !== 1) {
+                      dragging = false;
+                      return;
+                    }
+                    startX = lastX = event.touches[0].clientX;
+                    startY = event.touches[0].clientY;
+                    dragging = false;
+                  }, true);
+
+                  document.addEventListener('touchmove', (event) => {
+                    if (event.touches.length !== 1) return;
+                    const touch = event.touches[0];
+                    const dx = touch.clientX - startX;
+                    const dy = touch.clientY - startY;
+                    if (!dragging && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) dragging = true;
+                    if (!dragging) return;
+                    event.preventDefault();
+                    offsetX = clamp(offsetX + touch.clientX - lastX);
+                    lastX = touch.clientX;
+                    root.style.setProperty('--shoppinghub-pan-x', offsetX + 'px');
+                  }, { capture: true, passive: false });
+
+                  document.addEventListener('touchend', () => { dragging = false; }, true);
+                  document.addEventListener('touchcancel', () => { dragging = false; }, true);
+                })();
+                """.trimIndent(),
+                null,
+            )
+        }
+    }
+
     private fun showImportCookieDialog() {
         val input = EditText(this).apply {
             hint = "粘贴从外部网页浏览器复制的 Cookie（如 key1=val1; key2=val2）"
@@ -455,7 +516,11 @@ class PlatformWebActivity : ComponentActivity() {
         autoNavAttempts = 0
         lastAutoNavAtMs = 0L
         scanActive = true
-        pageStatus.text = "请完成${platform.label}登录，登录成功后将自动开启后台实时同步…"
+        pageStatus.text = if (browseMode) {
+            "请完成${platform.label}登录；登录状态确认后网页仍会保持打开…"
+        } else {
+            "请完成${platform.label}登录，登录成功后将自动开启后台实时同步…"
+        }
         scanHandler.postDelayed(scanRunnable, SCAN_INITIAL_DELAY_MS)
     }
 
@@ -503,6 +568,13 @@ class PlatformWebActivity : ComponentActivity() {
     }
 
     private fun handleLoginDetectionPayload(payload: JSONObject) {
+        val riskChallenge = payload.optBoolean("riskChallenge")
+        if (riskChallenge) {
+            pageStatus.text = "${platform.label}需要完成安全验证；完成后会继续检测登录状态…"
+            scheduleScan()
+            return
+        }
+
         val isLoginPage = payload.optBoolean("isLoginPage")
         val loginRequired = payload.optBoolean("loginRequired")
         val isOrderPage = payload.optBoolean("orderPage")
@@ -512,8 +584,22 @@ class PlatformWebActivity : ComponentActivity() {
         val hasAuthSignal = loggedIn || hasCookie
 
         if (loginRequired || isLoginPage) {
-            pageStatus.text = "请完成${platform.label}登录，登录成功后将自动开启后台实时同步…"
+            pageStatus.text = if (browseMode) {
+                "请完成${platform.label}登录；登录后网页会继续保持打开…"
+            } else {
+                "请完成${platform.label}登录，登录成功后将自动开启后台实时同步…"
+            }
             scheduleScan()
+            return
+        }
+
+        if (browseMode && (authenticated || hasAuthSignal)) {
+            scanActive = false
+            scanHandler.removeCallbacks(scanRunnable)
+            runCatching { CookieManager.getInstance().flush() }
+            PlatformSessionStore.markConnected(this, platform)
+            setConnectedResult()
+            pageStatus.text = "${platform.label}已登录 · 可继续浏览网页"
             return
         }
 
@@ -535,6 +621,7 @@ class PlatformWebActivity : ComponentActivity() {
                 attempts = autoNavAttempts,
                 lastAttemptMs = lastAutoNavAtMs,
                 nowMs = now,
+                riskChallenge = riskChallenge,
             )
         ) {
             autoNavAttempts++
@@ -566,18 +653,7 @@ class PlatformWebActivity : ComponentActivity() {
         // 在 setResult 与 finish() 之前立即释放交互锁，防止 ActivityResult 与 ON_RESUME 早于 onDestroy 导致首次全量同步被吞
         BackgroundOrderSyncManager.getInstance(applicationContext)
             .releaseInteractiveLogin(loginSessionToken, resumeDueSyncs = false)
-        setResult(
-            Activity.RESULT_OK,
-            Intent().apply {
-                putExtra(EXTRA_CONNECTED_PLATFORM, platform.name)
-                if (platform == ShoppingPlatform.PDD) {
-                    putExtra(EXTRA_PDD_SESSION_CONNECTED, true)
-                }
-                if (!csv.isNullOrBlank()) {
-                    putExtra(EXTRA_CSV, csv)
-                }
-            },
-        )
+        setConnectedResult(csv)
         val message = if (immediateCount > 0) {
             "${platform.label}已连接（先导入 $immediateCount 笔），进入软件时将自动扫描同步"
         } else {
@@ -585,6 +661,17 @@ class PlatformWebActivity : ComponentActivity() {
         }
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
         finish()
+    }
+
+    private fun setConnectedResult(csv: String? = null) {
+        setResult(
+            Activity.RESULT_OK,
+            Intent().apply {
+                putExtra(EXTRA_CONNECTED_PLATFORM, platform.name)
+                if (platform == ShoppingPlatform.PDD) putExtra(EXTRA_PDD_SESSION_CONNECTED, true)
+                if (!csv.isNullOrBlank()) putExtra(EXTRA_CSV, csv)
+            },
+        )
     }
 
     private fun schedulePlatformLogisticsExtraction(attempt: Int) {
@@ -602,6 +689,8 @@ class PlatformWebActivity : ComponentActivity() {
                 val patch = json?.let { WebSyncPayloadDecoder.parseDetailPatch(it, fallbackOrderNumber = orderNo) }
                 val hasUseful = patch != null && (
                     !patch.shippingAddress.isNullOrBlank() ||
+                        !patch.imageUrl.isNullOrBlank() ||
+                        !patch.variant.isNullOrBlank() ||
                         !patch.trackingNo.isNullOrBlank() ||
                         patch.events.isNotEmpty() ||
                         !patch.etaHint.isNullOrBlank() ||
@@ -890,6 +979,7 @@ class PlatformWebActivity : ComponentActivity() {
         private const val EXTRA_PLATFORM = "com.example.shoppinghub.extra.PLATFORM"
         private const val EXTRA_OVERRIDE_URL = "com.example.shoppinghub.extra.OVERRIDE_URL"
         private const val EXTRA_INSPECT_ONLY = "com.example.shoppinghub.extra.INSPECT_ONLY"
+        private const val EXTRA_BROWSE_MODE = "com.example.shoppinghub.extra.BROWSE_MODE"
         private const val EXTRA_ORDER_ID = "com.example.shoppinghub.extra.ORDER_ID"
         private const val EXTRA_ORDER_NUMBER = "com.example.shoppinghub.extra.ORDER_NUMBER"
         private const val EXTRA_TRACKING_NO = "com.example.shoppinghub.extra.TRACKING_NO"
@@ -957,6 +1047,11 @@ class PlatformWebActivity : ComponentActivity() {
 
         fun createIntent(context: Context, platform: ShoppingPlatform): Intent =
             Intent(context, PlatformWebActivity::class.java).putExtra(EXTRA_PLATFORM, platform.name)
+
+        fun createBrowseIntent(context: Context, platform: ShoppingPlatform): Intent =
+            Intent(context, PlatformWebActivity::class.java)
+                .putExtra(EXTRA_PLATFORM, platform.name)
+                .putExtra(EXTRA_BROWSE_MODE, true)
 
         fun createTrackingLookupIntent(
             context: Context,

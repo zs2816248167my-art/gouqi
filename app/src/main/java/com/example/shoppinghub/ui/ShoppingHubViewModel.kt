@@ -409,6 +409,9 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
         val hasTrackingNo = !order.shipment?.trackingNo.isNullOrBlank()
         val config = localSettingsState.value.trackingConfig
         val canQueryApi = hasTrackingNo && config.isConfigured()
+        val shouldRefreshPlatformLogistics = !order.status.isTerminal &&
+            order.status != OrderStatus.TO_PAY &&
+            order.status != OrderStatus.TO_SHIP
         val canQueryPlatform = order.platform in ShoppingPlatform.syncablePlatforms &&
             order.platform != ShoppingPlatform.DOUYIN &&
             order.platform in syncManager.state.value.connectedPlatforms &&
@@ -416,7 +419,8 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
             !order.displayOrderNumber().startsWith("TRACK-") &&
             !order.displayOrderNumber().startsWith("PICKUP-")
 
-        val shouldAutoRun = initialMissing.hasAnyMissing || (!order.status.isTerminal && canQueryApi)
+        val shouldAutoRun = initialMissing.hasAnyMissing ||
+            (shouldRefreshPlatformLogistics && (canQueryPlatform || canQueryApi))
         if (!force && !shouldAutoRun) return
         if (!force && !canQueryApi && !canQueryPlatform) return
 
@@ -433,13 +437,47 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
                 var anyUpdated = false
                 var latestDetailMsg: String? = null
                 var apiErrorMsg: String? = null
+                var platformQueried = false
+                var platformReturnedLogistics = false
+                var platformTimedOut = false
 
-                if (canQueryApi) {
-                    val trackingNo = order.shipment?.trackingNo.orEmpty().trim()
+                if (canQueryPlatform && (initialMissing.hasAnyMissing || force || shouldRefreshPlatformLogistics)) {
+                    platformQueried = true
+                    val currentOrder = withContext(Dispatchers.IO) {
+                        repository.findOrderById(order.id) ?: order
+                    }
+                    val (webUpdated, returnedLogistics, webMsg) = suspendCancellableCoroutine<Triple<Boolean, Boolean, String>> { cont ->
+                        syncManager.enrichOrderDetailsInBackground(
+                            order = currentOrder,
+                            refreshLogistics = force || shouldRefreshPlatformLogistics,
+                        ) { updated, hasLogistics, msg, timedOut ->
+                            platformTimedOut = timedOut
+                            if (cont.isActive) cont.resume(Triple(updated, hasLogistics, msg))
+                        }
+                    }
+                    platformReturnedLogistics = returnedLogistics
+                    if (webUpdated) {
+                        anyUpdated = true
+                        latestDetailMsg = webMsg
+                    } else if (latestDetailMsg == null) {
+                        latestDetailMsg = webMsg
+                    }
+                }
+
+                val refreshedOrder = withContext(Dispatchers.IO) {
+                    repository.findOrderById(order.id) ?: order
+                }
+                val refreshedShipment = refreshedOrder.shipment
+                val trackingNo = refreshedShipment?.trackingNo.orEmpty().trim()
+                val shouldQueryApi = config.isConfigured() && trackingNo.isNotBlank() &&
+                    (force || initialMissing.needLogistics || shouldRefreshPlatformLogistics) &&
+                    !platformTimedOut &&
+                    (!platformQueried || !platformReturnedLogistics)
+                if (shouldQueryApi) {
                     val apiRes = withContext(Dispatchers.IO) {
                         ExpressTrackingClient.query(
                             config = config,
-                            carrierName = order.shipment?.company.orEmpty(),
+                            carrierName = refreshedShipment?.company.orEmpty(),
                             trackingNo = trackingNo,
                         )
                     }
@@ -451,45 +489,6 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
                         latestDetailMsg = apiRes.shipment.events.firstOrNull()?.description ?: "已更新最新物流轨迹"
                     } else {
                         apiErrorMsg = apiRes.errorMessage
-                    }
-                }
-
-                val currentOrder = withContext(Dispatchers.IO) {
-                    repository.findOrderById(order.id) ?: order
-                }
-                val remainingMissing = repository.getOrderMissingInfo(currentOrder)
-                if (canQueryPlatform && (remainingMissing.hasAnyMissing || (force && !anyUpdated))) {
-                    val (webUpdated, webMsg) = suspendCancellableCoroutine<Pair<Boolean, String>> { cont ->
-                        syncManager.enrichOrderDetailsInBackground(currentOrder) { updated, msg ->
-                            if (cont.isActive) cont.resume(updated to msg)
-                        }
-                    }
-                    if (webUpdated) {
-                        anyUpdated = true
-                        latestDetailMsg = webMsg
-                        // 若从平台刚补全出运单号且已配置快递 API，立即补查一次实时物流节点
-                        val afterWebOrder = withContext(Dispatchers.IO) { repository.findOrderById(order.id) }
-                        val newTrackNo = afterWebOrder?.shipment?.trackingNo.orEmpty().trim()
-                        if (config.isConfigured() &&
-                            newTrackNo.isNotBlank() &&
-                            afterWebOrder?.shipment?.events.isNullOrEmpty()
-                        ) {
-                            val secondApi = withContext(Dispatchers.IO) {
-                                ExpressTrackingClient.query(
-                                    config = config,
-                                    carrierName = afterWebOrder?.shipment?.company.orEmpty(),
-                                    trackingNo = newTrackNo,
-                                )
-                            }
-                            if (secondApi.success && secondApi.shipment != null) {
-                                withContext(Dispatchers.IO) {
-                                    repository.updateOrderShipment(order.id, secondApi.shipment, secondApi.suggestedStatus)
-                                }
-                                latestDetailMsg = secondApi.shipment.events.firstOrNull()?.description ?: latestDetailMsg
-                            }
-                        }
-                    } else if (latestDetailMsg == null) {
-                        latestDetailMsg = webMsg
                     }
                 }
 

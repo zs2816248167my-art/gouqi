@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.shoppinghub.data.capture.CapturedCheckoutOrder
 import com.example.shoppinghub.data.importer.CsvImportResult
 import com.example.shoppinghub.data.importer.OrderCsvImporter
+import com.example.shoppinghub.data.integration.WebSyncPayloadDecoder
 import com.example.shoppinghub.data.model.Order
 import com.example.shoppinghub.data.model.OrderItem
 import com.example.shoppinghub.data.model.OrderStatus
@@ -207,6 +208,28 @@ class LocalOrderRepository internal constructor(
                     shippingAddress = incoming.shippingAddress ?: mergedPrev?.shippingAddress,
                     isDemo = (mergedPrev?.isDemo ?: false) && incoming.isDemo,
                 )
+            }
+        }
+        if (fromWebSync) {
+            val sharedJdImages = current.values.asSequence()
+                .filter { it.platform == ShoppingPlatform.JD }
+                .flatMap { order ->
+                    order.items.asSequence().mapNotNull { item ->
+                        item.imageUrl?.trim()?.takeIf(String::isNotEmpty)?.let { it to item.title }
+                    }
+                }
+                .groupBy({ it.first }, { it.second })
+                .filterValues { titles -> titles.distinct().size > 1 }
+                .keys
+            if (sharedJdImages.isNotEmpty()) {
+                current.entries.toList().forEach { (orderId, order) ->
+                    if (order.platform == ShoppingPlatform.JD) {
+                        val cleanedItems = order.items.map { item ->
+                            if (item.imageUrl?.let(sharedJdImages::contains) == true) item.copy(imageUrl = null) else item
+                        }
+                        if (cleanedItems != order.items) current[orderId] = order.copy(items = cleanedItems)
+                    }
+                }
             }
         }
         val updated = current.values.sortedByDescending(Order::createdAt)
@@ -571,9 +594,14 @@ class LocalOrderRepository internal constructor(
             order.status != OrderStatus.CANCELED &&
             order.status != OrderStatus.TO_SHIP
         val missingTrackingNo = canHaveLogistics && order.shipment?.trackingNo.isNullOrBlank()
-        val missingEvents = canHaveLogistics && order.shipment?.events.isNullOrEmpty()
+        val missingEvents = canHaveLogistics && order.shipment?.events.orEmpty().none { event ->
+            event.description.isNotBlank() && !WebSyncPayloadDecoder.isRecommendationText(event.description)
+        }
         val firstImg = order.items.firstOrNull()?.imageUrl
-        val missingJdImage = order.platform == ShoppingPlatform.JD &&
+        val canEnrichImage = order.platform == ShoppingPlatform.JD ||
+            order.platform == ShoppingPlatform.TAOBAO ||
+            order.platform == ShoppingPlatform.TMALL
+        val missingImage = canEnrichImage &&
             (firstImg.isNullOrBlank() ||
                 firstImg.contains(".avif", ignoreCase = true) ||
                 firstImg.contains(".dpg", ignoreCase = true))
@@ -581,17 +609,22 @@ class LocalOrderRepository internal constructor(
             needAddress = missingAddress,
             needTrackingNo = missingTrackingNo,
             needEvents = missingEvents,
-            needImage = missingJdImage,
+            needImage = missingImage,
         )
     }
 
-    /** 返回近期缺少收货地址、运单号/轨迹或京东缺少有效商品图的订单纯订单号列表 */
-    fun findOrdersMissingDetails(platform: ShoppingPlatform, limit: Int = 12): List<String> = synchronized(lock) {
+    /** 返回近期缺少收货地址、运单号/轨迹或主商品图的订单纯订单号列表 */
+    fun findOrdersMissingDetails(
+        platform: ShoppingPlatform,
+        limit: Int = 12,
+        cutoff: Instant? = null,
+    ): List<String> = synchronized(lock) {
         ensureLoadedLocked()
         if (limit <= 0) return@synchronized emptyList()
         orders.value
             .asSequence()
             .filter { it.platform == platform && !it.isDemo && it.status != OrderStatus.CANCELED }
+            .filter { cutoff == null || !it.createdAt.isBefore(cutoff) }
             .map { order -> order to getOrderMissingInfo(order) }
             .filter { (_, missing) -> missing.hasAnyMissing }
             .sortedWith(
@@ -612,10 +645,58 @@ class LocalOrderRepository internal constructor(
             .toList()
     }
 
+    /** 本轮已扫描订单全部进入补全判断；可有物流的订单即使已有摘要，也需要刷新完整物流。 */
+    fun findOrdersForDetailSync(platform: ShoppingPlatform, orderNumbers: Set<String>): List<Order> = synchronized(lock) {
+        ensureLoadedLocked()
+        if (orderNumbers.isEmpty()) return@synchronized emptyList()
+        orders.value
+            .asSequence()
+            .filter { order ->
+                order.platform == platform && !order.isDemo && order.status != OrderStatus.CANCELED &&
+                    !order.id.startsWith("ORDER-${platform.name}-AUTO-") &&
+                    order.displayOrderNumber().let { number ->
+                        number in orderNumbers && number.isNotBlank() &&
+                            !number.startsWith("AUTO-") && !number.startsWith("TRACK-") && !number.startsWith("PICKUP-")
+                    }
+            }
+            .map { order -> order to getOrderMissingInfo(order) }
+            .filter { (order, missing) ->
+                missing.hasAnyMissing || (order.status != OrderStatus.TO_PAY &&
+                    order.status != OrderStatus.TO_SHIP && order.status != OrderStatus.CANCELED)
+            }
+            .sortedWith(
+                compareBy<Pair<Order, OrderMissingInfo>>(
+                    { (order, missing) ->
+                        when {
+                            !order.status.isTerminal && (missing.needAddress || missing.needLogistics) -> 0
+                            !order.status.isTerminal -> 1
+                            else -> 2
+                        }
+                    },
+                ).thenByDescending { (order, _) -> order.createdAt },
+            )
+            .map { (order, _) -> order }
+            .toList()
+    }
+
     /** 合并详情页补抓到的缺失字段（仅补齐空缺，不覆盖已有有效数据；支持本地截屏图升级为网页图） */
     fun applyDetailPatches(platform: ShoppingPlatform, patches: List<OrderDetailPatch>): Int = synchronized(lock) {
         ensureLoadedLocked()
         if (patches.isEmpty()) return@synchronized 0
+        val sharedJdImages = if (platform == ShoppingPlatform.JD) {
+            orders.value.asSequence()
+                .filter { it.platform == ShoppingPlatform.JD }
+                .flatMap { order ->
+                    order.items.asSequence().mapNotNull { item ->
+                        item.imageUrl?.trim()?.takeIf(String::isNotEmpty)?.let { it to item.title }
+                    }
+                }
+                .groupBy({ it.first }, { it.second })
+                .filterValues { titles -> titles.distinct().size > 1 }
+                .keys
+        } else {
+            emptySet()
+        }
         val patchMap = patches.associateBy { it.orderNumber.trim() }
         var changedCount = 0
         val updated = orders.value.map { existing ->
@@ -639,8 +720,12 @@ class LocalOrderRepository internal constructor(
             val patchTracking = patch.trackingNo?.trim()?.takeIf { it.isNotBlank() }
             val patchCarrier = patch.carrier?.trim()?.takeIf { it.isNotBlank() && it != PLACEHOLDER_CARRIER }
                 ?: patchTracking?.let { ExpressCarrierDetector.detect("", it)?.displayName }
-            val patchEtaHint = patch.etaHint?.trim()?.takeIf { it.isNotBlank() }
-            val rawPatchEvents = patch.events.filter { it.description.isNotBlank() }
+            val patchEtaHint = patch.etaHint?.trim()?.takeIf {
+                it.isNotBlank() && !WebSyncPayloadDecoder.isRecommendationText(it)
+            }
+            val rawPatchEvents = patch.events.filter {
+                it.description.isNotBlank() && !WebSyncPayloadDecoder.isRecommendationText(it.description)
+            }
             val effectivePatchEvents = when {
                 rawPatchEvents.isNotEmpty() && patchEtaHint != null &&
                     !rawPatchEvents.first().description.contains(patchEtaHint) -> {
@@ -665,7 +750,7 @@ class LocalOrderRepository internal constructor(
                 ?: extractedPickup?.pickupCode
             val patchPickupStation = patch.pickupStation?.trim()?.takeIf { it.isNotBlank() }?.take(80)
                 ?: extractedPickup?.pickupStation
-            val currentShipment = existing.shipment
+            val currentShipment = cleanRecommendationEvents(existing.shipment)
             val newShipment = when {
                 currentShipment == null && (
                     patchCarrier != null || patchTracking != null ||
@@ -736,6 +821,7 @@ class LocalOrderRepository internal constructor(
                 val first = existing.items.first()
                 val canReplaceImage = patchImage != null && (
                     first.imageUrl.isNullOrBlank() ||
+                        first.imageUrl?.let(sharedJdImages::contains) == true ||
                         first.imageUrl.startsWith("file://", ignoreCase = true) ||
                         first.imageUrl.contains(".avif", ignoreCase = true) ||
                         first.imageUrl.contains(".dpg", ignoreCase = true)
@@ -799,8 +885,8 @@ class LocalOrderRepository internal constructor(
 
     private fun loadOrders(): List<Order> {
         readOrdersOverride?.invoke()?.let { overrideOrders ->
-            val cleaned = overrideOrders.filterNot(Order::isDemo)
-            if (cleaned.size != overrideOrders.size) {
+            val cleaned = overrideOrders.filterNot(Order::isDemo).map(::cleanRecommendationEvents)
+            if (cleaned != overrideOrders) {
                 saveOrders(cleaned)
             }
             return cleaned
@@ -809,8 +895,8 @@ class LocalOrderRepository internal constructor(
             val content = runCatching { storageFile.readText() }.getOrNull()
             if (!content.isNullOrBlank()) {
                 val decoded = decodeOrders(content)
-                val cleaned = decoded.filterNot(Order::isDemo)
-                if (cleaned.size != decoded.size) {
+                val cleaned = decoded.filterNot(Order::isDemo).map(::cleanRecommendationEvents)
+                if (cleaned != decoded) {
                     saveOrders(cleaned)
                 }
                 return cleaned
@@ -820,13 +906,13 @@ class LocalOrderRepository internal constructor(
         val legacy = legacyJsonProvider()
         if (!legacy.isNullOrBlank()) {
             val decoded = decodeOrders(legacy)
-            val migrated = decoded.filterNot(Order::isDemo)
+            val migrated = decoded.filterNot(Order::isDemo).map(::cleanRecommendationEvents)
             saveOrders(migrated)
             legacyJsonCleaner()
             return migrated
         }
 
-        val sampleOrders = seedDemoOrders().filterNot(Order::isDemo)
+        val sampleOrders = seedDemoOrders().filterNot(Order::isDemo).map(::cleanRecommendationEvents)
         if (sampleOrders.isNotEmpty()) {
             saveOrders(sampleOrders)
         }
@@ -848,17 +934,31 @@ class LocalOrderRepository internal constructor(
         }
     }
 
+    /** 仅清理有明确商品推荐特征的事件，保留城市轨迹、客服说明和人工摘要。 */
+    private fun cleanRecommendationEvents(order: Order): Order {
+        val shipment = cleanRecommendationEvents(order.shipment)
+        return if (shipment == order.shipment) order else order.copy(shipment = shipment)
+    }
+
+    private fun cleanRecommendationEvents(shipment: Shipment?): Shipment? {
+        if (shipment == null) return null
+        val events = shipment.events.filterNot { WebSyncPayloadDecoder.isRecommendationText(it.description) }
+        return if (events == shipment.events) shipment else shipment.copy(events = events)
+    }
+
     private fun mergeShipment(existing: Shipment?, incoming: Shipment?): Shipment? {
-        if (existing == null) return incoming
-        if (incoming == null) return existing
-        val events = (existing.events + incoming.events)
+        val cleanExisting = cleanRecommendationEvents(existing)
+        val cleanIncoming = cleanRecommendationEvents(incoming)
+        if (cleanExisting == null) return cleanIncoming
+        if (cleanIncoming == null) return cleanExisting
+        val events = (cleanExisting.events + cleanIncoming.events)
             .distinctBy { it.occurredAt to it.description }
             .sortedByDescending(ShipmentEvent::occurredAt)
-        return incoming.copy(
-            company = incoming.displayCarrier ?: existing.company,
-            trackingNo = incoming.trackingNo.ifBlank { existing.trackingNo },
-            pickupCode = incoming.pickupCode ?: existing.pickupCode,
-            pickupStation = selectMoreSpecificStation(existing.pickupStation, incoming.pickupStation),
+        return cleanIncoming.copy(
+            company = cleanIncoming.displayCarrier ?: cleanExisting.company,
+            trackingNo = cleanIncoming.trackingNo.ifBlank { cleanExisting.trackingNo },
+            pickupCode = cleanIncoming.pickupCode ?: cleanExisting.pickupCode,
+            pickupStation = selectMoreSpecificStation(cleanExisting.pickupStation, cleanIncoming.pickupStation),
             events = events,
         )
     }

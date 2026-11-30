@@ -37,8 +37,9 @@ object SyncPolicy {
         attempts: Int,
         lastAttemptMs: Long,
         nowMs: Long,
+        riskChallenge: Boolean = false,
     ): Boolean {
-        if (isLoginPage || loginRequired || isOrderPage || !hasAuthSignal) return false
+        if (riskChallenge || isLoginPage || loginRequired || isOrderPage || !hasAuthSignal) return false
         if (attempts >= MAX_AUTO_NAV_TO_ORDERS) return false
         return lastAttemptMs <= 0L || (nowMs - lastAttemptMs) >= AUTO_NAV_COOLDOWN_MS
     }

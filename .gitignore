@@ -17,3 +17,4 @@ pdd-*.png
 scroll-check.png
 web-viewport.png
 web-viewport.xml
+.playwright-mcp/

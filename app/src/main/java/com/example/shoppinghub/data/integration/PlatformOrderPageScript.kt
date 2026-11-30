@@ -19,6 +19,203 @@ object PlatformOrderPageScript {
         ShoppingPlatform.DOUYIN to setOf("douyin.com", "jinritemai.com"),
     )
 
+    private val ORDER_DATA_SCOPE_SCRIPT = """
+        const isRecommendationKey = (key) => /recommend|suggest|guess|related|similar|hot.?goods|hot.?sale|more.?goods|feeds?/i.test(key);
+        const orderIdOf = (value) => {
+          const id = value?.orderNumber ?? value?.orderSn ?? value?.order_sn ?? value?.bizOrderId ?? value?.biz_order_id ?? value?.dealId ?? value?.orderId ?? value?.order_id;
+          return id != null && typeof id !== 'object' ? String(id) : '';
+        };
+        const orderDataFor = (value, expectedId) => value &&
+          (!expectedId || !orderIdOf(value) || orderIdOf(value) === String(expectedId)) ? value : null;
+        const orderDataEntries = (value, expectedId) => Object.entries(value).filter(([key, child]) =>
+          !isRecommendationKey(key) && child && typeof child === 'object' &&
+          orderDataFor(child, expectedId));
+        const orderItemsOf = (value, expectedId) => {
+          for (const key of ['orderGoods', 'order_goods', 'subOrders', 'productList', 'wareInfoList']) {
+            if (Array.isArray(value?.[key])) return value[key].filter((item) => orderDataFor(item, expectedId));
+          }
+          return [];
+        };
+        const scopeOrderData = (root, expectedId) => {
+          if (!root || typeof root !== 'object') return null;
+          if (!expectedId) return root;
+          const ownId = orderIdOf(root);
+          if (ownId) return ownId === expectedId ? root : null;
+          const queue = [root];
+          const seen = new Set();
+          let foundOtherOrder = false;
+          while (queue.length && seen.size < 1500) {
+            const value = queue.shift();
+            if (!value || typeof value !== 'object' || seen.has(value)) continue;
+            seen.add(value);
+            const id = orderIdOf(value);
+            if (id === expectedId) return value;
+            if (id) { foundOtherOrder = true; continue; }
+            for (const [key, child] of Object.entries(value)) {
+              if (key === 'mainOrders' && Array.isArray(child)) {
+                for (const order of child) {
+                  const mainId = String(order?.id || order?.orderInfo?.id || orderIdOf(order));
+                  if (mainId === expectedId) return order;
+                  if (mainId) foundOtherOrder = true;
+                  else if (order && typeof order === 'object') queue.push(order);
+                }
+                continue;
+              }
+              if (!isRecommendationKey(key) && child && typeof child === 'object') queue.push(child);
+            }
+          }
+          return foundOtherOrder ? null : root;
+        };
+    """.trimIndent()
+
+    private val ORDER_IMAGE_SOURCE_SCRIPT = """
+        const orderProductSelector = '[class*="order-product"], [class*="orderProduct"], [class*="order-goods"], [class*="orderGoods"], .trade-bought-list-order-info';
+        const isRecommendationImage = (el) => {
+          for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+            const attrs = ['class', 'id', 'data-module', 'data-component'].map((key) => cur.getAttribute(key) || '').join(' ');
+            if (/recommend|suggest|guess|related|similar|feed|猜你喜欢|为你推荐/i.test(attrs)) return true;
+          }
+          return false;
+        };
+        const imageBelongsToOrder = (el, expectedId) => {
+          const owner = el.closest('[data-order-id], [data-order-sn], [data-orderid], [id^="shopOrderContainer_"]');
+          const id = owner && (owner.getAttribute('data-order-id') || owner.getAttribute('data-order-sn') ||
+            owner.getAttribute('data-orderid') || (owner.id.match(/^shopOrderContainer_([A-Za-z0-9-]{6,})$/) || [])[1]);
+          return !expectedId || !id || id === expectedId;
+        };
+        const orderImageSource = (el, normalize, allowBackground = false) => {
+          if (isRecommendationImage(el)) return '';
+          const attrs = ['data-lazy-img', 'data-src', 'data-original', 'data-lazy', 'data-ks-lazyload',
+            'data-lazyload', 'data-img', 'data-url', 'err-poster'];
+          for (const raw of [...attrs.map((key) => el.getAttribute(key)), el.currentSrc, el.getAttribute('src')]) {
+            const candidate = normalize(raw);
+            if (candidate) return candidate;
+          }
+          for (const name of ['srcset', 'data-srcset']) {
+            for (const entry of String(el.getAttribute(name) || '').split(',')) {
+              const candidate = normalize(entry.trim().split(/\s+/)[0]);
+              if (candidate) return candidate;
+            }
+          }
+          if (allowBackground) {
+            try {
+              const background = getComputedStyle(el).backgroundImage || el.style?.backgroundImage || '';
+              const match = background.match(/url\((['"]?)(.*?)\1\)/i);
+              if (match) return normalize(match[2]);
+            } catch (_) {}
+          }
+          return '';
+        };
+        const orderBackgroundNodes = (root) => {
+          const regions = [...(root.matches?.(orderProductSelector) ? [root] : []), ...root.querySelectorAll(orderProductSelector)];
+          return Array.from(new Set(regions.flatMap((region) => [region, ...region.querySelectorAll('*')])));
+        };
+    """.trimIndent()
+
+    private val ORDER_DOM_SCOPE_SCRIPT = """
+        const scopedOrderDom = (doc, expectedId) => {
+          const body = doc.body;
+          if (!body) return { text: '', querySelectorAll: () => [] };
+          const blocked = new Set();
+          const recommendationAttrs = /recommend|suggest|guess|related|similar|feed|猜你喜欢|为你推荐/i;
+          const productHref = /(?:^|\/)(?:goods\d*\.html(?:[?#]|$)|goods\/|item\.htm(?:[?#]|$)|product\/|sku\/)|[?&](?:goods_id|goodsId|skuId)=|\/\/item\.jd\.com\/\d+\.html/i;
+          const orderLabel = /(?:订单号|订单编号|交易单号|运单号|物流单号|快递单号)\s*[:：]?/;
+          const traceAction = /(?:快件|包裹|快递|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:已签收|派送中|正在派送|已揽收|已发出)/;
+          const traceTime = /(?:20\d{2}[-/])?\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}|(?:今天|昨天)\s+\d{1,2}:\d{2}/;
+          const textOf = (el) => String(el?.innerText || el?.textContent || '').trim();
+          const orderAttrs = '[data-order-id], [data-order-sn], [data-orderid]';
+          const orderProductAttrs = '[class*="order-product"], [class*="orderProduct"], [class*="order-goods"], [class*="orderGoods"]';
+          const domOrderId = (el) => el && (el.getAttribute('data-order-id') || el.getAttribute('data-order-sn') || el.getAttribute('data-orderid'));
+          const logisticsPage = /goods_express|logistics|express|trace|track/i.test(String(doc.location?.href || location.href));
+          const singleProductCard = (el) => el && el.querySelectorAll('img').length === 1 &&
+            !el.querySelector(orderAttrs) && /[¥￥]\s*\d+(?:\.\d{1,2})?/.test(textOf(el)) &&
+            !orderLabel.test(textOf(el)) && !traceAction.test(textOf(el));
+          const isCurrentOrderProduct = (el, card = el) => {
+            const container = el.closest(orderAttrs);
+            if (!expectedId || domOrderId(container) !== expectedId) return false;
+            // 明确的订单商品区可包含多件商品，不受推荐区商品链接数量影响。
+            if (el.closest(orderProductAttrs)) return true;
+            if (singleProductCard(container)) return true;
+            // 普通详情卡需要当前订单编号、唯一商品区和收货字段共同佐证。
+            return !logisticsPage && singleProductCard(card) && container.querySelectorAll('img').length === 1 &&
+              orderLabel.test(textOf(container)) && textOf(container).includes(expectedId) &&
+              /(?:收货地址|收货信息|配送地址)\s*[:：]?/.test(textOf(card));
+          };
+          for (const el of doc.querySelectorAll('[class], [id], [data-module], [data-component]')) {
+            const attrs = ['class', 'id', 'data-module', 'data-component'].map((key) => el.getAttribute(key) || '').join(' ');
+            if (recommendationAttrs.test(attrs)) blocked.add(el);
+          }
+          for (const image of doc.querySelectorAll('img')) {
+            // 部分平台商品推荐使用普通 div 点击事件，没有链接或可识别的推荐标题。
+            for (let card = image.parentElement; card && card !== body; card = card.parentElement) {
+              const text = textOf(card);
+              if (orderLabel.test(text) || (traceAction.test(text) && traceTime.test(text))) break;
+              if (!/[¥￥]\s*\d+(?:\.\d{1,2})?/.test(text) || text.length < 8) continue;
+              if (!isCurrentOrderProduct(image, card)) blocked.add(card);
+              break;
+            }
+          }
+          for (const link of doc.querySelectorAll('a[href]')) {
+            if (!productHref.test(link.getAttribute('href') || '')) continue;
+            const orderContainer = link.closest('[data-order-id], [data-order-sn], [data-orderid]');
+            const containerId = orderContainer && (orderContainer.getAttribute('data-order-id') ||
+              orderContainer.getAttribute('data-order-sn') || orderContainer.getAttribute('data-orderid'));
+            const productLinks = orderContainer ? Array.from(orderContainer.querySelectorAll('a[href]'))
+              .filter((el) => productHref.test(el.getAttribute('href') || '')) : [];
+            const productUrls = new Set(productLinks.map((el) => el.getAttribute('href')));
+            if (isCurrentOrderProduct(link) ||
+                (expectedId && containerId === expectedId && productUrls.size === 1 && !logisticsPage)) continue;
+            let card = link;
+            // 推荐卡可能没有语义类名，沿商品链接向上找到与订单/运单内容分开的分支。
+            while (card.parentElement && card.parentElement !== body) {
+              const parent = card.parentElement;
+              if (orderLabel.test(textOf(parent)) || (expectedId && textOf(parent).includes(expectedId)) ||
+                  (expectedId && domOrderId(parent) === expectedId) || parent.querySelector(orderProductAttrs)) break;
+              card = parent;
+            }
+            blocked.add(card);
+          }
+          const isBlocked = (el) => {
+            for (let cur = el; cur && cur !== body; cur = cur.parentElement) {
+              if (blocked.has(cur)) return true;
+            }
+            return false;
+          };
+          const roots = [];
+          const addRoot = (root) => {
+            if (root && root !== body && !isBlocked(root) && !roots.includes(root)) roots.push(root);
+          };
+          for (const el of doc.querySelectorAll('[data-order-id], [data-order-sn], [data-orderid]')) {
+            const id = el.getAttribute('data-order-id') || el.getAttribute('data-order-sn') || el.getAttribute('data-orderid');
+            if (expectedId && id === expectedId) addRoot(el);
+            else if (id) blocked.add(el);
+          }
+          for (const el of doc.querySelectorAll('div, span, p, section, main, li, td')) {
+            if (isBlocked(el)) continue;
+            const text = textOf(el);
+            if (!text || text.length > 240 || (el.children.length && Array.from(el.children).some((child) => textOf(child) === text))) continue;
+            if (orderLabel.test(text) || /^(?:收货地址|收货信息|配送地址|收货人|取件码|提货码)\s*[:：]?/.test(text) ||
+                (traceAction.test(text) && traceTime.test(textOf(el.parentElement)))) {
+              const parent = el.parentElement;
+              addRoot(parent && parent !== body && textOf(parent).length <= 2500 ? parent : el);
+            }
+          }
+          const readText = (node) => {
+            if (node.nodeType === 3) return node.textContent || '';
+            if (node.nodeType !== 1 || isBlocked(node) || /^(?:SCRIPT|STYLE|NOSCRIPT)$/.test(node.tagName)) return '';
+            return Array.from(node.childNodes).map(readText).filter(Boolean).join('\n');
+          };
+          const outerRoots = roots.filter((root) => !roots.some((other) => other !== root && other.contains(root)));
+          return {
+            text: outerRoots.map(readText).join('\n'),
+            textOf: readText,
+            contains: (el) => !isBlocked(el) && outerRoots.some((root) => root === el || root.contains(el)),
+            querySelectorAll: (selector) => Array.from(new Set(outerRoots.flatMap((root) =>
+              [root, ...root.querySelectorAll(selector)].filter((el) => el.matches(selector) && !isBlocked(el))))),
+          };
+        };
+    """.trimIndent()
+
     /**
      * Idempotent fetch/XHR hook injected on page start to capture structured order API responses
      * (JD, Taobao/Tmall MTOP, PDD, Douyin) without altering page behavior.
@@ -30,6 +227,7 @@ object PlatformOrderPageScript {
             window.__shoppingHubNetHookInstalled = true;
             const store = window.__shoppingHubCapturedOrders || (window.__shoppingHubCapturedOrders = new Map());
             const detailStore = window.__shoppingHubCapturedDetails || (window.__shoppingHubCapturedDetails = new Map());
+            $ORDER_DATA_SCOPE_SCRIPT
             const clean = (v, limit = 120) => String(v == null ? '' : v).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().slice(0, limit);
             const normImg = (raw) => {
               const u = String(raw || '').trim();
@@ -57,6 +255,7 @@ object PlatformOrderPageScript {
               const s = clean(raw, 120);
               if (s.length < 6) return false;
               if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照|运费险|隐私保护/.test(s)) return false;
+              if (/(?:快件|包裹|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:已签收|派送中|正在派送|已揽收|已发出)|(?:运单号|物流单号|快递单号)\s*[:：]?/.test(s)) return false;
               const tokens = ['省', '市', '区', '县', '镇', '乡', '村', '路', '街', '道', '巷', '弄', '号', '栋', '楼', '单元', '室', '园', '苑', '小区', '广场', '大厦', '座', '层'];
               const hits = tokens.filter((t) => s.includes(t)).length;
               if (hits >= 2) return true;
@@ -64,6 +263,26 @@ object PlatformOrderPageScript {
               const hasNumOrMask = /1\d{2}\*{2,4}\d{3,4}|\d|\*/.test(s);
               if (hasAdmin && (hasNumOrMask || s.length >= 8)) return true;
               return s.includes('*') && hits >= 1 && s.length >= 7;
+            };
+            const addressValue = (value) => clean(
+              value && typeof value === 'object' ? (value.name ?? value.value ?? value.text ?? '') : value,
+              120,
+            );
+            const selectAddressSource = (...sources) => {
+              const result = {};
+              const fields = [
+                'province', 'provinceName', 'province_name', 'city', 'cityName', 'city_name',
+                'area', 'areaName', 'area_name', 'district', 'districtName', 'district_name', 'county',
+                'town', 'townName', 'town_name', 'street', 'streetName', 'street_name',
+                'address', 'fullAddress', 'full_address', 'addressDetail', 'address_detail',
+                'detailAddress', 'detail_address', 'consigneeAddress', 'receiverAddress',
+              ];
+              for (const source of sources) {
+                const candidate = typeof source === 'string' ? { address: source } : source;
+                if (!candidate || typeof candidate !== 'object' || !fields.some((field) => addressValue(candidate[field]))) continue;
+                Object.assign(result, candidate);
+              }
+              return result;
             };
             const normDetailUrl = (raw) => {
               const u = String(raw || '').trim();
@@ -85,7 +304,7 @@ object PlatformOrderPageScript {
               const pickupStation = clean(detail.pickupStation, 80);
               const title = clean(detail.title, 100);
               const etaHint = clean(detail.etaHint, 40);
-              const events = Array.isArray(detail.events) ? detail.events.filter((e) => e && e.context).slice(0, 15) : [];
+              const events = Array.isArray(detail.events) ? detail.events.filter((e) => e && e.context) : [];
               if (!shippingAddress && !carrier && !trackingNo && !pickupCode && !pickupStation && !imageUrl && events.length === 0 && !etaHint) return;
               const prev = detailStore.get(id) || {};
               const prevEvents = Array.isArray(prev.events) ? prev.events : [];
@@ -170,64 +389,59 @@ object PlatformOrderPageScript {
               try { return JSON.parse(trimmed); } catch (_) { return null; }
             };
             const extractIdFromUrl = (url) => {
-              const m = String(url || '').match(/(?:order_sn|orderSn|bizOrderId|biz_order_id|orderid|orderId|dealId|deal_id)=([A-Za-z0-9-]{6,})/i);
+              const m = String(url || '').match(/(?:trade_id|tradeId|order_sn|orderSn|bizOrderId|biz_order_id|orderid|orderId|dealId|deal_id)=([A-Za-z0-9-]{6,})/i);
               return m ? m[1] : '';
             };
             const collectFromJson = (root, reqUrl) => {
               if (!root || typeof root !== 'object') return;
               const urlOrderId = extractIdFromUrl(reqUrl);
-              const findRootOrderId = (obj) => {
-                if (urlOrderId) return urlOrderId;
-                const q = [obj];
-                const s = new Set();
-                let n = 0;
-                while (q.length > 0 && n < 80) {
-                  n++;
-                  const node = q.shift();
-                  if (!node || typeof node !== 'object' || s.has(node)) continue;
-                  s.add(node);
-                  const idVal = node.orderSn ?? node.order_sn ?? node.bizOrderId ?? node.dealId ?? node.orderId;
-                  if (idVal && typeof idVal !== 'object' && String(idVal).length >= 6) return String(idVal);
-                  for (const v of Object.values(node)) {
-                    if (v && typeof v === 'object') q.push(v);
-                  }
-                }
-                return '';
-              };
-              const rootOrderId = findRootOrderId(root);
               const seen = new Set();
-              const queue = [root];
+              const queue = [{ value: root, orderId: urlOrderId }];
               let steps = 0;
               while (queue.length > 0 && steps < 1500) {
                 steps++;
-                const cur = queue.shift();
+                const entry = queue.shift();
+                const cur = entry.value;
                 if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+                const localOrderId = orderIdOf(cur);
+                if (entry.orderId && localOrderId && localOrderId !== entry.orderId) continue;
+                const rootOrderId = localOrderId || entry.orderId;
                 seen.add(cur);
 
                 // Taobao / Tmall mainOrders
                 if (Array.isArray(cur.mainOrders)) {
                   for (const o of cur.mainOrders) {
+                    const id = String(o?.id || o?.orderInfo?.id || '');
+                    if (rootOrderId && id && id !== rootOrderId) continue;
                     const subs = Array.isArray(o?.subOrders) ? o.subOrders : [];
                     const titles = subs.map((s) => clean(s?.itemInfo?.title, 80)).filter(Boolean);
                     const sku = subs[0]?.itemInfo?.skuText;
                     const variant = Array.isArray(sku) ? sku.map((k) => clean((k.name || '') + ':' + (k.value || ''), 30)).join(' ') : clean(sku, 60);
                     const qty = subs.reduce((sum, s) => sum + (Number(s?.quantity) || 1), 0);
-                    const delivery = o?.deliveryInfo || o?.addressInfo || o?.receiverInfo || {};
-                    const logistics = o?.logisticsInfo || {};
-                    const rawFullAddr = typeof delivery.address === 'string' ? delivery.address : (typeof delivery.fullAddress === 'string' ? delivery.fullAddress : '');
+                    const delivery = selectAddressSource(o?.receiverInfo, o?.addressInfo, o?.deliveryInfo);
+                    const logistics = orderDataFor(o?.logisticsInfo, id) || {};
+                    const rawFullAddr = [delivery.address, delivery.fullAddress, delivery.full_address,
+                      delivery.addressDetail, delivery.address_detail, delivery.detailAddress, delivery.detail_address]
+                      .map(addressValue).find(Boolean) || '';
                     const addrParts = [
-                      delivery.province, delivery.city, delivery.area || delivery.district,
-                      delivery.town, delivery.addressDetail || delivery.detailAddress || delivery.fullAddress || delivery.address,
+                      addressValue(delivery.province || delivery.provinceName || delivery.province_name),
+                      addressValue(delivery.city || delivery.cityName || delivery.city_name),
+                      addressValue(delivery.area || delivery.district || delivery.districtName || delivery.district_name || delivery.county),
+                      addressValue(delivery.town || delivery.townName || delivery.town_name || delivery.street || delivery.streetName),
+                      rawFullAddr,
                     ].filter(Boolean).join('');
                     const addrBody = rawFullAddr.length >= addrParts.length ? rawFullAddr : addrParts;
-                    const receiver = [delivery.fullName || delivery.name || delivery.receiverName, delivery.mobile || delivery.phone].filter(Boolean).join(' ');
+                    const receiver = [
+                      addressValue(delivery.fullName || delivery.fullname || delivery.name || delivery.receiverName || delivery.receiver_name),
+                      addressValue(delivery.mobile || delivery.phone || delivery.tel),
+                    ].filter(Boolean).join(' ');
                     const shippingAddress = isValidAddr(addrBody)
                       ? clean(receiver && !addrBody.includes(receiver) ? addrBody + '（' + receiver + '）' : addrBody, 120)
                       : '';
                     const ops = Array.isArray(o?.statusInfo?.operations) ? o.statusInfo.operations : [];
                     const detailOp = ops.find((op) => /detail|订单详情/i.test(String(op?.text || '') + ' ' + String(op?.url || '')));
                     putOrder({
-                      orderId: o?.id || o?.orderInfo?.id,
+                      orderId: id,
                       title: titles.join('、'),
                       variant,
                       quantity: qty,
@@ -236,7 +450,8 @@ object PlatformOrderPageScript {
                       createdAt: o?.orderInfo?.createTime,
                       carrier: delivery.shipType || logistics.companyName || logistics.cpName,
                       trackingNo: delivery.mailNo || logistics.mailNo || logistics.logisticsNum,
-                      imageUrl: subs[0]?.itemInfo?.pic || subs[0]?.itemInfo?.picUrl,
+                      imageUrl: subs[0]?.itemInfo?.pic || subs[0]?.itemInfo?.picUrl || subs[0]?.itemInfo?.pic_url ||
+                        subs[0]?.itemInfo?.imageUrl || subs[0]?.itemInfo?.image_url,
                       shippingAddress,
                       detailUrl: detailOp?.url || o?.orderInfo?.detailUrl || '',
                     });
@@ -249,15 +464,20 @@ object PlatformOrderPageScript {
                       const wares = Array.isArray(o?.productList) ? o.productList : (Array.isArray(o?.wareInfoList) ? o.wareInfoList : []);
                       const titles = wares.map((w) => clean(w?.name || w?.wname || w?.title, 80)).filter(Boolean);
                       const variant = clean(wares[0]?.spec || wares[0]?.extInfo || [wares[0]?.color, wares[0]?.size].filter(Boolean).join(' '), 60);
-                      const consignee = o?.consigneeInfo || o?.addressInfo || {};
+                      const consignee = selectAddressSource(o?.addressInfo, o?.consigneeInfo);
                       const addrText = [
-                        consignee.province || o?.provinceName,
-                        consignee.city || o?.cityName,
-                        consignee.county || consignee.area || o?.countyName,
-                        consignee.town || o?.townName,
-                        consignee.fullAddress || consignee.address || o?.address || o?.detailAddress,
+                        addressValue(consignee.province || consignee.provinceName || consignee.province_name || o?.provinceName),
+                        addressValue(consignee.city || consignee.cityName || consignee.city_name || o?.cityName),
+                        addressValue(consignee.county || consignee.area || consignee.district || consignee.districtName || o?.countyName),
+                        addressValue(consignee.town || consignee.townName || consignee.town_name || o?.townName),
+                        addressValue(consignee.fullAddress || consignee.full_address || consignee.address ||
+                          consignee.addressDetail || consignee.address_detail || consignee.detailAddress || consignee.detail_address ||
+                          o?.address || o?.detailAddress),
                       ].filter(Boolean).join('');
-                      const receiver = [consignee.fullname || consignee.name || o?.consigneeName, consignee.mobile || consignee.phone || o?.mobile].filter(Boolean).join(' ');
+                      const receiver = [
+                        addressValue(consignee.fullname || consignee.fullName || consignee.name || consignee.receiverName || o?.consigneeName),
+                        addressValue(consignee.mobile || consignee.phone || o?.mobile),
+                      ].filter(Boolean).join(' ');
                       const shippingAddress = isValidAddr(addrText)
                         ? clean(receiver && !addrText.includes(receiver) ? addrText + '（' + receiver + '）' : addrText, 120)
                         : '';
@@ -401,7 +621,8 @@ object PlatformOrderPageScript {
                   const addr = isValidAddr(region)
                     ? clean(recv && !region.includes(recv) ? region + '（' + recv + '）' : region, 120)
                     : '';
-                  const logs = cur.logisticsInfo || cur.expressInfo || cur.express_info || cur;
+                  const logs = orderDataFor(cur.logisticsInfo, effectiveId) || orderDataFor(cur.expressInfo, effectiveId) ||
+                    orderDataFor(cur.express_info, effectiveId) || cur;
                   const pCode = clean(logs?.pickupCode ?? logs?.pickup_code ?? logs?.pickUpCode ?? logs?.takeCode ?? cur.pickupCode ?? cur.pickup_code, 30);
                   const pStation = clean(logs?.stationName ?? logs?.station_name ?? logs?.pickupAddress ?? logs?.pickup_address ?? logs?.stationAddress ?? cur.stationName ?? cur.station_name, 80);
                   const track = clean(logs?.trackingNumber ?? logs?.tracking_number ?? logs?.waybillCode ?? logs?.mailNo ?? logs?.logisticsNum ?? logs?.shippingId ?? logs?.shipping_id ?? cur.trackingNumber ?? cur.tracking_number, 80);
@@ -413,12 +634,12 @@ object PlatformOrderPageScript {
                     : (Array.isArray(cur.trackList) ? cur.trackList
                     : (Array.isArray(logs?.traces) ? logs.traces
                     : (Array.isArray(logs?.track_list) ? logs.track_list : []))))));
-                  const traceEvents = rawTraces.map((tr) => {
+                  const traceEvents = rawTraces.filter((tr) => orderDataFor(tr, effectiveId)).map((tr) => {
                     const desc = clean(tr?.info ?? tr?.context ?? tr?.desc ?? tr?.statusDesc ?? tr?.statusDescText ?? tr?.content ?? tr?.message, 160);
                     const tm = clean(tr?.time ?? tr?.ftime ?? tr?.opTime ?? tr?.createTime ?? tr?.occurTime ?? tr?.msgTime, 32);
                     const loc = clean(tr?.city ?? tr?.areaName ?? tr?.location, 30);
                     return desc ? { time: tm, context: desc, location: loc } : null;
-                  }).filter(Boolean).slice(0, 15);
+                  }).filter(Boolean);
                   const etaHint = clean(logs?.promiseTimeDesc ?? logs?.etaDesc ?? cur.promiseTimeDesc ?? cur.deliveryTimeDesc, 40);
                   const goods = Array.isArray(cur.orderGoods) ? cur.orderGoods : (Array.isArray(cur.order_goods) ? cur.order_goods : (Array.isArray(cur.subOrders) ? cur.subOrders : (Array.isArray(cur.productList) ? cur.productList : (Array.isArray(cur.wareInfoList) ? cur.wareInfoList : []))));
                   const img = goods[0]?.thumbUrl ?? goods[0]?.thumb_url ?? goods[0]?.hdThumbUrl ?? goods[0]?.itemInfo?.pic ?? goods[0]?.img ?? goods[0]?.imageurl ?? goods[0]?.imgUrl ?? goods[0]?.imgPath ?? goods[0]?.imagePath ?? goods[0]?.wareImg ?? goods[0]?.skuImg ?? goods[0]?.picUrl ?? '';
@@ -439,8 +660,15 @@ object PlatformOrderPageScript {
                   }
                 }
 
-                for (const val of Object.values(cur)) {
-                  if (val && typeof val === 'object') queue.push(val);
+                for (const [key, child] of orderDataEntries(cur, rootOrderId)) {
+                  if (key === 'mainOrders' && Array.isArray(child)) {
+                    for (const order of child) {
+                      const id = String(order?.id || order?.orderInfo?.id || rootOrderId || '');
+                      if (!rootOrderId || id === rootOrderId) queue.push({ value: order, orderId: id });
+                    }
+                  } else {
+                    queue.push({ value: child, orderId: rootOrderId });
+                  }
                 }
               }
             };
@@ -502,6 +730,7 @@ object PlatformOrderPageScript {
         (() => {
           const mode = '$mode';
           const autoScroll = $autoScroll;
+          $ORDER_IMAGE_SOURCE_SCRIPT
           const orderPattern = /(?:订单号|订单编号|交易单号|订单ID)\s*[:：]?\s*([A-Za-z0-9-]{6,})/g;
           const trackingPattern = /(?:运单号|物流单号|快递单号)\s*[:：]?\s*([A-Za-z0-9-]{8,})/;
           const carrierNames = ['顺丰速运', '顺丰', '中通快递', '中通', '圆通速递', '圆通', '申通快递', '申通', '韵达快递', '韵达', '百世快递', '百世', '中国邮政', '邮政', '京东物流', '京东快递', '极兔速递', '极兔', '菜鸟裹裹', '德邦快递', '德邦'];
@@ -552,6 +781,7 @@ object PlatformOrderPageScript {
             const s = clean(raw, 120);
             if (s.length < 6) return false;
             if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照|运费险|隐私保护/.test(s)) return false;
+            if (/(?:快件|包裹|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:已签收|派送中|正在派送|已揽收|已发出)|(?:运单号|物流单号|快递单号)\s*[:：]?/.test(s)) return false;
             const tokens = ['省', '市', '区', '县', '镇', '乡', '村', '路', '街', '道', '巷', '弄', '号', '栋', '楼', '单元', '室', '园', '苑', '小区', '广场', '大厦', '座', '层'];
             const hits = tokens.filter((t) => s.includes(t)).length;
             if (hits >= 2) return true;
@@ -568,45 +798,31 @@ object PlatformOrderPageScript {
             if (u.startsWith('/')) return location.origin + u;
             return u.startsWith('https://') ? u : '';
           };
-          const pickFromSrcset = (rawSet) => {
-            const first = String(rawSet || '').split(',')[0]?.trim().split(/\s+/)[0] || '';
-            return normalizeImg(first);
-          };
           const pickImg = (root, selectors) => {
+            const expectedId = root.getAttribute('data-order-id') || root.getAttribute('data-order-sn') ||
+              root.getAttribute('data-orderid') || root.getAttribute('data-id') ||
+              ((root.innerText || '').match(/(?:订单号|订单编号|交易单号|订单ID)\s*[:：]?\s*([A-Za-z0-9-]{6,})/) || [])[1] || '';
             for (const sel of selectors) {
               const els = root.querySelectorAll(sel);
               for (const el of els) {
-                if (el.naturalWidth > 0 && el.naturalWidth < 28 && el.naturalHeight < 28) continue;
-                const attrs = [
-                  el.getAttribute('data-lazy-img'),
-                  el.getAttribute('data-src'),
-                  el.getAttribute('data-original'),
-                  el.getAttribute('data-lazy'),
-                  el.getAttribute('data-img'),
-                  el.getAttribute('data-url'),
-                  el.getAttribute('err-poster'),
-                  el.currentSrc,
-                  el.getAttribute('src'),
-                ];
-                for (const rawAttr of attrs) {
-                  const candidate = normalizeImg(rawAttr);
-                  if (candidate) return candidate;
-                }
-                const fromSrcset = pickFromSrcset(el.getAttribute('srcset') || el.getAttribute('data-srcset'));
-                if (fromSrcset) return fromSrcset;
-                try {
-                  const bg = getComputedStyle(el).backgroundImage || '';
-                  const m = bg.match(/url\((['"]?)(.*?)\1\)/i);
-                  if (m) {
-                    const fromBg = normalizeImg(m[2]);
-                    if (fromBg) return fromBg;
-                  }
-                } catch (_) {}
+                if (!imageBelongsToOrder(el, expectedId)) continue;
+                const rect = el.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0 || rect.width <= 32 || rect.height <= 32) continue;
+                const candidate = orderImageSource(el, normalizeImg);
+                if (candidate) return candidate;
               }
             }
-            const sources = root.querySelectorAll('picture source[srcset]');
+            const sources = root.querySelectorAll('picture source[srcset], picture source[data-srcset]');
             for (const srcEl of sources) {
-              const candidate = pickFromSrcset(srcEl.getAttribute('srcset'));
+              if (!imageBelongsToOrder(srcEl, expectedId)) continue;
+              const candidate = orderImageSource(srcEl, normalizeImg);
+              if (candidate) return candidate;
+            }
+            for (const el of orderBackgroundNodes(root)) {
+              if (!imageBelongsToOrder(el, expectedId)) continue;
+              const rect = el.getBoundingClientRect();
+              if (rect.width <= 32 || rect.height <= 32) continue;
+              const candidate = orderImageSource(el, normalizeImg, true);
               if (candidate) return candidate;
             }
             return '';
@@ -632,7 +848,7 @@ object PlatformOrderPageScript {
               carrier: prev.carrier || clean(item.carrier, 40),
               trackingNo: prev.trackingNo || clean(item.trackingNo, 80),
               event: prev.event || clean(item.event, 120),
-              imageUrl: prev.imageUrl || normImageUrl,
+              imageUrl: normImageUrl || prev.imageUrl,
               shippingAddress: prev.shippingAddress || (isValidAddr(item.shippingAddress) ? clean(item.shippingAddress, 120) : ''),
               detailUrl: prev.detailUrl || normDetailUrl(item.detailUrl),
             });
@@ -739,7 +955,8 @@ object PlatformOrderPageScript {
                   ? firstSku.map((k) => clean((k.name || '') + ':' + (k.value || ''), 30)).join(' ')
                   : clean(firstSku, 60);
                 const qty = subOrders.reduce((sum, s) => sum + (Number(s.quantity) || 1), 0);
-                const imageUrl = normalizeImg(subOrders[0]?.itemInfo?.pic || subOrders[0]?.itemInfo?.picUrl);
+                const item = subOrders[0]?.itemInfo;
+                const imageUrl = normalizeImg(item?.pic || item?.picUrl || item?.pic_url || item?.imageUrl || item?.image_url);
                 const ops = Array.isArray(order.statusInfo?.operations) ? order.statusInfo.operations : [];
                 const detailOp = ops.find((op) => /detail|订单详情/i.test(String(op?.text || '') + ' ' + String(op?.url || '')));
                 const detailUrl = normDetailUrl(detailOp?.url || order.orderInfo?.detailUrl);
@@ -875,7 +1092,7 @@ object PlatformOrderPageScript {
             });
           const loading = hasVisibleLoadingWidget || hasVisibleLoadingText;
           const riskChallenge = /sec\.taobao\.com|punish|baxia|cfe\.m\.jd\.com|\/verify|captcha/i.test(location.href) ||
-            (structured.size === 0 && byOrder.size === 0 && /请拖动滑块|拖动滑块|人机验证|安全验证|访问过于频繁|验证码验证/.test(bodyText));
+            (structured.size === 0 && byOrder.size === 0 && /请拖动滑块|拖动滑块|滑块验证|人机验证|安全验证|安全校验|语音验证码|语音验证|电话验证码|电话验证|请接听|接听电话|短信验证码|访问过于频繁|验证码验证/.test(bodyText));
 
           let scroller = document.scrollingElement || document.documentElement;
           let maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
@@ -917,12 +1134,19 @@ object PlatformOrderPageScript {
      * 启动同源订单详情异步补抓任务，补充列表页缺失的收货地址、快递单号与商品规格。
      * WebView evaluateJavascript 不等待 Promise，需配合 POLL_DETAIL_ENRICH_SCRIPT 轮询结果。
      */
-    fun startDetailEnrichScript(platform: ShoppingPlatform, orderIds: List<String>): String {
-        val idsJson = org.json.JSONArray(orderIds.take(8)).toString()
+    fun startDetailEnrichScript(
+        platform: ShoppingPlatform,
+        orderIds: List<String>,
+        refreshLogistics: Boolean = false,
+    ): String {
+        val idsJson = org.json.JSONArray(orderIds).toString()
         return """
             (() => {
               const mode = '${platform.name}';
               const ids = $idsJson;
+              const refreshLogistics = $refreshLogistics;
+              $ORDER_DATA_SCOPE_SCRIPT
+              $ORDER_DOM_SCOPE_SCRIPT
               const state = { done: false, patches: [] };
               window.__shoppingHubDetailEnrich = state;
               if (!Array.isArray(ids) || ids.length === 0) {
@@ -956,6 +1180,7 @@ object PlatformOrderPageScript {
                 const s = clean(raw, 120);
                 if (s.length < 6) return false;
                 if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照|运费险|隐私保护/.test(s)) return false;
+                if (/(?:快件|包裹|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:已签收|派送中|正在派送|已揽收|已发出)|(?:运单号|物流单号|快递单号)\s*[:：]?/.test(s)) return false;
                 const tokens = ['省', '市', '区', '县', '镇', '乡', '村', '路', '街', '道', '巷', '弄', '号', '栋', '楼', '单元', '室', '园', '苑', '小区', '广场', '大厦', '座', '层'];
                 const hits = tokens.filter((t) => s.includes(t)).length;
                 if (hits >= 2) return true;
@@ -1016,7 +1241,7 @@ object PlatformOrderPageScript {
                 }
                 return null;
               };
-              const extractAddressFromObj = (root) => {
+              const extractAddressFromObj = (root, expectedId) => {
                 if (!root || typeof root !== 'object') return '';
                 const queue = [root];
                 const seen = new Set();
@@ -1065,8 +1290,8 @@ object PlatformOrderPageScript {
                       return clean(recv && !region.includes(recv) ? region + '（' + recv + '）' : region, 120);
                     }
                   }
-                  for (const v of Object.values(cur)) {
-                    if (v && typeof v === 'object') queue.push(v);
+                  for (const [, child] of orderDataEntries(cur, expectedId)) {
+                    queue.push(child);
                   }
                 }
                 return '';
@@ -1099,34 +1324,39 @@ object PlatformOrderPageScript {
                 let pickupStation = '';
                 let etaHint = '';
                 let events = [];
+                let trustedRaw = '';
                 try {
                   const data = rawText.trim().startsWith('{')
                     ? JSON.parse(rawText)
                     : (extractJsonAfter(rawText, /window\.rawData\s*=\s*/) ||
                        extractJsonAfter(rawText, /window\.__INITIAL_STATE__\s*=\s*/));
                   if (data) {
-                    const info = data?.orderInfo || data?.data?.orderInfo || data?.data || data || {};
-                    addr = extractAddressFromObj(info) || extractAddressFromObj(data);
-                    carrier = clean(info?.shippingName || info?.shipping_name || info?.logisticsCompany || data?.shippingName || data?.shipping_name, 40);
-                    trackingNo = clean(info?.trackingNumber || info?.tracking_number || info?.shippingId || info?.shipping_id || data?.trackingNumber || data?.tracking_number, 60);
+                    const scoped = scopeOrderData(data, id);
+                    if (!scoped) return null;
+                    const dataInfo = orderDataFor(scoped.data, id);
+                    const info = orderDataFor(scoped.orderInfo, id) || orderDataFor(dataInfo?.orderInfo, id) || dataInfo || scoped;
+                    trustedRaw = JSON.stringify(info, (key, value) => isRecommendationKey(key) ||
+                      (value && typeof value === 'object' && orderIdOf(value) && orderIdOf(value) !== id) ? undefined : value);
+                    addr = extractAddressFromObj(info, id);
+                    carrier = clean(info?.shippingName || info?.shipping_name || info?.logisticsCompany, 40);
+                    trackingNo = clean(info?.trackingNumber || info?.tracking_number || info?.shippingId || info?.shipping_id, 60);
                     const g = Array.isArray(info?.orderGoods) ? info.orderGoods[0] : (Array.isArray(info?.order_goods) ? info.order_goods[0] : null);
                     variant = clean(g?.spec || g?.skuSpec || g?.sku_spec, 60);
                     imageUrl = normImg(g?.thumbUrl || g?.thumb_url || g?.hdThumbUrl || g?.hd_thumb_url);
                     pickupCode = clean(info?.pickupCode || info?.pickup_code || info?.pickUpCode, 30);
                     pickupStation = clean(info?.stationName || info?.station_name || info?.pickupAddress || info?.pickup_address, 80);
-                    etaHint = clean(info?.promiseTimeDesc || info?.etaDesc || data?.promiseTimeDesc, 40);
+                    etaHint = clean(info?.promiseTimeDesc || info?.etaDesc, 40);
                     const rawTraces = Array.isArray(info?.traces) ? info.traces
-                      : (Array.isArray(data?.traces) ? data.traces
-                      : (Array.isArray(data?.track_list) ? data.track_list : []));
-                    events = rawTraces.map((tr) => {
+                      : (Array.isArray(info?.track_list) ? info.track_list : []);
+                    events = rawTraces.filter((tr) => orderDataFor(tr, id)).map((tr) => {
                       const desc = clean(tr?.info || tr?.context || tr?.desc || tr?.statusDesc || tr?.content, 160);
                       const tm = clean(tr?.time || tr?.ftime || tr?.opTime || tr?.createTime, 32);
                       return desc ? { time: tm, context: desc } : null;
-                    }).filter(Boolean).slice(0, 15);
+                    }).filter(Boolean);
                   }
                 } catch (_) {}
                 if (!addr) {
-                  const decoded = decodeUnicode(rawText);
+                  const decoded = decodeUnicode(trustedRaw);
                   const mProv = decoded.match(/"province(?:_name|Name)"\s*:\s*"([^"]+)"/);
                   const mCity = decoded.match(/"city(?:_name|Name)"\s*:\s*"([^"]+)"/);
                   const mDist = decoded.match(/"district(?:_name|Name)"\s*:\s*"([^"]+)"/);
@@ -1139,11 +1369,11 @@ object PlatformOrderPageScript {
                   if (isValidAddr(candidateAddr)) addr = candidateAddr;
                 }
                 if (!trackingNo) {
-                  const mTrack = rawText.match(/"(?:tracking_number|trackingNumber|shipping_id|shippingId)"\s*:\s*"([A-Za-z0-9-]{8,})"/);
+                  const mTrack = trustedRaw.match(/"(?:tracking_number|trackingNumber|shipping_id|shippingId)"\s*:\s*"([A-Za-z0-9-]{8,})"/);
                   if (mTrack) trackingNo = clean(mTrack[1], 60);
                 }
                 if (!carrier) {
-                  const mCarr = decodeUnicode(rawText).match(/"(?:shipping_name|shippingName|logisticsCompany)"\s*:\s*"([^"]+)"/);
+                  const mCarr = decodeUnicode(trustedRaw).match(/"(?:shipping_name|shippingName|logisticsCompany)"\s*:\s*"([^"]+)"/);
                   if (mCarr) carrier = clean(mCarr[1], 40);
                 }
                 if (!addr && !trackingNo && !carrier && !variant && !imageUrl && !pickupCode && !pickupStation && events.length === 0 && !etaHint) return null;
@@ -1158,9 +1388,9 @@ object PlatformOrderPageScript {
                 let pickupStation = '';
                 try {
                   const jsonCandidate = extractJsonAfter(html, /(?:window\.__INITIAL_DATA__|window\.data|var\s+data)\s*=\s*/);
-                  if (jsonCandidate) addr = extractAddressFromObj(jsonCandidate);
+                  if (jsonCandidate) addr = extractAddressFromObj(scopeOrderData(jsonCandidate, id), id);
                   const doc = new DOMParser().parseFromString(html, 'text/html');
-                  const rawLines = (doc.body?.innerText || doc.body?.textContent || '')
+                  const rawLines = scopedOrderDom(doc, id).text
                     .replace(/\u00a0/g, ' ').replace(/\r/g, '').split('\n')
                     .map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n').slice(0, 5000);
                   if (!addr) {
@@ -1187,7 +1417,7 @@ object PlatformOrderPageScript {
               const fetchOne = async (id) => {
                 if (window.__shoppingHubCapturedDetails instanceof Map && window.__shoppingHubCapturedDetails.has(id)) {
                   const cached = window.__shoppingHubCapturedDetails.get(id);
-                  if (cached && cached.shippingAddress) return cached;
+                  if (!refreshLogistics && cached?.shippingAddress && cached?.trackingNo && cached?.events?.length) return cached;
                 }
                 if (mode === 'PDD') {
                   const html = await fetchTextWithTimeout('/order.html?order_sn=' + encodeURIComponent(id));
@@ -1204,7 +1434,7 @@ object PlatformOrderPageScript {
                       if (fromApiV2) merged = merged ? { ...fromApiV2, ...merged, shippingAddress: merged.shippingAddress || fromApiV2.shippingAddress, trackingNo: merged.trackingNo || fromApiV2.trackingNo, carrier: merged.carrier || fromApiV2.carrier, events: (merged.events?.length ? merged.events : fromApiV2.events) } : fromApiV2;
                     }
                   }
-                  if (!merged || !merged.trackingNo || !(merged.events && merged.events.length > 0)) {
+                  if (refreshLogistics || !merged || !merged.trackingNo || !(merged.events && merged.events.length > 0)) {
                     const expressHtml = await fetchTextWithTimeout('/goods_express.html?order_sn=' + encodeURIComponent(id));
                     const fromExpress = parsePddDetail(id, expressHtml);
                     if (fromExpress) {
@@ -1280,6 +1510,9 @@ object PlatformOrderPageScript {
      */
     val EXTRACT_ACTIVE_DETAIL_PAGE_SCRIPT: String = """
         (() => {
+          $ORDER_DATA_SCOPE_SCRIPT
+          $ORDER_DOM_SCOPE_SCRIPT
+          $ORDER_IMAGE_SOURCE_SCRIPT
           const clean = (v, limit = 120) => String(v == null ? '' : v).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().slice(0, limit);
           const normImg = (raw) => {
             const u = String(raw || '').trim();
@@ -1307,6 +1540,7 @@ object PlatformOrderPageScript {
             const s = clean(raw, 120);
             if (s.length < 6) return false;
             if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照|运费险|隐私保护/.test(s)) return false;
+            if (/(?:快件|包裹|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:已签收|派送中|正在派送|已揽收|已发出)|(?:运单号|物流单号|快递单号)\s*[:：]?/.test(s)) return false;
             const tokens = ['省', '市', '区', '县', '镇', '乡', '村', '路', '街', '道', '巷', '弄', '号', '栋', '楼', '单元', '室', '园', '苑', '小区', '广场', '大厦', '座', '层'];
             const hits = tokens.filter((t) => s.includes(t)).length;
             if (hits >= 2) return true;
@@ -1326,10 +1560,10 @@ object PlatformOrderPageScript {
           let etaHint = '';
           let events = [];
 
-          const urlIdMatch = location.href.match(/(?:order_sn|orderSn|bizOrderId|biz_order_id|orderid|orderId|dealId)=([A-Za-z0-9-]{6,})/i);
+          const urlIdMatch = location.href.match(/(?:trade_id|tradeId|order_sn|orderSn|bizOrderId|biz_order_id|orderid|orderId|dealId|deal_id)=([A-Za-z0-9-]{6,})/i);
           const urlOrderId = urlIdMatch ? urlIdMatch[1] : '';
           const applyCaptured = (d) => {
-            if (!d) return;
+            if (!d || (urlOrderId && orderIdOf(d) && orderIdOf(d) !== urlOrderId)) return;
             if (!addr && isValidAddr(d.shippingAddress)) addr = clean(d.shippingAddress, 120);
             carrier = carrier || clean(d.carrier, 40);
             trackingNo = trackingNo || clean(d.trackingNo, 80);
@@ -1340,18 +1574,16 @@ object PlatformOrderPageScript {
             title = title || clean(d.title, 100);
             etaHint = etaHint || clean(d.etaHint, 40);
             if ((!events || events.length === 0) && Array.isArray(d.events) && d.events.length > 0) {
-              events = d.events.slice(0, 15);
+              events = d.events.slice();
             }
           };
 
           try {
-            if (window.__shoppingHubCapturedDetails instanceof Map) {
-              if (urlOrderId && window.__shoppingHubCapturedDetails.has(urlOrderId)) {
-                applyCaptured(window.__shoppingHubCapturedDetails.get(urlOrderId));
-              }
-              for (const d of window.__shoppingHubCapturedDetails.values()) {
-                applyCaptured(d);
-              }
+            if (urlOrderId && window.__shoppingHubCapturedDetails instanceof Map) {
+              applyCaptured(window.__shoppingHubCapturedDetails.get(urlOrderId));
+            }
+            if (urlOrderId && window.__shoppingHubCapturedOrders instanceof Map) {
+              applyCaptured(window.__shoppingHubCapturedOrders.get(urlOrderId));
             }
           } catch (_) {}
 
@@ -1404,8 +1636,8 @@ object PlatformOrderPageScript {
                   return clean(recv && !region.includes(recv) ? region + '（' + recv + '）' : region, 120);
                 }
               }
-              for (const v of Object.values(cur)) {
-                if (v && typeof v === 'object') queue.push(v);
+              for (const [, child] of orderDataEntries(cur, urlOrderId)) {
+                queue.push(child);
               }
             }
             return '';
@@ -1477,32 +1709,36 @@ object PlatformOrderPageScript {
             }
             for (const r of roots) {
               if (!r || typeof r !== 'object') continue;
-              if (!addr) addr = extractAddrFromObj(r);
-              const info = r.orderInfo || r.data?.orderInfo || r.data || r;
+              const scoped = scopeOrderData(r, urlOrderId);
+              if (!scoped) continue;
+              if (!addr) addr = extractAddrFromObj(scoped);
+              const dataInfo = orderDataFor(scoped.data, urlOrderId);
+              const info = orderDataFor(scoped.orderInfo, urlOrderId) || orderDataFor(dataInfo?.orderInfo, urlOrderId) || dataInfo || scoped;
               if (!carrier) carrier = clean(info?.shippingName || info?.shipping_name || info?.logisticsCompany || info?.expressCompany, 40);
               if (!trackingNo) trackingNo = clean(info?.trackingNumber || info?.tracking_number || info?.shippingId || info?.shipping_id || info?.waybillCode, 60);
               if (!pickupCode) pickupCode = clean(info?.pickupCode || info?.pickup_code || info?.pickUpCode, 30);
               if (!pickupStation) pickupStation = clean(info?.stationName || info?.station_name || info?.pickupAddress || info?.pickup_address, 80);
-              const g = Array.isArray(info?.orderGoods) ? info.orderGoods[0]
-                : (Array.isArray(info?.order_goods) ? info.order_goods[0]
-                : (Array.isArray(info?.productList) ? info.productList[0]
-                : (Array.isArray(info?.wareInfoList) ? info.wareInfoList[0] : null)));
+              const g = orderItemsOf(info, urlOrderId)[0] || orderItemsOf(scoped, urlOrderId)[0];
               if (g) {
-                if (!variant) variant = clean(g.spec || g.skuSpec || g.sku_spec, 60);
-                if (!imageUrl) imageUrl = normImg(g.thumbUrl || g.thumb_url || g.hdThumbUrl || g.hd_thumb_url || g.img || g.imageurl || g.imgUrl || g.imgPath || g.imagePath || g.wareImg || g.skuImg || g.picUrl);
-                if (!title) title = clean(g.goodsName || g.goods_name || g.name || g.wname || g.title, 100);
+                const item = g.itemInfo || g.item_info || g;
+                if (!variant) variant = clean(g.spec || g.skuSpec || g.sku_spec || item.skuText, 60);
+                if (!imageUrl) imageUrl = normImg(item.pic || item.picUrl || item.pic_url || item.imageUrl || item.image_url ||
+                  g.thumbUrl || g.thumb_url || g.hdThumbUrl || g.hd_thumb_url || g.img || g.imageurl || g.imgUrl || g.imgPath ||
+                  g.imagePath || g.wareImg || g.skuImg || g.picUrl);
+                if (!title) title = clean(item.title || g.goodsName || g.goods_name || g.name || g.wname || g.title, 100);
               }
             }
           } catch (_) {}
 
-          const lines = (document.body?.innerText || '').replace(/\u00a0/g, ' ').replace(/\r/g, '')
+          const detailDom = scopedOrderDom(document, urlOrderId);
+          const lines = detailDom.text.replace(/\u00a0/g, ' ').replace(/\r/g, '')
             .split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
           const joined = lines.join('\n');
 
           if (!addr) {
-            const addrDomNodes = Array.from(document.querySelectorAll('[class*="address"], [class*="receiver"], [class*="consignee"], [class*="shipping"]'));
+            const addrDomNodes = detailDom.querySelectorAll('[class*="address"], [class*="receiver"], [class*="consignee"], [class*="shipping"]');
             for (const el of addrDomNodes) {
-              const t = clean(el.innerText || el.textContent, 140)
+              const t = clean(detailDom.textOf(el), 140)
                 .replace(/(?:修改地址|修改|复制|隐私保护中|号码保护中|已开启隐私保护)\s*/g, '')
                 .trim();
               if (t && isValidAddr(t) && !/退货|寄件|商家|售后|发票/.test(t)) {
@@ -1514,15 +1750,16 @@ object PlatformOrderPageScript {
           if (!addr) {
             // 手机号锚点卡片提取：绕过拼多多等平台混淆 CSS 类名
             const phoneAnchorRegex = /1\d{2}\*{2,4}\d{3,4}|1[3-9]\d{9}/;
-            const leafCandidates = Array.from(document.querySelectorAll('div, span, p, section')).filter((el) => {
-              const t = (el.innerText || '').trim();
+            const leafCandidates = detailDom.querySelectorAll('div, span, p, section').filter((el) => {
+              const t = detailDom.textOf(el).trim();
               return t.length >= 11 && t.length <= 45 && phoneAnchorRegex.test(t) && el.children.length <= 2;
             });
             for (const leaf of leafCandidates) {
               let container = leaf;
               for (let depth = 0; depth < 3 && container.parentElement; depth++) {
                 const parent = container.parentElement;
-                const pText = (parent.innerText || '').trim();
+                if (!detailDom.contains(parent)) break;
+                const pText = detailDom.textOf(parent).trim();
                 if (pText.length > 220) break;
                 container = parent;
                 const cardLines = pText.split('\n').map((x) => clean(x, 120)).filter((x) => {
@@ -1629,13 +1866,13 @@ object PlatformOrderPageScript {
               const line = lines[i];
               if (line.length < 6 || line.length > 180) continue;
               if (/若送达延迟赔付|承诺达保障中|超时赔付|7天价保|坏了包赔|物流服务/.test(line)) continue;
-              if (!traceHint.test(line) && !(line.startsWith('【') && line.includes('】') && line.length >= 8)) continue;
+              if (!traceHint.test(line)) continue;
               const desc = clean(line.replace(/^(?:运输中|派送中)\s+/, ''), 160);
               if (desc.length < 6 || seenEvents.has(desc)) continue;
               seenEvents.add(desc);
               const tMatch = line.match(timeRegex) || (lines[i + 1] || '').match(timeRegex) || (lines[i - 1] || '').match(timeRegex);
-              extractedEvents.push({ time: tMatch ? tMatch[1] : '', context: desc });
-              if (extractedEvents.length >= 15) break;
+              if (!tMatch) continue;
+              extractedEvents.push({ time: tMatch[1], context: desc });
             }
             events = extractedEvents;
           }
@@ -1648,25 +1885,20 @@ object PlatformOrderPageScript {
             if (mStation) pickupStation = clean(mStation[1], 80);
           }
           if (!imageUrl) {
-            const imgs = Array.from(document.querySelectorAll('img'));
+            const imgs = detailDom.querySelectorAll('img, picture source[srcset], picture source[data-srcset]');
             const candidateImgs = [];
             for (const img of imgs) {
               const rect = img.getBoundingClientRect();
-              if (rect.width > 0 && rect.height > 0 && (rect.width < 28 || rect.height < 28)) continue;
-              const attrs = [
-                img.getAttribute('data-lazy-img'),
-                img.getAttribute('data-src'),
-                img.getAttribute('data-original'),
-                img.getAttribute('data-lazy'),
-                img.getAttribute('data-img'),
-                img.getAttribute('data-url'),
-                img.currentSrc,
-                img.getAttribute('src'),
-              ];
-              for (const rawAttr of attrs) {
-                const candidate = normImg(rawAttr);
-                if (candidate) { candidateImgs.push(candidate); break; }
-              }
+              if (img.tagName !== 'SOURCE' && (rect.width < 28 || rect.height < 28)) continue;
+              const candidate = orderImageSource(img, normImg);
+              if (candidate) candidateImgs.push(candidate);
+            }
+            for (const node of orderBackgroundNodes(document)) {
+              if (!detailDom.contains(node)) continue;
+              const rect = node.getBoundingClientRect();
+              if (rect.width < 28 || rect.height < 28) continue;
+              const candidate = orderImageSource(node, normImg, true);
+              if (candidate) candidateImgs.push(candidate);
             }
             imageUrl = candidateImgs.find((u) => /(?:360buyimg\.com.*\/jfs\/|alicdn\.com|pddpic\.com)/i.test(u)) || candidateImgs[0] || '';
           }
@@ -1674,6 +1906,7 @@ object PlatformOrderPageScript {
           const ready = Boolean(addr || trackingNo || pickupCode || (events && events.length > 0) || lines.length >= 6);
           return JSON.stringify({
             ready,
+            orderNumber: urlOrderId,
             title,
             shippingAddress: addr,
             carrier,

@@ -14,6 +14,42 @@ object PddOrderPageScript {
           const asOrderList = (value) => Array.isArray(value) ? value :
             (value && typeof value === 'object' ? Object.values(value).flatMap((items) => Array.isArray(items) ? items : []) : []);
           const cleanText = (value, limit) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, limit);
+          const normalizeImageUrl = (raw) => {
+            const value = String(raw || '').trim();
+            if (!value || value.startsWith('data:') || value.startsWith('blob:') || /blank\.gif|spacer\.gif|placeholder|loading\.gif|avatar|logo|\/icon[-_.]/i.test(value)) return '';
+            try {
+              const url = new URL(value.startsWith('//') ? 'https:' + value : value, location.href);
+              return /^https?:$/.test(url.protocol) ? url.href.replace(/^http:/i, 'https:') : '';
+            } catch (_) {
+              return '';
+            }
+          };
+          const pickImageUrl = (root) => {
+            for (const img of root.querySelectorAll('img')) {
+              const rect = img.getBoundingClientRect();
+              if (rect.width <= 0 || rect.height <= 0 || rect.width <= 28 || rect.height <= 28) continue;
+              const attrs = [
+                img.getAttribute('data-lazy-src'), img.getAttribute('data-lazy-img'),
+                img.getAttribute('data-src'), img.getAttribute('data-original'),
+                img.getAttribute('data-lazy'), img.getAttribute('data-img'),
+                img.currentSrc, img.getAttribute('src'),
+              ];
+              for (const raw of attrs) {
+                const imageUrl = normalizeImageUrl(raw);
+                if (imageUrl) return imageUrl;
+              }
+              const srcset = String(img.getAttribute('srcset') || img.getAttribute('data-srcset') || '')
+                .split(',')[0]?.trim().split(/\s+/)[0];
+              const fromSrcset = normalizeImageUrl(srcset);
+              if (fromSrcset) return fromSrcset;
+              try {
+                const background = getComputedStyle(img).backgroundImage.match(/url\((['"]?)(.*?)\1\)/i)?.[2];
+                const fromBackground = normalizeImageUrl(background);
+                if (fromBackground) return fromBackground;
+              } catch (_) {}
+            }
+            return '';
+          };
           const pickAddress = (order) => {
             const addrObj = order.addressInfo ?? order.address_info ?? order.receiveAddress ?? order.receive_address ??
               order.shippingInfo ?? order.shipping_info ?? order.orderAddress ?? order.order_address ??
@@ -183,7 +219,11 @@ object PddOrderPageScript {
               .replace(/\r/g, '').split('\n').map((line) => line.trim())
               .filter(Boolean).join('\n').slice(0, 4000);
             const id = matches(text)[0]?.[1];
-            if (id && (!byOrder.has(id) || byOrder.get(id).length < text.length)) byOrder.set(id, text);
+            if (id) {
+              const imageUrl = pickImageUrl(best);
+              const enrichedText = imageUrl ? text + '\n图片: ' + imageUrl : text;
+              if (!byOrder.has(id) || byOrder.get(id).length < enrichedText.length) byOrder.set(id, enrichedText);
+            }
           }
 
           const routeIsOrders = /\/orders?(?:\.html)?(?:\/|$)/i.test(location.pathname);

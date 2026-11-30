@@ -84,6 +84,22 @@ class SyncPolicyTest {
     }
 
     @Test
+    fun shouldAutoNavigateToOrdersDoesNotInterruptRiskChallenge() {
+        assertFalse(
+            SyncPolicy.shouldAutoNavigateToOrders(
+                isLoginPage = false,
+                loginRequired = false,
+                isOrderPage = false,
+                hasAuthSignal = true,
+                attempts = 0,
+                lastAttemptMs = 0L,
+                nowMs = 10_000L,
+                riskChallenge = true,
+            ),
+        )
+    }
+
+    @Test
     fun resolveSyncModeChoosesFullOnFirstSyncOrForce() {
         assertEquals(SyncMode.FULL, SyncPolicy.resolveSyncMode(lastSyncAt = 0L, forceFull = false))
         assertEquals(SyncMode.FULL, SyncPolicy.resolveSyncMode(lastSyncAt = 123_456L, forceFull = true))

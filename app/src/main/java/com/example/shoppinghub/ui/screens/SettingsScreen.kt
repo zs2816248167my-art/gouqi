@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -108,6 +109,7 @@ fun SettingsScreen(
     onExportOrders: () -> Unit,
     onExportTemplate: () -> Unit,
     onConnectPlatform: (ShoppingPlatform) -> Unit,
+    onOpenPlatformPage: (ShoppingPlatform) -> Unit,
     onSyncPlatformNow: (ShoppingPlatform) -> Unit,
     onSyncAllNow: () -> Unit,
     onToggleBackgroundSync: (Boolean) -> Unit,
@@ -489,11 +491,7 @@ fun SettingsScreen(
                                         modifier = Modifier.padding(top = 2.dp),
                                     )
                                 }
-                                Row(
-                                    modifier = Modifier.padding(top = 9.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
+                                val primaryActions: @Composable () -> Unit = {
                                     if (!connected) {
                                         LinearGhostButton(onClick = { onConnectPlatform(platform) }) {
                                             Text("登录开启同步", color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
@@ -502,9 +500,6 @@ fun SettingsScreen(
                                         LinearButton(onClick = { onConnectPlatform(platform) }) {
                                             Text("重新登录", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                         }
-                                        TextButton(onClick = { onDisconnectPlatform(platform) }) {
-                                            Text("断开", color = colors.rose, fontSize = 12.sp)
-                                        }
                                     } else {
                                         LinearGhostButton(onClick = { onSyncPlatformNow(platform) }) {
                                             Text("立即同步", color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
@@ -512,8 +507,62 @@ fun SettingsScreen(
                                         LinearGhostButton(onClick = { onConnectPlatform(platform) }) {
                                             Text("重新登录", color = colors.secondaryInk, fontSize = 12.sp)
                                         }
+                                    }
+                                }
+                                val browseAction: @Composable () -> Unit = {
+                                    LinearGhostButton(onClick = { onOpenPlatformPage(platform) }) {
+                                        Text("进入网页", color = colors.secondaryInk, fontSize = 12.sp)
+                                    }
+                                }
+                                val disconnectAction: @Composable () -> Unit = {
+                                    if (connected) {
                                         TextButton(onClick = { onDisconnectPlatform(platform) }) {
                                             Text("断开", color = colors.rose, fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                                BoxWithConstraints(Modifier.padding(top = 9.dp)) {
+                                    when {
+                                        maxWidth < 240.dp -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) { primaryActions() }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                browseAction()
+                                                if (connected) {
+                                                    Spacer(Modifier.weight(1f))
+                                                    disconnectAction()
+                                                }
+                                            }
+                                        }
+                                        maxWidth < 280.dp -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                primaryActions()
+                                                browseAction()
+                                            }
+                                            if (connected) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.End,
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    disconnectAction()
+                                                }
+                                            }
+                                        }
+                                        else -> Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            primaryActions()
+                                            browseAction()
+                                            if (connected) {
+                                                Spacer(Modifier.weight(1f))
+                                                disconnectAction()
+                                            }
                                         }
                                     }
                                 }

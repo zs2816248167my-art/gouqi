@@ -9,7 +9,12 @@ object PddOrderBlockMerger {
         val blocksByOrderId = linkedMapOf<String, String>()
         (structuredBlocks + domBlocks).forEach { block ->
             val orderId = orderId(block) ?: return@forEach
-            blocksByOrderId.putIfAbsent(orderId, block)
+            val primary = blocksByOrderId[orderId]
+            blocksByOrderId[orderId] = if (primary == null) {
+                block
+            } else {
+                WebOrderPageParser.mergeMissingDomFields(primary, block, orderId)
+            }
         }
         return blocksByOrderId.values.toList()
     }

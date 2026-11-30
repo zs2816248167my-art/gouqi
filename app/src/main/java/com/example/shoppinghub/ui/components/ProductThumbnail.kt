@@ -2,6 +2,7 @@ package com.example.shoppinghub.ui.components
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.util.Log
 import android.util.LruCache
 import android.webkit.CookieManager
 import androidx.compose.animation.core.animateFloatAsState
@@ -63,6 +64,16 @@ import java.net.URL
 import java.security.MessageDigest
 
 private object ThumbnailCache {
+    private const val TAG = "ProductThumbnail"
+
+    private data class DownloadResult(
+        val bytes: ByteArray? = null,
+        val statusCode: Int? = null,
+        val contentType: String? = null,
+        val byteCount: Int? = null,
+        val failure: String? = null,
+    )
+
     // 按 12MB 内存上限管理缩略图，避免固定条数在高清大图下占用过高内存
     private val memory = object : LruCache<String, ImageBitmap>(12 * 1024) {
         override fun sizeOf(key: String, value: ImageBitmap): Int =
@@ -74,15 +85,18 @@ private object ThumbnailCache {
 
     fun getFromMemory(url: String): ImageBitmap? = normalizeUrl(url)?.let(memory::get)
 
-    suspend fun load(context: Context, rawUrl: String): ImageBitmap? {
-        val url = normalizeUrl(rawUrl) ?: return null
+    suspend fun load(context: Context, rawUrl: String, platform: ShoppingPlatform): ImageBitmap? {
+        val url = normalizeUrl(rawUrl) ?: run {
+            logDiagnostic("thumbnail_failed platform=${platform.name} stage=normalize reason=invalid_url")
+            return null
+        }
         memory.get(url)?.let { return it }
 
         val appContext = context.applicationContext
         val deferred = inFlightMutex.withLock {
             memory.get(url)?.let { return it }
             inFlight[url] ?: cacheScope.async {
-                loadFromDiskOrNetwork(appContext, url)
+                loadFromDiskOrNetwork(appContext, url, platform)
             }.also { inFlight[url] = it }
         }
         return try {
@@ -96,11 +110,14 @@ private object ThumbnailCache {
         }
     }
 
-    private fun loadFromDiskOrNetwork(appContext: Context, url: String): ImageBitmap? {
+    private fun loadFromDiskOrNetwork(appContext: Context, url: String, platform: ShoppingPlatform): ImageBitmap? {
         memory.get(url)?.let { return it }
         if (url.startsWith("file://", ignoreCase = true)) {
-            val localBytes = loadVerifiedLocalFileBytes(appContext, url) ?: return null
-            return decodeSampledBitmap(localBytes)?.also { bitmap ->
+            val localBytes = loadVerifiedLocalFileBytes(appContext, url) ?: run {
+                logDiagnostic("thumbnail_failed platform=${platform.name} stage=local_file reason=unavailable")
+                return null
+            }
+            return decodeSampledBitmap(localBytes, platform)?.also { bitmap ->
                 memory.put(url, bitmap)
             }
         }
@@ -109,7 +126,7 @@ private object ThumbnailCache {
 
         if (diskFile.exists() && diskFile.length() in 32..2_000_000) {
             val cachedBytes = runCatching { diskFile.readBytes() }.getOrNull()
-            val cachedBitmap = cachedBytes?.let(::decodeSampledBitmap)
+            val cachedBitmap = cachedBytes?.let { decodeSampledBitmap(it, platform) }
             if (cachedBitmap != null) {
                 memory.put(url, cachedBitmap)
                 return cachedBitmap
@@ -118,17 +135,43 @@ private object ThumbnailCache {
             runCatching { diskFile.delete() }
         }
 
-        for (candidate in buildCandidateUrls(url)) {
-            val downloaded = downloadBytes(candidate, sendReferer = true)
-                ?: downloadBytes(candidate, sendReferer = false)
-                ?: continue
-            val bitmap = decodeSampledBitmap(downloaded) ?: continue
-            runCatching {
-                cacheDir.mkdirs()
-                diskFile.writeBytes(downloaded)
+        val attempts = mutableListOf<String>()
+        for ((candidateIndex, candidate) in buildCandidateUrls(url).withIndex()) {
+            for (sendReferer in listOf(true, false)) {
+                val response = downloadBytes(candidate, sendReferer)
+                val downloaded = response.bytes
+                val responseSummary = buildString {
+                    append("candidate=$candidateIndex")
+                    append(if (sendReferer) "r" else "n")
+                    append(":http=").append(response.statusCode ?: "io")
+                    append(":type=").append(response.contentType ?: "unknown")
+                    append(":bytes=").append(response.byteCount ?: downloaded?.size ?: 0)
+                }
+                if (downloaded == null) {
+                    attempts += "$responseSummary:result=${response.failure ?: "request_failed"}"
+                    continue
+                }
+
+                val bitmap = decodeSampledBitmap(downloaded, platform)
+                if (bitmap == null) {
+                    attempts += "$responseSummary:result=decode_failed"
+                    continue
+                }
+                if (attempts.isNotEmpty()) {
+                    logDiagnostic(
+                        "thumbnail_recovered platform=${platform.name} attempts=${(attempts + "$responseSummary:result=decoded").joinToString(";")}",
+                    )
+                }
+                runCatching {
+                    cacheDir.mkdirs()
+                    diskFile.writeBytes(downloaded)
+                }
+                memory.put(url, bitmap)
+                return bitmap
             }
-            memory.put(url, bitmap)
-            return bitmap
+        }
+        if (attempts.isNotEmpty()) {
+            logDiagnostic("thumbnail_failed platform=${platform.name} stage=network attempts=${attempts.joinToString(";")}")
         }
         return null
     }
@@ -211,44 +254,78 @@ private object ThumbnailCache {
         }
     }
 
-    private fun downloadBytes(urlString: String, sendReferer: Boolean): ByteArray? = runCatching {
-        val connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 6_000
-            readTimeout = 8_000
-            instanceFollowRedirects = true
-            setRequestProperty(
+    private fun downloadBytes(urlString: String, sendReferer: Boolean): DownloadResult {
+        var connection: HttpURLConnection? = null
+        return try {
+            val activeConnection = URL(urlString).openConnection() as HttpURLConnection
+            connection = activeConnection
+            activeConnection.connectTimeout = 6_000
+            activeConnection.readTimeout = 8_000
+            activeConnection.instanceFollowRedirects = true
+            activeConnection.setRequestProperty(
                 "User-Agent",
                 "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
             )
-            setRequestProperty("Accept", "image/jpeg,image/png,image/webp,*/*;q=0.8")
+            activeConnection.setRequestProperty("Accept", "image/jpeg,image/png,image/webp,*/*;q=0.8")
             if (sendReferer) {
-                refererForUrl(urlString)?.let { setRequestProperty("Referer", it) }
+                refererForUrl(urlString)?.let { activeConnection.setRequestProperty("Referer", it) }
             }
             runCatching { CookieManager.getInstance().getCookie(urlString) }
                 .getOrNull()
                 ?.takeIf { it.isNotBlank() }
-                ?.let { setRequestProperty("Cookie", it) }
-        }
-        try {
-            if (connection.responseCode !in 200..299) return@runCatching null
-            val bytes = connection.inputStream.use { it.readBytes() }
-            if (bytes.size in 32..2_000_000) bytes else null
-        } finally {
-            connection.disconnect()
-        }
-    }.getOrNull()
+                ?.let { activeConnection.setRequestProperty("Cookie", it) }
 
-    private fun decodeSampledBitmap(bytes: ByteArray): ImageBitmap? = runCatching {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        var sampleSize = 1
-        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-        while (maxDim / sampleSize > 256) {
-            sampleSize *= 2
+            val status = activeConnection.responseCode
+            val contentType = activeConnection.contentType
+                ?.substringBefore(';')
+                ?.trim()
+                ?.lowercase()
+                ?.take(48)
+                ?.takeIf(String::isNotBlank)
+            if (status !in 200..299) {
+                DownloadResult(statusCode = status, contentType = contentType)
+            } else {
+                val bytes = activeConnection.inputStream.use { it.readBytes() }
+                if (bytes.size in 32..2_000_000) {
+                    DownloadResult(bytes, status, contentType, bytes.size)
+                } else {
+                    DownloadResult(statusCode = status, contentType = contentType, byteCount = bytes.size, failure = "bytes_rejected")
+                }
+            }
+        } catch (error: Exception) {
+            DownloadResult(failure = error.javaClass.simpleName)
+        } finally {
+            connection?.disconnect()
         }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
-    }.getOrNull()
+    }
+
+    private fun decodeSampledBitmap(bytes: ByteArray, platform: ShoppingPlatform): ImageBitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val decoded = runCatching {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sampleSize = 1
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            while (maxDim / sampleSize > 256) {
+                sampleSize *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        }.onFailure { error ->
+            logDiagnostic("thumbnail_decode_exception platform=${platform.name} type=${error.javaClass.simpleName} bytes=${bytes.size}")
+        }.getOrNull()
+
+        if (decoded == null) {
+            logDiagnostic(
+                "thumbnail_decode_failed platform=${platform.name} mime=${bounds.outMimeType ?: "unknown"} " +
+                    "dimensions=${bounds.outWidth}x${bounds.outHeight} bytes=${bytes.size}",
+            )
+        }
+        return decoded?.asImageBitmap()
+    }
+
+    private fun logDiagnostic(message: String) {
+        Log.d(TAG, message)
+    }
 
     private fun sha256(text: String): String =
         MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -272,7 +349,7 @@ fun ProductThumbnail(
 
     LaunchedEffect(normalized) {
         if (normalized != null && bitmap == null) {
-            bitmap = ThumbnailCache.load(context, normalized)
+            bitmap = ThumbnailCache.load(context, normalized, platform)
         }
     }
 

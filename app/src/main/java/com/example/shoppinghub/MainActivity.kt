@@ -536,6 +536,9 @@ private fun ShoppingHubApp(
                                 onConnectPlatform = { platform ->
                                     webOrderReader.launch(PlatformWebActivity.createIntent(context, platform))
                                 },
+                                onOpenPlatformPage = { platform ->
+                                    webOrderReader.launch(PlatformWebActivity.createBrowseIntent(context, platform))
+                                },
                                 onSyncPlatformNow = { platform ->
                                     viewModel.syncPlatformNow(platform)
                                     scope.launch { snackbarHostState.showSnackbar("正在后台同步${platform.label}订单…") }

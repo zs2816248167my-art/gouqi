@@ -52,6 +52,15 @@ object WebOrderPageParser {
     private val explicitCarrierPattern = Regex("^(?:承运|承运商|快递公司|物流公司)\\s*[:：]?\\s*(.*)$")
     private val explicitImagePattern = Regex("^(?:图片|商品图片)\\s*[:：]\\s*(https?://\\S+|//\\S+)$", RegexOption.IGNORE_CASE)
     private val explicitAddressPattern = Regex("^(?:收货地址|配送地址|地址)\\s*[:：]\\s*(.+)$")
+    private val productAddressLabelPattern = Regex("^(?:收货地址|收货人信息|收货人|配送地址|寄送地址|收件地址|地址)\\s*[:：]?")
+    private val productAddressPattern = Regex(
+        "(?:[\\u4e00-\\u9fff]{2,}(?:省|市|自治区|自治州)[\\u4e00-\\u9fff]{1,}(?:市|区|县|旗)|" +
+            "(?:北京|上海|天津|重庆)[\\u4e00-\\u9fff]{2,}(?:区|县)|" +
+            "[\\u4e00-\\u9fff]{2,}(?:路|街|道|巷|弄)\\s*[\\d*＊-]+\\s*号)",
+    )
+    private val logisticsTitlePattern = Regex(
+        "(?:您的订单|订单已|包裹已|快件已|物流(?:详情|信息|轨迹|跟踪)|快递(?:详情|信息|轨迹)|查看物流|已(?:成功)?送达|已签收|正在派送|正在配送|派送中|配送中|正在运输|到达(?:转运中心|分拣中心|驿站)|揽收成功)",
+    )
     private val quantityPattern = Regex("(?:^|\\s)(?:[x×X*]\\s*(\\d{1,3})|数量\\s*[:：]?\\s*(\\d{1,3})|共\\s*(\\d{1,3})\\s*件)")
     private val pureCodePattern = Regex("^[#A-Za-z0-9\\-_.:/\\s]+$")
     private val pureQuantityLinePattern = Regex("^(?:[x×X*]\\s*\\d+|共\\s*\\d+\\s*件(?:商品)?|数量\\s*[:：]?\\s*\\d+)$")
@@ -168,7 +177,7 @@ object WebOrderPageParser {
             val createdAt = parseStructuredCreatedAt(order.createdAt, zoneId, clock)
                 ?: DateTimeFormatter.ISO_INSTANT.format(clock.instant())
             val status = normalizeStatus(order.status)
-            if (title.length < 2 || title == orderId || amount == null || status == null) {
+            if (!isValidProductTitle(title, orderId, order.trackingNo) || amount == null || status == null) {
                 skipped++
                 return@forEach
             }
@@ -205,15 +214,48 @@ object WebOrderPageParser {
             previews += "$title · ¥$amount · $status · $orderId"
         }
 
+        if (platform == ShoppingPlatform.JD) {
+            val sharedImages = rows.values
+                .filter { it[5].isNotBlank() }
+                .groupBy { it[5] }
+                .filterValues { grouped -> grouped.map { it[2] }.distinct().size > 1 }
+                .keys
+            if (sharedImages.isNotEmpty()) {
+                rows.entries.toList().forEach { (orderId, row) ->
+                    if (row[5] in sharedImages) {
+                        rows[orderId] = row.toMutableList().also { it[5] = "" }
+                    }
+                }
+            }
+        }
+
         domBlocks.forEach { block ->
             val orderId = orderIdPattern.find(block)?.groupValues?.getOrNull(1)
-            if (orderId == null || rows.containsKey(orderId)) return@forEach
+            if (orderId == null) return@forEach
+
+            val imageUrl = extractDomImageUrl(block)
+            val trackingNo = trackingPattern.find(block)?.groupValues?.getOrNull(1).orEmpty()
+            val rawDomAddress = extractDomShippingAddress(block, orderId, trackingNo)
+            val shippingAddress = rawDomAddress
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(120)
+                .takeIf(::isValidShippingAddress)
+                .orEmpty()
+
+            val structuredRow = rows[orderId]
+            if (structuredRow != null) {
+                val mergedRow = structuredRow.toMutableList()
+                if (mergedRow[5].isBlank() && imageUrl.isNotBlank()) mergedRow[5] = imageUrl
+                if (mergedRow[11].isBlank() && shippingAddress.isNotBlank()) mergedRow[11] = shippingAddress
+                if (mergedRow != structuredRow) rows[orderId] = mergedRow
+                return@forEach
+            }
 
             val amount = amountPatterns.firstNotNullOfOrNull { it.find(block)?.groupValues?.getOrNull(1) }
                 ?.replace(",", "")
             val createdAt = parseCreatedAt(block, zoneId, clock)
             val status = normalizeStatus(block)
-            val trackingNo = trackingPattern.find(block)?.groupValues?.getOrNull(1).orEmpty()
             val carrier = carrierPattern.find(block)?.groupValues?.getOrNull(1).orEmpty().ifBlank {
                 ExpressCarrierDetector.detect(block, trackingNo)?.displayName.orEmpty()
             }
@@ -228,13 +270,6 @@ object WebOrderPageParser {
                 .firstNotNullOfOrNull { explicitVariantPattern.find(it)?.groupValues?.getOrNull(1)?.trim() }
                 .orEmpty()
                 .take(60)
-            val imageUrl = block.lineSequence()
-                .map(String::trim)
-                .firstNotNullOfOrNull { explicitImagePattern.find(it)?.groupValues?.getOrNull(1) }
-                ?.let(::normalizeImageUrl)
-                .orEmpty()
-            val rawDomAddress = extractDomShippingAddress(block, orderId, trackingNo)
-            val shippingAddress = if (isValidShippingAddress(rawDomAddress)) rawDomAddress else ""
             val quantity = extractDomQuantity(block)
 
             rows[orderId] = listOf(
@@ -307,6 +342,34 @@ object WebOrderPageParser {
         return text.contains('*') && tokenHits >= 1 && text.length >= 7
     }
 
+    internal fun extractDomImageUrl(block: String): String = block.lineSequence()
+        .map(String::trim)
+        .firstNotNullOfOrNull { line ->
+            explicitImagePattern.find(line)?.groupValues?.getOrNull(1)
+                ?.let(::normalizeImageUrl)
+                ?.takeIf(String::isNotBlank)
+        }
+        .orEmpty()
+
+    internal fun mergeMissingDomFields(primary: String, fallback: String, orderId: String): String {
+        val additions = buildList {
+            if (extractDomImageUrl(primary).isBlank()) {
+                extractDomImageUrl(fallback).takeIf(String::isNotBlank)?.let { add("图片: $it") }
+            }
+
+            val primaryTrackingNo = trackingPattern.find(primary)?.groupValues?.getOrNull(1).orEmpty()
+            val primaryAddress = extractDomShippingAddress(primary, orderId, primaryTrackingNo)
+                .takeIf(::isValidShippingAddress)
+            if (primaryAddress.isNullOrBlank()) {
+                val fallbackTrackingNo = trackingPattern.find(fallback)?.groupValues?.getOrNull(1).orEmpty()
+                extractDomShippingAddress(fallback, orderId, fallbackTrackingNo)
+                    .takeIf(::isValidShippingAddress)
+                    ?.let { add("收货地址: $it") }
+            }
+        }
+        return if (additions.isEmpty()) primary else "$primary\n${additions.joinToString("\n")}"
+    }
+
     private fun normalizeAmount(raw: String): String? {
         val cleaned = raw.replace(",", "")
         return amountPatterns.firstNotNullOfOrNull { it.find(cleaned)?.groupValues?.getOrNull(1) }
@@ -315,7 +378,7 @@ object WebOrderPageParser {
 
     private fun normalizeStatus(text: String): String? = normalizeStatusText(text)
 
-    private fun extractDomShippingAddress(block: String, orderId: String, trackingNo: String): String {
+    internal fun extractDomShippingAddress(block: String, orderId: String, trackingNo: String): String {
         val explicit = block.lineSequence()
             .map(String::trim)
             .firstNotNullOfOrNull { explicitAddressPattern.find(it)?.groupValues?.getOrNull(1)?.trim() }
@@ -340,8 +403,10 @@ object WebOrderPageParser {
     private fun extractDomTitle(block: String, orderId: String, trackingNo: String): String? {
         val lines = block.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
 
-        lines.firstNotNullOfOrNull { explicitTitlePattern.find(it)?.groupValues?.getOrNull(1)?.trim() }
-            ?.takeIf { it.length in 2..100 && it != orderId }
+        lines.firstNotNullOfOrNull {
+            explicitTitlePattern.find(it)?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { title -> isValidProductTitle(title, orderId, trackingNo) }
+        }
             ?.let { return it }
 
         val candidates = lines.filter { line ->
@@ -350,26 +415,25 @@ object WebOrderPageParser {
         return candidates.maxByOrNull { scoreTitleCandidate(it) }
     }
 
-    private fun isValidDomTitleCandidate(line: String, orderId: String, trackingNo: String): Boolean {
-        if (line.length !in 2..100) return false
-        if (line == orderId || line.contains(orderId)) return false
-        if (trackingNo.isNotEmpty() && line.contains(trackingNo)) return false
-        if (pureCodePattern.matches(line)) return false
-        if (pureQuantityLinePattern.matches(line)) return false
-        if (purePriceLinePattern.matches(line)) return false
-        if (explicitVariantPattern.containsMatchIn(line)) return false
-        if (explicitCarrierPattern.containsMatchIn(line)) return false
-        if (explicitImagePattern.containsMatchIn(line)) return false
-        if (explicitAddressPattern.containsMatchIn(line)) return false
-        if (carrierPattern.matches(line)) return false
-        if (orderIdPattern.containsMatchIn(line)) return false
-        if (fullDatePattern.containsMatchIn(line)) return false
-        if (relativeDatePattern.containsMatchIn(line)) return false
-        if (amountPatterns.any { it.containsMatchIn(line) }) return false
-        if (trackingPattern.containsMatchIn(line)) return false
-        if (statusKeywordsForTitleFilter.any { line == it || (line.length <= 12 && line.contains(it)) }) return false
-        if (ignoredTitleLines.any { line == it || (line.length <= 16 && line.contains(it)) }) return false
+    private fun isValidProductTitle(raw: String, orderId: String, trackingNo: String): Boolean {
+        val title = raw.replace(Regex("\\s+"), " ").trim()
+        if (title.length !in 2..100 || title == orderId || title.contains(orderId)) return false
+        if (trackingNo.isNotEmpty() && title.contains(trackingNo)) return false
+        if (productAddressLabelPattern.containsMatchIn(title) || productAddressPattern.containsMatchIn(title)) return false
+        if (logisticsTitlePattern.containsMatchIn(title)) return false
+        if (pureQuantityLinePattern.matches(title) || purePriceLinePattern.matches(title)) return false
+        if (explicitVariantPattern.containsMatchIn(title) || explicitCarrierPattern.containsMatchIn(title)) return false
+        if (explicitImagePattern.containsMatchIn(title) || explicitAddressPattern.containsMatchIn(title)) return false
+        if (carrierPattern.matches(title)) return false
+        if (orderIdPattern.containsMatchIn(title) || fullDatePattern.containsMatchIn(title) || relativeDatePattern.containsMatchIn(title)) return false
+        if (amountPatterns.any { it.containsMatchIn(title) } || trackingPattern.containsMatchIn(title)) return false
+        if (statusKeywordsForTitleFilter.any { title == it || (title.length <= 16 && title.contains(it)) }) return false
+        if (ignoredTitleLines.any { title == it || (title.length <= 16 && title.contains(it)) }) return false
         return true
+    }
+
+    private fun isValidDomTitleCandidate(line: String, orderId: String, trackingNo: String): Boolean {
+        return !pureCodePattern.matches(line) && isValidProductTitle(line, orderId, trackingNo)
     }
 
     private fun scoreTitleCandidate(line: String): Int {

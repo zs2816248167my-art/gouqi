@@ -223,6 +223,28 @@ x2
     }
 
     @Test
+    fun parseCombinedFillsMissingStructuredImageAndAddressFromDuplicateDomBlock() {
+        val structured = listOf(
+            StructuredWebOrder(
+                orderId = "TB20261127003",
+                title = "无线鼠标",
+                amount = "¥39.90",
+                status = "已完成",
+                createdAt = "2026-10-07 05:02:11",
+            ),
+        )
+        val domFallback = listOf(
+            "订单号：TB20261127003\n图片：https://img.alicdn.com/mouse.jpg\n收货地址：浙江省杭州市余杭区文一西路969号",
+        )
+
+        val result = WebOrderPageParser.parseCombined(ShoppingPlatform.TAOBAO, structured, domFallback, zone)
+        val order = OrderCsvImporter.parse(result.csv, zone).orders.single()
+
+        assertEquals("https://img.alicdn.com/mouse.jpg", order.items.single().imageUrl)
+        assertEquals("浙江省杭州市余杭区文一西路969号", order.shippingAddress)
+    }
+
+    @Test
     fun parseCombinedSupportsStructuredUnixEpochSecondsAndMillis() {
         val structured = listOf(
             StructuredWebOrder(
@@ -350,5 +372,146 @@ x2
         assertEquals(1, result.parsedCount)
         val order = OrderCsvImporter.parse(result.csv, zone).orders.single()
         assertEquals("https://img10.360buyimg.com/n1/s120x120_jfs/t1/999/111/222.jpg", order.items.single().imageUrl)
+    }
+
+    @Test
+    fun parseCombinedUsesPerOrderDomImageWhenJdStructuredImageIsSharedAcrossProducts() {
+        val sharedImage = "https://img12.360buyimg.com/n1/jfs/t1/shared.png"
+        val structured = (1..3).map { index ->
+            StructuredWebOrder(
+                orderId = "JD2026113000$index",
+                title = "不同商品$index",
+                amount = "¥29.90",
+                status = "已完成",
+                createdAt = "2026-11-30 10:00:00",
+                imageUrl = sharedImage,
+            )
+        }
+        val domFallback = (1..3).map { index ->
+            "订单号：JD2026113000$index\n图片：https://img12.360buyimg.com/n1/product$index.jpg"
+        }
+
+        val result = WebOrderPageParser.parseCombined(ShoppingPlatform.JD, structured, domFallback, zone)
+        val orders = OrderCsvImporter.parse(result.csv, zone).orders
+
+        assertEquals(3, orders.size)
+        orders.forEachIndexed { index, order ->
+            assertEquals("https://img12.360buyimg.com/n1/product${index + 1}.jpg", order.items.single().imageUrl)
+        }
+    }
+
+    @Test
+    fun parseCombinedClearsJdImageSharedAcrossDifferentProductsWhenDomImageIsMissing() {
+        val sharedImage = "https://img12.360buyimg.com/n1/jfs/t1/shared.png"
+        val structured = (1..3).map { index ->
+            StructuredWebOrder(
+                orderId = "JD2026113100$index",
+                title = "不同商品$index",
+                amount = "¥29.90",
+                status = "已完成",
+                createdAt = "2026-11-30 10:00:00",
+                imageUrl = sharedImage,
+            )
+        }
+
+        val result = WebOrderPageParser.parseCombined(ShoppingPlatform.JD, structured, emptyList(), zone)
+        val orders = OrderCsvImporter.parse(result.csv, zone).orders
+
+        assertEquals(3, orders.size)
+        assertTrue(orders.all { it.items.single().imageUrl == null })
+    }
+
+    @Test
+    fun rejectsAddressesAndDeliveryNoticesAsStructuredProductTitles() {
+        val invalidTitles = listOf(
+            "浙江省杭州市西湖区文三路100号",
+            "您的订单已送达浙江省杭州市西湖区文三路100号",
+            "收货地址：测试路100号",
+            "测试路100号",
+            "上海浦东新区测试路100号",
+        )
+        val structured = invalidTitles.mapIndexed { index, title ->
+            StructuredWebOrder(
+                orderId = "JD20261130010$index",
+                title = title,
+                amount = "¥29.90",
+                status = "已完成",
+                createdAt = "2026-11-30 10:00:00",
+            )
+        }
+
+        val result = WebOrderPageParser.parseCombined(ShoppingPlatform.JD, structured, emptyList(), zone)
+
+        assertEquals(0, result.parsedCount)
+        assertEquals(invalidTitles.size, result.skippedCount)
+    }
+
+    @Test
+    fun keepsStructuredProductTitlesWithAddressCharactersAndEnglishNames() {
+        val titles = listOf(
+            "三层大号收纳盒",
+            "双层大号保温杯",
+            "路由器信号放大器",
+            "小区室外监控摄像头",
+            "iPhone 16 Pro",
+            "Google Pixel 9",
+        )
+        val structured = titles.mapIndexed { index, title ->
+            StructuredWebOrder(
+                orderId = "TB20261201020$index",
+                title = title,
+                amount = "¥29.90",
+                status = "已完成",
+                createdAt = "2026-12-01 10:00:00",
+            )
+        }
+
+        val result = WebOrderPageParser.parseCombined(ShoppingPlatform.TAOBAO, structured, emptyList(), zone)
+        val orders = OrderCsvImporter.parse(result.csv, zone).orders
+
+        assertEquals(titles, orders.map { it.title })
+        assertEquals(0, result.skippedCount)
+    }
+
+    @Test
+    fun keepsDomProductTitlesWithAddressCharactersAndStillRejectsBareCodes() {
+        val titles = listOf("三层大号收纳盒", "双层大号保温杯", "路由器信号放大器", "小区室外监控摄像头")
+        val titleLines = titles.flatMap { listOf(it, "商品名称：$it") } + listOf("商品名称：iPhone 16 Pro", "ABC123456789")
+        val blocks = titleLines.mapIndexed { index, title ->
+            "订单号：TB20261201030$index\n2026-12-01 10:00:00\n$title\n实付款 ¥29.90\n已完成"
+        }
+
+        val result = WebOrderPageParser.parse(ShoppingPlatform.TAOBAO, blocks, zone)
+        val orders = OrderCsvImporter.parse(result.csv, zone).orders
+
+        assertEquals(titles.flatMap { listOf(it, it) } + "iPhone 16 Pro", orders.map { it.title })
+        assertEquals(1, result.skippedCount)
+    }
+
+    @Test
+    fun rejectsAddressAndDeliveryNoticeDomTitlesButKeepsNormalProductTitle() {
+        val blocks = listOf(
+            """订单号：JD202611300101
+2026-11-30 10:00:00
+商品名称：浙江省杭州市西湖区文三路100号
+实付款 ¥29.90
+已完成""",
+            """订单号：JD202611300102
+2026-11-30 10:00:00
+您的订单已送达浙江省杭州市西湖区文三路100号
+实付款 ¥39.90
+已完成""",
+            """订单号：JD202611300103
+2026-11-30 10:00:00
+智能物流收纳箱
+实付款 ¥49.90
+已完成""",
+        )
+
+        val result = WebOrderPageParser.parse(ShoppingPlatform.JD, blocks, zone)
+        val imported = OrderCsvImporter.parse(result.csv, zone).orders
+
+        assertEquals(1, imported.size)
+        assertEquals("智能物流收纳箱", imported.single().title)
     }
 }
