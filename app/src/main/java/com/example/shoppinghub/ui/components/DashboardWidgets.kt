@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentPasteSearch
+import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Payment
 import androidx.compose.material.icons.filled.PhoneAndroid
@@ -488,7 +489,7 @@ private fun HeroMiniStat(
     }
 }
 
-/** 2×2 或 4 列响应式 Bento KPI 指标卡，点击联动筛选订单状态并带触觉回弹。 */
+/** 响应式状态指标卡，点击联动筛选订单状态并带触觉回弹。 */
 @Composable
 fun BentoKpiGrid(
     metrics: DashboardMetrics,
@@ -504,9 +505,17 @@ fun BentoKpiGrid(
             status = OrderStatus.SHIPPING,
             title = "运输中包裹",
             count = metrics.shippingCount,
-            hint = if (metrics.pendingPickupCount > 0) "${metrics.pendingPickupCount} 个待取件" else "实时跟踪",
+            hint = "实时跟踪",
             icon = Icons.Filled.LocalShipping,
             accent = colors.blue,
+        ),
+        KpiCardSpec(
+            status = OrderStatus.PENDING_PICKUP,
+            title = "待签收包裹",
+            count = metrics.pendingPickupCount,
+            hint = "到站 / 投柜待领取",
+            icon = Icons.Filled.Inventory2,
+            accent = colors.amber,
         ),
         KpiCardSpec(
             status = OrderStatus.TO_SHIP,
@@ -695,10 +704,9 @@ fun PriorityPickupBoard(
 
             orders.take(5).forEach { order ->
                 val shipment = order.shipment
-                val code = shipment?.pickupCode.orEmpty()
+                val code = shipment?.pickupCode?.takeIf(String::isNotBlank)
                 val station = shipment?.pickupStation?.takeIf(String::isNotBlank)
-                    ?: shipment?.displayCarrier
-                    ?: "快递驿站"
+                    ?: "暂未获取取件地址"
                 val rowInteraction = remember(order.id) { MutableInteractionSource() }
                 val pickupInteraction = remember(order.id) { MutableInteractionSource() }
 
@@ -728,26 +736,35 @@ fun PriorityPickupBoard(
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            code,
+                            code ?: "暂未获取取件码",
                             color = colors.amber,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp,
+                            fontSize = if (code == null) 13.sp else 18.sp,
                             style = TabularNumberStyle,
                         )
                         Text(
-                            "$station · ${order.title}",
+                            order.title,
                             color = colors.secondaryInk,
                             fontSize = 12.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        Text(
+                            "取件地址：$station",
+                            color = colors.secondaryInk,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                    CopyActionButton(
-                        onCopy = {
-                            context.copyPlainText(code)
-                            onCopied("已复制取件码 $code")
-                        },
-                    )
+                    if (code != null) {
+                        CopyActionButton(
+                            onCopy = {
+                                context.copyPlainText(code)
+                                onCopied("已复制取件码 $code")
+                            },
+                        )
+                    }
                     Spacer(Modifier.width(6.dp))
                     Box(
                         modifier = Modifier
@@ -1023,6 +1040,7 @@ fun FulfillmentAndQuickControlPanel(
     val segments = buildList {
         add(OrderStatus.DELIVERED to metrics.deliveredCount)
         add(OrderStatus.SHIPPING to metrics.shippingCount)
+        add(OrderStatus.PENDING_PICKUP to metrics.pendingPickupOrders.count { it.status == OrderStatus.PENDING_PICKUP })
         add(OrderStatus.TO_SHIP to metrics.toShipCount)
         add(OrderStatus.TO_PAY to metrics.toPayCount)
         if (metrics.afterSaleCount > 0 || (metrics.refundedCount == 0 && metrics.canceledCount == 0)) {

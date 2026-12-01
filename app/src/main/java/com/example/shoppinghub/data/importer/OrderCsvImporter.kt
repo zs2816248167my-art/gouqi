@@ -8,6 +8,7 @@ import com.example.shoppinghub.data.model.Shipment
 import com.example.shoppinghub.data.model.ShipmentEvent
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.model.parseYuanToFenOrNull
+import com.example.shoppinghub.data.tracking.ParcelMessageParser
 import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDate
@@ -140,7 +141,22 @@ object OrderCsvImporter {
                 merged[order.id] = mergeRows(current, order)
             }
         }
-        return CsvImportResult(merged.values.toList(), errors.size, errors)
+        // 先合并同一订单的全部轨迹，再按最新节点归类，避免旧入柜记录覆盖后来已领取的结果。
+        val normalized = merged.values.map { order ->
+            val shipment = order.shipment ?: return@map order
+            val pickup = ParcelMessageParser.extractPickupInfo(shipment.events, isDelivered = order.status == OrderStatus.DELIVERED)
+            val pickupCode = shipment.pickupCode ?: pickup.pickupCode
+            val status = ParcelMessageParser.resolveShipmentStatus(order.status, shipment.events, pickupCode)
+            order.copy(
+                status = status,
+                shipment = shipment.copy(
+                    state = status.label,
+                    pickupCode = if (status == OrderStatus.DELIVERED) null else pickupCode,
+                    pickupStation = shipment.pickupStation ?: pickup.pickupStation,
+                ),
+            )
+        }
+        return CsvImportResult(normalized, errors.size, errors)
     }
 
     private fun mergeRows(first: Order, next: Order): Order {
@@ -253,6 +269,7 @@ object OrderCsvImporter {
         "to_pay", "待付款", "待支付", "等待付款" -> OrderStatus.TO_PAY
         "to_ship", "待发货", "待配送", "待成团", "待分享" -> OrderStatus.TO_SHIP
         "shipping", "运输中", "配送中", "待收货", "已发货" -> OrderStatus.SHIPPING
+        "pending_pickup", "待签收", "待取件", "已到达驿站" -> OrderStatus.PENDING_PICKUP
         "delivered", "已签收", "已完成", "交易成功" -> OrderStatus.DELIVERED
         "after_sale", "售后中", "退款中", "退货中", "换货中" -> OrderStatus.AFTER_SALE
         "refunded", "已退款", "退款成功", "退款完成", "退货完成", "售后完成" -> OrderStatus.REFUNDED

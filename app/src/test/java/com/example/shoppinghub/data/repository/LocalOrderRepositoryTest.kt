@@ -1,6 +1,7 @@
 package com.example.shoppinghub.data.repository
 
 import com.example.shoppinghub.data.capture.CapturedCheckoutOrder
+import com.example.shoppinghub.data.integration.PlatformSnapshotEvidence
 import com.example.shoppinghub.data.model.Order
 import com.example.shoppinghub.data.model.OrderItem
 import com.example.shoppinghub.data.model.OrderStatus
@@ -21,6 +22,225 @@ import java.time.Instant
 class LocalOrderRepositoryTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun completeAccountSnapshotRemovesOnlyItsPreviouslySyncedOrders() = runBlocking {
+        var persisted = emptyList<Order>()
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "reconcile.json"), asyncPreload = false,
+            readOrdersOverride = { persisted }, writeOrdersOverride = { persisted = it },
+        )
+        fun csv(number: String) = "platform,orderId,title,amount,status,createdAt\nTAOBAO,$number,测试商品,39.90,运输中,2026-11-28T08:00:00Z\n"
+        repository.importCsv(csv("SYNC0001"), fromWebSync = true, syncAccountKey = "account-a")
+        repository.importCsv(csv("SYNC0002"), fromWebSync = true, syncAccountKey = "account-b")
+        repository.importCsv(csv("CSV00001"))
+
+        val removed = repository.reconcilePlatformSnapshot(
+            ShoppingPlatform.TAOBAO, emptySet(),
+            PlatformSnapshotEvidence("account-a", authenticated = true, allOrdersScope = true, reachedEnd = true),
+        )
+
+        assertEquals(1, removed)
+        assertEquals(setOf("SYNC0002", "CSV00001"), repository.snapshotOrders().map { it.displayOrderNumber() }.toSet())
+    }
+
+    @Test
+    fun editingSyncedOrderKeepsAccountOwnershipWhileManualAndUnknownOrdersStayLocal() {
+        var persisted = emptyList<Order>()
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "edited_source.json"), asyncPreload = false,
+            readOrdersOverride = { persisted }, writeOrdersOverride = { persisted = it },
+        )
+        fun csv(number: String) = "platform,orderId,title,amount,status,createdAt\nTAOBAO,$number,测试商品,39.90,运输中,2026-11-28T08:00:00Z\n"
+        repository.importCsv(csv("SYNC0001"), fromWebSync = true, syncAccountKey = "account-a")
+        repository.importCsv(csv("LEGACY01"), fromWebSync = true)
+        val synced = repository.snapshotOrders().first { it.displayOrderNumber() == "SYNC0001" }
+        val legacy = repository.snapshotOrders().first { it.displayOrderNumber() == "LEGACY01" }
+        repository.saveOrder(synced.copy(title = "已编辑的平台商品"))
+        repository.saveOrder(legacy.copy(title = "已编辑的未知来源商品"))
+        repository.saveOrder(synced.copy(id = "ORDER-TAOBAO-MANUAL01", title = "手动新增商品"))
+        val full = PlatformSnapshotEvidence("account-a", authenticated = true, allOrdersScope = true, reachedEnd = true)
+
+        assertEquals(0, repository.reconcilePlatformSnapshot(ShoppingPlatform.TAOBAO, setOf("SYNC0001", "LEGACY01"), full))
+        assertEquals(1, repository.reconcilePlatformSnapshot(ShoppingPlatform.TAOBAO, emptySet(), full))
+        assertEquals(setOf("LEGACY01", "MANUAL01"), repository.snapshotOrders().map { it.displayOrderNumber() }.toSet())
+    }
+
+    @Test
+    fun partialOrUntrustedSnapshotsNeverDeleteOrders() {
+        var persisted = emptyList<Order>()
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "partial.json"), asyncPreload = false,
+            readOrdersOverride = { persisted }, writeOrdersOverride = { persisted = it },
+        )
+        repository.importCsv(
+            "platform,orderId,title,amount,status,createdAt\nTAOBAO,SYNC0001,测试商品,39.90,运输中,2026-11-28T08:00:00Z\n",
+            fromWebSync = true, syncAccountKey = "account-a",
+        )
+        val full = PlatformSnapshotEvidence("account-a", authenticated = true, allOrdersScope = true, reachedEnd = true)
+        listOf(
+            full.copy(authenticated = false), full.copy(allOrdersScope = false),
+            full.copy(reachedEnd = false), full.copy(truncated = true),
+            full.copy(parseFailed = true), full.copy(accountKey = ""),
+        ).forEach { evidence ->
+            assertEquals(0, repository.reconcilePlatformSnapshot(ShoppingPlatform.TAOBAO, emptySet(), evidence))
+            assertEquals(1, repository.snapshotOrders().size)
+        }
+    }
+
+    @Test
+    fun snapshotReclaimsVisibleLegacyOrdersButPreservesUnidentifiedAndLocalOrders() {
+        var persisted = emptyList<Order>()
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "legacy.json"), asyncPreload = false,
+            readOrdersOverride = { persisted }, writeOrdersOverride = { persisted = it },
+        )
+        fun csv(number: String) = "platform,orderId,title,amount,status,createdAt\nTAOBAO,$number,测试商品,39.90,运输中,2026-11-28T08:00:00Z\n"
+        repository.importCsv(csv("LEGACY01"), fromWebSync = true)
+        repository.importCsv(csv("LOCAL001"))
+        val full = PlatformSnapshotEvidence("account-a", authenticated = true, allOrdersScope = true, reachedEnd = true)
+        assertEquals(0, repository.reconcilePlatformSnapshot(ShoppingPlatform.TAOBAO, setOf("LEGACY01", "LOCAL001"), full))
+        assertEquals(1, repository.reconcilePlatformSnapshot(ShoppingPlatform.TAOBAO, emptySet(), full))
+        assertEquals("LOCAL001", repository.snapshotOrders().single().displayOrderNumber())
+    }
+
+    @Test
+    fun deletedPlatformOrderDoesNotReturnThroughAnOldParcelNotification() {
+        var persisted = emptyList<Order>()
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "deleted_notification.json"), asyncPreload = false,
+            readOrdersOverride = { persisted }, writeOrdersOverride = { persisted = it },
+        )
+        repository.importCsv(
+            "platform,orderId,title,amount,status,createdAt,carrier,trackingNo\nTAOBAO,SYNC0001,测试商品,39.90,运输中,2026-11-28T08:00:00Z,中通快递,789012345678\n",
+            fromWebSync = true, syncAccountKey = "account-a",
+        )
+        repository.reconcilePlatformSnapshot(
+            ShoppingPlatform.TAOBAO, emptySet(),
+            PlatformSnapshotEvidence("account-a", authenticated = true, allOrdersScope = true, reachedEnd = true),
+        )
+        repository.upsertCapturedParcel(CapturedParcel(
+            platform = ShoppingPlatform.TAOBAO, title = "旧包裹通知", carrier = "中通快递",
+            trackingNo = "789012345678", pickupCode = "2-1-1234", pickupStation = "菜鸟驿站",
+            status = OrderStatus.PENDING_PICKUP, eventDescription = "包裹已到菜鸟驿站，取件码2-1-1234", dedupeKey = "789012345678",
+        ))
+        assertEquals(emptyList<Order>(), repository.snapshotOrders())
+    }
+
+    @Test
+    fun latestStationEventCorrectsPlatformSignedStatusAndManualPickupDoesNotRegress() {
+        val original = detailSyncOrder("PROXY-SIGNED", status = OrderStatus.DELIVERED)
+        var persisted = listOf(original)
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "proxy_signed.json"), asyncPreload = false,
+            readOrdersOverride = { persisted }, writeOrdersOverride = { persisted = it },
+        )
+        val stationEvent = ShipmentEvent(
+            "包裹由菜鸟驿站代收，取件码2-1-1234，请及时领取", occurredAt = Instant.parse("2026-11-30T04:00:00Z"),
+        )
+        repository.applyDetailPatches(ShoppingPlatform.PDD, listOf(OrderDetailPatch(
+            original.displayOrderNumber(), events = listOf(stationEvent), pickupCode = "2-1-1234",
+        )))
+        assertEquals(OrderStatus.PENDING_PICKUP, repository.snapshotOrders().single().status)
+        repository.updateOrderStatus(original.id, OrderStatus.DELIVERED)
+        repository.applyDetailPatches(ShoppingPlatform.PDD, listOf(OrderDetailPatch(
+            original.displayOrderNumber(), events = listOf(stationEvent), pickupCode = "2-1-1234",
+        )))
+        val signed = repository.snapshotOrders().single()
+        assertEquals(OrderStatus.DELIVERED, signed.status)
+        assertNull(signed.shipment?.pickupCode)
+        assertEquals(OrderStatus.DELIVERED, LocalOrderRepository(
+            storageFile = File(tempFolder.root, "proxy_signed_reloaded.json"), asyncPreload = false,
+            readOrdersOverride = { persisted }, writeOrdersOverride = {},
+        ).snapshotOrders().single().status)
+    }
+
+    @Test
+    fun delayedStationNotificationDoesNotUndoManualPickupAfterReload() {
+        listOf(null, "已取件签收", "状态更新为已签收").forEachIndexed { index, confirmation ->
+            val original = detailSyncOrder("MANUAL-PICKUP-$index", status = OrderStatus.PENDING_PICKUP)
+            var persisted = listOf(original)
+            val repository = LocalOrderRepository(
+                storageFile = File(tempFolder.root, "manual_pickup_$index.json"), asyncPreload = false,
+                readOrdersOverride = { persisted }, writeOrdersOverride = { persisted = it },
+            )
+            repository.updateOrderStatus(original.id, OrderStatus.DELIVERED, eventDescription = confirmation)
+
+            val result = repository.upsertCapturedParcel(CapturedParcel(
+                platform = ShoppingPlatform.PDD, title = "测试商品", carrier = "顺丰速运",
+                trackingNo = "SF1234567890", pickupCode = "2-1-1234", pickupStation = "科技路菜鸟驿站",
+                status = OrderStatus.PENDING_PICKUP,
+                eventDescription = "您的包裹仍在科技路菜鸟驿站，取件码2-1-1234，请及时领取",
+                dedupeKey = "delayed-station-$index",
+            ))
+
+            assertEquals(OrderStatus.DELIVERED, result.status)
+            assertNull(result.shipment?.pickupCode)
+            val reloaded = LocalOrderRepository(
+                storageFile = File(tempFolder.root, "manual_pickup_reloaded_$index.json"), asyncPreload = false,
+                readOrdersOverride = { persisted }, writeOrdersOverride = {},
+            ).snapshotOrders().single()
+            assertEquals(OrderStatus.DELIVERED, reloaded.status)
+            assertNull(reloaded.shipment?.pickupCode)
+        }
+    }
+
+    @Test
+    fun stationNotificationStillCorrectsPlatformSignedStatusWithoutManualPickup() {
+        val original = detailSyncOrder("PLATFORM-SIGNED", status = OrderStatus.DELIVERED)
+        var persisted = listOf(original)
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "platform_signed_notification.json"), asyncPreload = false,
+            readOrdersOverride = { persisted }, writeOrdersOverride = { persisted = it },
+        )
+
+        val result = repository.upsertCapturedParcel(CapturedParcel(
+            platform = ShoppingPlatform.PDD, title = "测试商品", carrier = "顺丰速运",
+            trackingNo = "SF1234567890", pickupCode = "2-1-1234", pickupStation = "科技路菜鸟驿站",
+            status = OrderStatus.PENDING_PICKUP, eventDescription = "包裹由菜鸟驿站代收，取件码2-1-1234",
+            dedupeKey = "platform-signed-station",
+        ))
+
+        assertEquals(OrderStatus.PENDING_PICKUP, result.status)
+        assertEquals("2-1-1234", result.shipment?.pickupCode)
+    }
+
+    @Test
+    fun manuallyChangingPendingPickupToShippingClearsCodeAcrossReloads() {
+        listOf(null, "状态更新为运输中").forEachIndexed { index, description ->
+            val base = detailSyncOrder("MANUAL-SHIPPING-$index", status = OrderStatus.PENDING_PICKUP)
+            val original = base.copy(shipment = base.shipment!!.copy(
+                pickupCode = "2-1-1234",
+                events = listOf(ShipmentEvent(
+                    "包裹已到菜鸟驿站，取件码2-1-1234", occurredAt = Instant.parse("2026-11-30T04:00:00Z"),
+                )),
+            ))
+            var persisted = listOf(original)
+            fun repository(name: String) = LocalOrderRepository(
+                storageFile = File(tempFolder.root, "manual_shipping_${index}_$name.json"), asyncPreload = false,
+                readOrdersOverride = { persisted }, writeOrdersOverride = { persisted = it },
+            )
+            val initialRepository = repository("initial")
+            initialRepository.updateOrderStatus(original.id, OrderStatus.SHIPPING, eventDescription = description)
+            assertEquals(OrderStatus.SHIPPING, initialRepository.snapshotOrders().single().status)
+            assertNull(initialRepository.snapshotOrders().single().shipment?.pickupCode)
+
+            repeat(2) { reload ->
+                val reloaded = repository("reload_$reload").snapshotOrders().single()
+                assertEquals(OrderStatus.SHIPPING, reloaded.status)
+                assertNull(reloaded.shipment?.pickupCode)
+            }
+
+            val newArrival = repository("new_arrival").upsertCapturedParcel(CapturedParcel(
+                platform = ShoppingPlatform.PDD, title = "测试商品", carrier = "顺丰速运",
+                trackingNo = "SF1234567890", pickupCode = "2-1-5678", pickupStation = "科技路菜鸟驿站",
+                status = OrderStatus.PENDING_PICKUP, eventDescription = "包裹重新到达菜鸟驿站，取件码2-1-5678",
+                dedupeKey = "new-arrival-$index",
+            ))
+            assertEquals(OrderStatus.PENDING_PICKUP, newArrival.status)
+            assertEquals("2-1-5678", newArrival.shipment?.pickupCode)
+        }
+    }
 
     @Test
     fun mergesTemporaryNotificationParcelIntoOfficialOrderAndPreservesDeliveredAndVariant() = runBlocking {
@@ -561,14 +781,14 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
 
         val candidates = repository.findOrdersForDetailSync(ShoppingPlatform.PDD, scannedNumbers)
 
-        assertEquals((shippingOrders + delivered + deliveredMissing).map { it.id }.toSet(), candidates.map { it.id }.toSet())
-        assertEquals(18, candidates.size)
+        assertEquals((shippingOrders + deliveredMissing).map { it.id }.toSet(), candidates.map { it.id }.toSet())
+        assertEquals(17, candidates.size)
         assertEquals(emptyList<Order>(), repository.findOrdersForDetailSync(ShoppingPlatform.PDD, emptySet()))
         assertEquals(false, repository.getOrderMissingInfo(shippingOrders.first()).needEvents)
     }
 
     @Test
-    fun includesDeliveredOrderWithOnlyListSummaryForLogisticsRefresh() {
+    fun completedOrderWithFullFieldsDoesNotRefreshItsLogisticsOnEveryScan() {
         val delivered = detailSyncOrder("DELIVERED-SUMMARY", status = OrderStatus.DELIVERED).let { order ->
             order.copy(
                 shipment = order.shipment!!.copy(
@@ -585,7 +805,7 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
 
         assertEquals(false, repository.getOrderMissingInfo(delivered).hasAnyMissing)
         assertEquals(
-            listOf(delivered),
+            emptyList<Order>(),
             repository.findOrdersForDetailSync(ShoppingPlatform.PDD, setOf(delivered.displayOrderNumber())),
         )
     }

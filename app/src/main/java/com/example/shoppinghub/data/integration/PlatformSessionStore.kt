@@ -1,7 +1,9 @@
 package com.example.shoppinghub.data.integration
 
 import android.content.Context
+import android.webkit.CookieManager
 import com.example.shoppinghub.data.model.ShoppingPlatform
+import java.security.MessageDigest
 
 object PlatformSessionStore {
     private const val PREFERENCES = "shopping_hub"
@@ -57,6 +59,34 @@ object PlatformSessionStore {
             .putLong(lastSyncKey(platform), timestamp)
             .putBoolean(needsReloginKey(platform), false)
             .apply()
+    }
+
+    fun lastReconciledAt(context: Context, platform: ShoppingPlatform): Long =
+        preferences(context).getLong("platform_reconciled_${platform.name}", 0L)
+
+    fun recordReconciliation(context: Context, platform: ShoppingPlatform, timestamp: Long = System.currentTimeMillis()) {
+        preferences(context).edit().putLong("platform_reconciled_${platform.name}", timestamp).apply()
+    }
+
+    /** 只使用稳定的用户标识；登录令牌可能轮换，不能充当账号。落盘仅保存散列值。 */
+    fun currentAccountKey(platform: ShoppingPlatform): String? {
+        val url = PlatformOrderPageScript.ORDER_URLS[platform] ?: return null
+        val cookies = runCatching {
+            PlatformCookieAuthChecker.parseCookies(CookieManager.getInstance().getCookie(url))
+        }.getOrDefault(emptyMap())
+        val names = when (platform) {
+            ShoppingPlatform.JD -> listOf("pt_pin", "pin")
+            ShoppingPlatform.TAOBAO, ShoppingPlatform.TMALL -> listOf("unb")
+            ShoppingPlatform.PDD -> listOf("pdd_user_id")
+            ShoppingPlatform.DOUYIN -> listOf("uid_tt")
+            ShoppingPlatform.OTHER -> emptyList()
+        }
+        val account = names.firstNotNullOfOrNull { name ->
+            cookies[name]?.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
+                ?.let { "$name:$it" }
+        } ?: return null
+        return MessageDigest.getInstance("SHA-256").digest(account.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 
     fun shouldAutoSync(

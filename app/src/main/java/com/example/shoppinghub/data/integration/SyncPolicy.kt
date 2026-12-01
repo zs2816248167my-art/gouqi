@@ -1,5 +1,18 @@
 package com.example.shoppinghub.data.integration
 
+/** 只有同一账号的全部订单列表确实读到末页，才允许据此移除本地平台订单。 */
+data class PlatformSnapshotEvidence(
+    val accountKey: String,
+    val authenticated: Boolean,
+    val allOrdersScope: Boolean,
+    val reachedEnd: Boolean,
+    val truncated: Boolean = false,
+    val parseFailed: Boolean = false,
+) {
+    val permitsReconciliation: Boolean
+        get() = accountKey.isNotBlank() && authenticated && allOrdersScope && reachedEnd && !truncated && !parseFailed
+}
+
 enum class SyncMode {
     FULL,
     INCREMENTAL,

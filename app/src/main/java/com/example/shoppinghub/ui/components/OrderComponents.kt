@@ -201,21 +201,6 @@ fun OrderCard(
                 Text(order.platform.label, color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 Spacer(Modifier.width(6.dp))
                 Text(createdText, color = colors.mutedInk, fontSize = 11.sp, style = TabularNumberStyle)
-                order.shipment?.pickupCode?.takeIf { !order.status.isTerminal }?.let { code ->
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        "取件 $code",
-                        color = colors.amber,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        style = TabularNumberStyle,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.amber.copy(alpha = 0.14f))
-                            .border(1.dp, colors.amber.copy(alpha = 0.26f), CircleShape)
-                            .padding(horizontal = 6.dp, vertical = 1.5.dp),
-                    )
-                }
                 Spacer(Modifier.weight(1f))
                 StatusBadge(order.status)
             }
@@ -264,6 +249,8 @@ fun OrderCard(
                 }
             }
 
+            OrderPickupInfo(order = order, onCopied = onCopied)
+
             val receiptSummary = remember(order.status, order.shipment) {
                 val shipment = order.shipment
                 when {
@@ -272,6 +259,7 @@ fun OrderCard(
                     shipment?.displayCarrier != null ->
                         "${order.status.label} · ${shipment.displayCarrier}"
                     order.status == OrderStatus.DELIVERED -> "已签收 · 包裹已送达"
+                    order.status == OrderStatus.PENDING_PICKUP -> "待签收 · 包裹已到取件点"
                     order.status == OrderStatus.TO_SHIP -> "待发货 · 等待商家发出"
                     order.status == OrderStatus.TO_PAY -> "待付款 · 请尽快完成支付"
                     order.status == OrderStatus.AFTER_SALE -> "售后中 · 正在处理"
@@ -371,17 +359,6 @@ fun OrderCard(
                             },
                         )
                     }
-                    order.shipment?.pickupCode?.takeIf(String::isNotBlank)?.let { pickupCode ->
-                        val station = order.shipment.pickupStation?.takeIf(String::isNotBlank)
-                        CopyableFieldRow(
-                            label = "取件码",
-                            value = listOfNotNull(pickupCode, station).joinToString(" · "),
-                            onCopy = {
-                                context.copyPlainText(pickupCode)
-                                onCopied("已复制取件码")
-                            },
-                        )
-                    }
                     CopyableFieldRow(
                         label = "收货地址",
                         value = order.shippingAddress?.takeIf(String::isNotBlank) ?: "暂未获取收货地址",
@@ -414,6 +391,7 @@ fun OrderCard(
                                         add("订单号：${order.displayOrderNumber()}")
                                         order.shipment?.trackingNo?.takeIf(String::isNotBlank)?.let { add("运单号：$it") }
                                         order.shipment?.pickupCode?.takeIf(String::isNotBlank)?.let { add("取件码：$it") }
+                                        order.shipment?.pickupStation?.takeIf(String::isNotBlank)?.let { add("取件地址：$it") }
                                         order.shippingAddress?.takeIf(String::isNotBlank)?.let { add("收货地址：$it") }
                                     }.joinToString("\n")
                                     context.copyPlainText(summary)
@@ -436,6 +414,63 @@ fun OrderCard(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun OrderPickupInfo(
+    order: Order,
+    onCopied: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shipment = order.shipment
+    val code = shipment?.pickupCode?.takeIf(String::isNotBlank)
+    val station = shipment?.pickupStation?.takeIf(String::isNotBlank)
+    if (order.status.isTerminal ||
+        (order.status != OrderStatus.PENDING_PICKUP && code == null && station == null)
+    ) return
+
+    val colors = LinearTheme.colors
+    val context = LocalContext.current
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.pickupBg)
+            .border(1.dp, colors.pickupBorder, RoundedCornerShape(14.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = code?.let { "取件码：$it" } ?: "暂未获取取件码",
+                color = colors.amber,
+                fontWeight = FontWeight.Bold,
+                fontSize = if (code == null) 14.sp else 20.sp,
+                style = TabularNumberStyle,
+                modifier = Modifier.weight(1f),
+            )
+            if (code != null) {
+                CopyActionButton(onCopy = {
+                    context.copyPlainText(code)
+                    onCopied("已复制取件码")
+                })
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "取件地址：${station ?: "暂未获取"}",
+                color = colors.secondaryInk,
+                fontSize = 13.sp,
+                modifier = Modifier.weight(1f).padding(end = 6.dp),
+            )
+            if (station != null) {
+                CopyActionButton(onCopy = {
+                    context.copyPlainText(station)
+                    onCopied("已复制取件地址")
+                })
             }
         }
     }

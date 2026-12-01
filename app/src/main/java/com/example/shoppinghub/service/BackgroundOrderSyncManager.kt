@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.EnumMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class BackgroundSyncState(
     val connectedPlatforms: Set<ShoppingPlatform>,
@@ -44,6 +45,19 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
 
     private val syncWorkers = EnumMap<ShoppingPlatform, PlatformAutoSyncWebView>(ShoppingPlatform::class.java)
     private val pendingStaggerRunnables = EnumMap<ShoppingPlatform, Runnable>(ShoppingPlatform::class.java)
+    private class DetailRequest(
+        val order: Order,
+        val refreshLogistics: Boolean,
+        val callbacks: MutableList<(Boolean, Boolean, String, Boolean) -> Unit>,
+    )
+    private class DetailWorkerSlot(val platform: ShoppingPlatform, val worker: PlatformAutoSyncWebView) {
+        var request: DetailRequest? = null
+        var timeout: Runnable? = null
+    }
+    private val detailWorkers = EnumMap<ShoppingPlatform, MutableList<DetailWorkerSlot>>(ShoppingPlatform::class.java)
+    private val pendingDetails = linkedMapOf<String, DetailRequest>()
+    private val activeDetails = mutableMapOf<String, DetailWorkerSlot>()
+    private var detailPoolPaused = false
     private var periodicLoopActive = false
     private val activeLoginTokens = linkedSetOf<String>()
     private val interactiveLoginActive: Boolean
@@ -126,6 +140,8 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         runOnMain {
             cancelStagger(platform)
             syncWorkers.remove(platform)?.dispose()
+            cancelDetailRequests(platform)
+            detailWorkers.remove(platform)?.forEach { it.worker.dispose() }
             _state.update { current ->
                 current.copy(activePlatforms = current.activePlatforms - platform)
             }
@@ -133,6 +149,9 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
             if (_state.value.connectedPlatforms.isEmpty()) {
                 stopPeriodicLoop()
                 pauseAllWorkersLocked()
+            } else {
+                // 断开淘宝释放共享名额后，仍连接的天猫请求需要继续出队。
+                drainDetailRequests()
             }
         }
         OrderAutoSyncService.syncServiceState(appContext)
@@ -167,7 +186,8 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
             val now = System.currentTimeMillis()
             if (now - lastAppResumeScanAtMs >= APP_RESUME_SCAN_DEBOUNCE_MS) {
                 lastAppResumeScanAtMs = now
-                syncAllConnectedNow(forceFull = false, prioritize = false)
+                // 平台删除只能依据完整列表对账；物流由独立详情池及时刷新，不等待全量扫描。
+                syncAllConnectedNow(forceFull = true, prioritize = false)
             }
         }
     }
@@ -194,8 +214,10 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         order: Order,
         refreshLogistics: Boolean = false,
         onComplete: (Boolean, Boolean, String, Boolean) -> Unit,
-    ) {
+    ): () -> Unit {
+        val cancelled = AtomicBoolean(false)
         runOnMain {
+            if (cancelled.get()) return@runOnMain
             val platform = order.platform
             val orderNo = order.displayOrderNumber().trim()
             if (platform !in ShoppingPlatform.syncablePlatforms || platform == ShoppingPlatform.DOUYIN) {
@@ -223,34 +245,144 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                 return@runOnMain
             }
 
-            val missing = repository.getOrderMissingInfo(order)
-            var finished = false
-            val safetyTimeout = Runnable {
-                if (!finished) {
-                    finished = true
-                    onComplete(false, false, "平台详情查询超时", true)
+            val existing = pendingDetails[order.id] ?: activeDetails[order.id]?.request
+            if (existing != null) {
+                existing.callbacks += onComplete
+                return@runOnMain
+            }
+            pendingDetails[order.id] = DetailRequest(order, refreshLogistics, mutableListOf(onComplete))
+            refreshPlatformActivity(platform)
+            drainDetailRequests()
+        }
+        return {
+            cancelled.set(true)
+            runOnMain {
+                val request = pendingDetails[order.id] ?: activeDetails[order.id]?.request
+                if (request != null) {
+                    request.callbacks.remove(onComplete)
+                    // 每个等待者仅撤销自己的订阅，其他等待者继续共享本次查询。
+                    if (request.callbacks.isEmpty()) cancelOrderDetailEnrichment(order.id)
                 }
             }
-            mainHandler.postDelayed(safetyTimeout, SINGLE_ENRICH_SAFETY_TIMEOUT_MS)
+        }
+    }
 
-            _state.update { it.copy(activePlatforms = it.activePlatforms + platform) }
-            ensureWorker(platform).enrichSingleOrder(
-                orderNumber = orderNo,
-                needAddress = missing.needAddress,
-                needLogistics = missing.needLogistics || refreshLogistics,
-                needImage = missing.needImage,
-            ) { updated, logisticsProvided ->
-                if (!finished) {
-                    finished = true
-                    mainHandler.removeCallbacks(safetyTimeout)
-                    val msg = if (updated) {
-                        "已自动从${platform.label}补全详情与物流信息"
-                    } else {
-                        "暂未从${platform.label}获取到新的详情或物流"
-                    }
-                    onComplete(updated, logisticsProvided, msg, false)
+    fun cancelOrderDetailEnrichment(orderId: String) {
+        runOnMain {
+            pendingDetails.remove(orderId)?.let { request ->
+                request.callbacks.forEach { callback -> runCatching { callback(false, false, "详情查询已取消", false) } }
+                refreshPlatformActivity(request.order.platform)
+            }
+            activeDetails[orderId]?.let { slot ->
+                val request = slot.request ?: return@let
+                slot.worker.pauseSync()
+                finishDetailRequest(slot, request, false, false, "详情查询已取消", false)
+            }
+        }
+    }
+
+    private fun detailGroup(platform: ShoppingPlatform): Set<ShoppingPlatform> =
+        if (platform == ShoppingPlatform.TAOBAO || platform == ShoppingPlatform.TMALL) {
+            setOf(ShoppingPlatform.TAOBAO, ShoppingPlatform.TMALL)
+        } else setOf(platform)
+
+    private fun drainDetailRequests() {
+        if (detailPoolPaused || interactiveLoginActive) return
+        while (true) {
+            val request = pendingDetails.values.firstOrNull { candidate ->
+                val group = detailGroup(candidate.order.platform)
+                activeDetails.values.count { it.platform in group } < DETAIL_WORKER_LIMIT
+            } ?: return
+            pendingDetails.remove(request.order.id)
+            val platform = request.order.platform
+            val slots = detailWorkers.getOrPut(platform) { mutableListOf() }
+            val slot = slots.firstOrNull { it.request == null } ?: createDetailWorker(platform).also(slots::add)
+            slot.request = request
+            activeDetails[request.order.id] = slot
+            val timeout = Runnable {
+                if (slot.request === request) {
+                    slot.worker.pauseSync()
+                    finishDetailRequest(slot, request, false, false, "平台详情查询超时", true)
                 }
             }
+            slot.timeout = timeout
+            mainHandler.postDelayed(timeout, SINGLE_ENRICH_SAFETY_TIMEOUT_MS)
+            val missing = repository.getOrderMissingInfo(request.order)
+            try {
+                slot.worker.enrichSingleOrder(
+                    orderNumber = request.order.displayOrderNumber(),
+                    needAddress = missing.needAddress,
+                    needLogistics = missing.needLogistics || request.refreshLogistics,
+                    needImage = missing.needImage,
+                ) { updated, logisticsProvided ->
+                    // WebView 完成回调先于自身转为空闲；下一轮消息再复用，避免新任务被旧队列清理。
+                    mainHandler.post {
+                        val message = if (updated) "已自动从${platform.label}补全详情与物流信息"
+                        else "暂未从${platform.label}获取到新的详情或物流"
+                        finishDetailRequest(slot, request, updated, logisticsProvided, message, false)
+                    }
+                }
+            } catch (error: Exception) {
+                slot.worker.pauseSync()
+                finishDetailRequest(slot, request, false, false, error.message ?: "平台详情查询失败", false)
+            }
+        }
+    }
+
+    private fun createDetailWorker(platform: ShoppingPlatform): DetailWorkerSlot = DetailWorkerSlot(
+        platform,
+        PlatformAutoSyncWebView(
+            context = appContext,
+            platform = platform,
+            repository = repository,
+            onStatusChanged = { target, status -> updatePlatformStatus(target, status) },
+            onAuthExpired = { target -> _state.update { it.copy(needsRelogin = it.needsRelogin + target) } },
+            onIdle = { target -> refreshPlatformActivity(target) },
+        ),
+    )
+
+    private fun finishDetailRequest(
+        slot: DetailWorkerSlot,
+        request: DetailRequest,
+        updated: Boolean,
+        logisticsProvided: Boolean,
+        message: String,
+        timedOut: Boolean,
+    ) {
+        if (slot.request !== request) return
+        slot.timeout?.let(mainHandler::removeCallbacks)
+        slot.timeout = null
+        slot.request = null
+        activeDetails.remove(request.order.id)
+        refreshPlatformActivity(slot.platform)
+        request.callbacks.forEach { callback -> runCatching { callback(updated, logisticsProvided, message, timedOut) } }
+        drainDetailRequests()
+        if (!anyWorkerBusy()) completeOneShotCallbacks()
+    }
+
+    private fun cancelDetailRequests(platform: ShoppingPlatform? = null) {
+        detailPoolPaused = true
+        try {
+            val pending = pendingDetails.values.filter { platform == null || it.order.platform == platform }
+            pending.forEach { request ->
+                pendingDetails.remove(request.order.id)
+                request.callbacks.forEach { callback -> runCatching { callback(false, false, "详情查询已暂停", false) } }
+            }
+            activeDetails.values.toList().filter { platform == null || it.platform == platform }.forEach { slot ->
+                val request = slot.request ?: return@forEach
+                slot.worker.pauseSync()
+                finishDetailRequest(slot, request, false, false, "详情查询已暂停", false)
+            }
+        } finally {
+            detailPoolPaused = false
+        }
+    }
+
+    private fun refreshPlatformActivity(platform: ShoppingPlatform) {
+        val busy = syncWorkers[platform]?.isBusy() == true || platform in pendingStaggerRunnables ||
+            activeDetails.values.any { it.platform == platform } || pendingDetails.values.any { it.order.platform == platform }
+        _state.update { current ->
+            current.copy(activePlatforms = if (busy) current.activePlatforms + platform else current.activePlatforms - platform)
         }
     }
 
@@ -408,10 +540,12 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         pendingStaggerRunnables.values.forEach { mainHandler.removeCallbacks(it) }
         pendingStaggerRunnables.clear()
         syncWorkers.values.forEach { it.pauseSync() }
+        cancelDetailRequests()
     }
 
     private fun anyWorkerBusy(): Boolean =
-        pendingStaggerRunnables.isNotEmpty() || syncWorkers.values.any { it.isBusy() }
+        pendingStaggerRunnables.isNotEmpty() || syncWorkers.values.any { it.isBusy() } ||
+            pendingDetails.isNotEmpty() || activeDetails.isNotEmpty()
 
     private fun ensureWorker(platform: ShoppingPlatform): PlatformAutoSyncWebView {
         syncWorkers[platform]?.let { return it }
@@ -434,12 +568,12 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                     current.copy(
                         lastSyncAt = current.lastSyncAt + (target to lastSync),
                         needsRelogin = if (relogin) current.needsRelogin + target else current.needsRelogin - target,
-                        activePlatforms = current.activePlatforms - target,
                     )
                 }
+                refreshPlatformActivity(target)
             },
             onIdle = { target ->
-                _state.update { it.copy(activePlatforms = it.activePlatforms - target) }
+                refreshPlatformActivity(target)
                 if (!anyWorkerBusy()) {
                     completeOneShotCallbacks()
                 }
@@ -525,6 +659,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         private const val SINGLE_ENRICH_SAFETY_TIMEOUT_MS = 26_000L
         private const val ALIBABA_STAGGER_DELAY_MS = 1_800L
         private const val APP_RESUME_SCAN_DEBOUNCE_MS = 10_000L
+        private const val DETAIL_WORKER_LIMIT = 2
 
         @Volatile
         private var instance: BackgroundOrderSyncManager? = null

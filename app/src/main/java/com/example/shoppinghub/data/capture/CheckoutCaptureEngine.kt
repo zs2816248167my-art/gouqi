@@ -676,6 +676,7 @@ class CheckoutCaptureEngine(
         listOf("已退款", "退款成功", "退货完成", "退款完成").any { text.contains(it) } -> OrderStatus.REFUNDED
         listOf("退款中", "售后中", "退货中", "换货中", "退货退款", "仅退款").any { text.contains(it) } -> OrderStatus.AFTER_SALE
         listOf("交易关闭", "已取消", "订单已取消").any { text.contains(it) } -> OrderStatus.CANCELED
+        ParcelMessageParser.isProxyPickupDelivered(text) || text.contains("待签收") -> OrderStatus.PENDING_PICKUP
         listOf("已签收", "交易成功", "交易完成", "已完成", "待评价").any { text.contains(it) } -> OrderStatus.DELIVERED
         listOf("运输中", "派送中", "正在派送", "已发货", "卖家已发货", "待收货", "待取件").any { text.contains(it) } -> OrderStatus.SHIPPING
         listOf("待发货", "等待卖家发货", "买家已付款", "支付成功", "拼单成功", "待成团", "待分享").any { text.contains(it) } -> OrderStatus.TO_SHIP
@@ -966,7 +967,7 @@ class CheckoutCaptureEngine(
         REL_TRACE_TIME_PATTERN.find(text)?.let { match ->
             val v = match.groupValues
             return runCatching {
-                val baseDate = LocalDate.ofInstant(now, zone)
+                val baseDate = now.atZone(zone).toLocalDate()
                 val date = if (v[1] == "昨天") baseDate.minusDays(1) else baseDate
                 val time = LocalTime.of(v[2].toInt(), v[3].toInt(), v[4].ifBlank { "0" }.toInt())
                 LocalDateTime.of(date, time).atZone(zone).toInstant()
@@ -975,7 +976,7 @@ class CheckoutCaptureEngine(
         SHORT_TRACE_TIME_PATTERN.find(text)?.let { match ->
             val v = match.groupValues
             return runCatching {
-                val baseDate = LocalDate.ofInstant(now, zone)
+                val baseDate = now.atZone(zone).toLocalDate()
                 val date = LocalDate.of(baseDate.year, v[1].toInt(), v[2].toInt())
                 val time = LocalTime.of(v[3].toInt(), v[4].toInt(), v[5].ifBlank { "0" }.toInt())
                 LocalDateTime.of(date, time).atZone(zone).toInstant()

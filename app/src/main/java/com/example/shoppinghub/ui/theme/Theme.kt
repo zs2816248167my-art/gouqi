@@ -91,6 +91,7 @@ fun platformColor(platform: ShoppingPlatform, isDark: Boolean = true): Color = w
 
 fun statusColor(status: OrderStatus, colors: LinearColors = LinearDarkColors): Color = when (status) {
     OrderStatus.SHIPPING -> colors.blue
+    OrderStatus.PENDING_PICKUP -> colors.amber
     OrderStatus.DELIVERED -> colors.mint
     OrderStatus.TO_PAY -> colors.rose
     OrderStatus.TO_SHIP -> colors.amber

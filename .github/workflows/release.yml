@@ -78,40 +78,25 @@ jobs:
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           KEYSTORE_FILE="${RUNNER_TEMP}/gouqi-release.jks"
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
-            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
-            echo "ANDROID_STORE_PASSWORD=${STORE_PASSWORD}" >> "$GITHUB_ENV"
-            echo "ANDROID_KEY_ALIAS=${KEY_ALIAS}" >> "$GITHUB_ENV"
-            echo "ANDROID_KEY_PASSWORD=${KEY_PASSWORD}" >> "$GITHUB_ENV"
-            SIGNING_MODE="固定正式签名（GitHub Secrets）"
-            EFFECTIVE_PASS="$STORE_PASSWORD"
-            EFFECTIVE_ALIAS="$KEY_ALIAS"
-          else
-            GEN_PASS=$(openssl rand -hex 16)
-            echo "::add-mask::${GEN_PASS}"
-            keytool -genkeypair -v \
-              -keystore "$KEYSTORE_FILE" \
-              -storetype PKCS12 \
-              -alias gouqi \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass "$GEN_PASS" \
-              -keypass "$GEN_PASS" \
-              -dname "CN=GouQi, OU=Mobile, O=zs2816248167my-art, L=Hangzhou, S=Zhejiang, C=CN"
-            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
-            echo "ANDROID_STORE_PASSWORD=${GEN_PASS}" >> "$GITHUB_ENV"
-            echo "ANDROID_KEY_ALIAS=gouqi" >> "$GITHUB_ENV"
-            echo "ANDROID_KEY_PASSWORD=${GEN_PASS}" >> "$GITHUB_ENV"
-            SIGNING_MODE="CI 临时签名（建议配置 Secrets 固定签名以支持覆盖升级）"
-            EFFECTIVE_PASS="$GEN_PASS"
-            EFFECTIVE_ALIAS="gouqi"
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::正式发布需要配置完整的 Android 固定签名 Secrets。"
+            exit 1
           fi
-          KEYTOOL_OUT=$(keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$EFFECTIVE_PASS" -alias "$EFFECTIVE_ALIAS" 2>/dev/null || true)
-          CERT_SHA256=$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/.*SHA256:[[:space:]]*//p' | head -n 1)
-          echo "SIGNING_MODE=${SIGNING_MODE}" >> "$GITHUB_ENV"
-          echo "CERT_SHA256=${CERT_SHA256:-未知}" >> "$GITHUB_ENV"
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+          echo "ANDROID_STORE_PASSWORD=${STORE_PASSWORD}" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=${KEY_ALIAS}" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=${KEY_PASSWORD}" >> "$GITHUB_ENV"
+
+          KEYTOOL_OUT=$(keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASSWORD" -alias "$KEY_ALIAS" 2>/dev/null)
+          CERT_SHA256=$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/.*SHA256:[[:space:]]*//p' | head -n 1 | tr -d ':' | tr '[:lower:]' '[:upper:]')
+          EXPECTED_CERT_SHA256="AB32E6765F30A81ED4986DA55899B6E8664996CF9F1FAE0564F5CA90E949E552"
+          if [ -z "$CERT_SHA256" ] || [ "$CERT_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::正式签名证书与已发布版本不匹配，已停止发布。"
+            exit 1
+          fi
+          echo "SIGNING_MODE=固定正式签名（GitHub Secrets）" >> "$GITHUB_ENV"
+          echo "CERT_SHA256=${CERT_SHA256}" >> "$GITHUB_ENV"
 
       - name: Run unit tests and build signed Release APK
         if: steps.check_release.outputs.exists == 'false'
@@ -138,12 +123,11 @@ jobs:
           - 点击底部 **「仍然安装」**；若被“增强防护”拦截，请点击安装页右上角 **「⋮」→「单次安装授权」** 验证密码或指纹后继续安装。
 
           ### ${TAG} 更新内容
-          - **同步后自动补全详情与物流**：启用自动同步后，每次进入应用自动扫描已连接平台；京东、拼多多、淘宝与天猫会自动读取并保存收货地址、运单号、商品图片与完整物流轨迹，无需再点击详情触发查询，同时补查符合范围且仍缺字段的历史订单。
-          - **过滤推荐商品干扰**：按订单归属隔离物流页和详情页的推荐区域，避免把推荐商品标题、图片、地址等写入当前订单，并过滤已有物流中的高置信推荐内容。
-          - **修复淘宝与天猫商品图片**：兼容新版订单商品区背景图、懒加载与响应式图片，校验图片所属订单；已使用真实淘宝订单验证自动采集、保存、下载和显示。
-          - **完善同步与图片加载**：修复详情查询等待、批次推进与异常收尾，改进图片格式兼容和加载诊断，并增加平台网页入口。
-          - **减少商品标题误判**：按明确地址与物流通知特征过滤污染内容，保留含“层”“号”“路”等字样的正常商品名及结构化英文商品名。
-          - **回归验证**：本地 102 项单元测试和 25 项 Android 模拟器测试通过，包含自动补全、推荐过滤、订单图片归属、商品标题识别及实际界面渲染。
+          - **应用内更新**：启动或返回前台时定期检查 GitHub Releases，可查看版本说明、下载 APK 并交由 Android 系统安装；安装仍需用户确认，不依赖 FCM。
+          - **自动刷新物流**：前台恢复时刷新活跃运单，优先处理待签收订单，并限制并发、复用相同运单的进行中查询。
+          - **完善平台订单同步**：改进订单详情补全、推荐内容过滤与完整快照对账；只有认证、账号和扫描范围均明确且扫描完整时，才移除平台中已不存在的同步订单。
+          - **改进取件与数据处理**：补充驿站待取状态和取件信息展示，增强 CSV、截图及物流通知解析、订单统计和本地数据保护。
+          - **回归验证**：本地 129 项单元测试及 Android Studio 模拟器 35 项 instrumentation tests 通过；GitHub Actions 会再次运行单元测试并构建 Release APK。
 
           ### 应用与签名校验信息
           - **应用包名（applicationId）**：\`${APP_ID}\`

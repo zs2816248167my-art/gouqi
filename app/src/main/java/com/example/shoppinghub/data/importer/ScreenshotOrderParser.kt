@@ -97,7 +97,7 @@ object ScreenshotOrderParser {
         "联系商家", "联系卖家", "联系客服", "官方客服", "再次购买", "再来一单", "去评价",
         "评价", "删除订单", "复制", "复制单号", "修改地址", "隐私保护", "退换/售后",
         "买家已付款", "卖家已发货", "等待买家付款", "等待卖家发货", "交易成功", "交易关闭",
-        "已签收", "运输中", "待发货", "待收货", "待付款", "拼单成功", "官方旗舰店", "京东自营",
+        "已签收", "待签收", "待取件", "运输中", "待发货", "待收货", "待付款", "拼单成功", "官方旗舰店", "京东自营",
         "实付款", "实付", "商品总价", "运费", "优惠", "店铺优惠", "平台优惠", "订单信息",
     )
 
@@ -136,7 +136,8 @@ object ScreenshotOrderParser {
         val createdAt = extractCreatedAt(rawText, now, zoneId)
         val amountFen = extractAmountFen(mergedPriceText, rawText)
         val address = extractShippingAddress(lineTexts, rawText)
-        val pickupCode = parcel?.pickupCode ?: ParcelMessageParser.extractPickupCode(rawText).orEmpty()
+        val pickupCode = if (status == OrderStatus.DELIVERED) "" else
+            parcel?.pickupCode ?: ParcelMessageParser.extractPickupCode(rawText).orEmpty()
         val pickupStation = parcel?.pickupStation ?: ParcelMessageParser.extractPickupStation(rawText).orEmpty()
 
         val titleCandidate = extractBestProductTitle(clustered, orderNumber, trackingNo, address, carrier)
@@ -471,21 +472,20 @@ object ScreenshotOrderParser {
     ): OrderStatus {
         val normalized = WebOrderPageParser.normalizeStatusText(rawText)
         if (normalized != null) {
-            return when (normalized) {
+            val fallback = when (normalized) {
                 "待付款" -> OrderStatus.TO_PAY
                 "待发货" -> OrderStatus.TO_SHIP
                 "运输中" -> OrderStatus.SHIPPING
-                "已签收" -> {
-                    val latest = events.firstOrNull()?.description.orEmpty()
-                    if (ParcelMessageParser.isProxyPickupDelivered(latest)) OrderStatus.SHIPPING else OrderStatus.DELIVERED
-                }
+                "待签收" -> OrderStatus.PENDING_PICKUP
+                "已签收" -> OrderStatus.DELIVERED
                 "售后中" -> OrderStatus.AFTER_SALE
                 "已退款" -> OrderStatus.REFUNDED
                 "已取消" -> OrderStatus.CANCELED
                 else -> OrderStatus.SHIPPING
             }
+            return ParcelMessageParser.resolveShipmentStatus(fallback, events)
         }
-        return parcelStatus ?: OrderStatus.SHIPPING
+        return ParcelMessageParser.resolveShipmentStatus(parcelStatus ?: OrderStatus.SHIPPING, events)
     }
 
     private fun extractBestProductTitle(

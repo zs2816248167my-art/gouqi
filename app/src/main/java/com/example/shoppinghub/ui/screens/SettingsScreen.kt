@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
@@ -103,6 +104,14 @@ fun SettingsScreen(
     accessibilityCaptureCount: Int,
     trackingConfig: ExpressTrackingConfig,
     latestSampleTrackingNo: String = "",
+    appVersionName: String = "",
+    updateStatus: String = "尚未检查",
+    isCheckingForUpdates: Boolean = false,
+    availableUpdateVersion: String? = null,
+    updateReleaseNotes: String = "",
+    isDownloadingUpdate: Boolean = false,
+    downloadProgressPercent: Int? = null,
+    isUpdateDownloaded: Boolean = false,
     bottomOverlayPadding: Dp = 16.dp,
     onImport: () -> Unit,
     onImportScreenshot: () -> Unit = {},
@@ -128,6 +137,9 @@ fun SettingsScreen(
         cb(false, "暂不支持测试")
     },
     onOpenPhoneLookup: () -> Unit = {},
+    onCheckForUpdates: () -> Unit = {},
+    onDownloadUpdate: () -> Unit = {},
+    onInstallUpdate: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LinearTheme.colors
@@ -782,6 +794,85 @@ fun SettingsScreen(
             }
         }
 
+        val updatePanel: @Composable (Modifier) -> Unit = { panelModifier ->
+            DashboardPanel(
+                title = "软件更新",
+                subtitle = "GitHub Releases",
+                modifier = panelModifier,
+            ) {
+                Text("当前版本 v$appVersionName", color = colors.secondaryInk, fontSize = 12.sp)
+                Text(updateStatus, color = colors.mutedInk, fontSize = 12.sp)
+                if (availableUpdateVersion != null) {
+                    Text(
+                        "发现新版本 v$availableUpdateVersion",
+                        color = colors.mint,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (updateReleaseNotes.isNotBlank()) {
+                        Text(
+                            updateReleaseNotes,
+                            color = colors.mutedInk,
+                            fontSize = 11.sp,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (isCheckingForUpdates) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = colors.accentBright,
+                        trackColor = colors.surfacePressed,
+                    )
+                }
+                if (isDownloadingUpdate) {
+                    if (downloadProgressPercent == null || downloadProgressPercent < 0) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = colors.accentBright,
+                            trackColor = colors.surfacePressed,
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { downloadProgressPercent / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = colors.accentBright,
+                            trackColor = colors.surfacePressed,
+                        )
+                        Text("下载进度 $downloadProgressPercent%", color = colors.secondaryInk, fontSize = 11.sp)
+                    }
+                }
+                val primaryAction = when {
+                    isUpdateDownloaded -> onInstallUpdate
+                    availableUpdateVersion != null -> onDownloadUpdate
+                    else -> onCheckForUpdates
+                }
+                val primaryLabel = when {
+                    isUpdateDownloaded -> "安装 v$availableUpdateVersion"
+                    availableUpdateVersion != null -> "下载 v$availableUpdateVersion"
+                    isCheckingForUpdates -> "正在检查…"
+                    else -> "检查更新"
+                }
+                LinearButton(
+                    onClick = primaryAction,
+                    enabled = !isCheckingForUpdates && !isDownloadingUpdate,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(primaryLabel, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                if (availableUpdateVersion != null) {
+                    LinearGhostButton(
+                        onClick = onCheckForUpdates,
+                        enabled = !isCheckingForUpdates && !isDownloadingUpdate,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("重新检查", color = colors.ink, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
         if (isMedium) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -796,6 +887,7 @@ fun SettingsScreen(
                     instantCapturePanel(Modifier.fillMaxWidth())
                     notificationPanel(Modifier.fillMaxWidth())
                     trackingAndDataPanel(Modifier.fillMaxWidth())
+                    updatePanel(Modifier.fillMaxWidth())
                 }
             }
         } else {
@@ -804,6 +896,7 @@ fun SettingsScreen(
             syncMatrixPanel(Modifier.fillMaxWidth())
             notificationPanel(Modifier.fillMaxWidth())
             trackingAndDataPanel(Modifier.fillMaxWidth())
+            updatePanel(Modifier.fillMaxWidth())
         }
     }
 

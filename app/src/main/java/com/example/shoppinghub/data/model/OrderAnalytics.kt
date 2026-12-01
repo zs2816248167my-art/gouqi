@@ -97,6 +97,7 @@ object OrderAnalytics {
         var toPayCount = 0
         var toShipCount = 0
         var shippingCount = 0
+        var pendingPickupStatusCount = 0
         var deliveredCount = 0
         var afterSaleCount = 0
         var refundedCount = 0
@@ -138,6 +139,7 @@ object OrderAnalytics {
                 OrderStatus.TO_PAY -> toPayCount++
                 OrderStatus.TO_SHIP -> toShipCount++
                 OrderStatus.SHIPPING -> shippingCount++
+                OrderStatus.PENDING_PICKUP -> pendingPickupStatusCount++
                 OrderStatus.DELIVERED -> deliveredCount++
                 OrderStatus.AFTER_SALE -> afterSaleCount++
                 OrderStatus.REFUNDED -> refundedCount++
@@ -147,7 +149,9 @@ object OrderAnalytics {
             if (countAmount) {
                 amountsByPlatform[order.platform] = (amountsByPlatform[order.platform] ?: 0L) + order.totalAmountFen
             }
-            if (!order.status.isTerminal && !order.shipment?.pickupCode.isNullOrBlank()) {
+            if (order.status == OrderStatus.PENDING_PICKUP ||
+                (order.status == OrderStatus.SHIPPING && !order.shipment?.pickupCode.isNullOrBlank())
+            ) {
                 pendingPickupOrders += order
             }
         }
@@ -159,7 +163,7 @@ object OrderAnalytics {
         val totalCount = orders.size
         val validSpendCount = (totalCount - canceledCount).coerceAtLeast(0)
         val averageOrderAmountFen = if (validSpendCount > 0) totalAmountFen / validSpendCount else 0L
-        val activeInProgressCount = toPayCount + toShipCount + shippingCount + afterSaleCount
+        val activeInProgressCount = toPayCount + toShipCount + shippingCount + pendingPickupStatusCount + afterSaleCount
         val fulfillmentRate = if (totalCount > 0) deliveredCount.toFloat() / totalCount.toFloat() else 0f
 
         return DashboardMetrics(

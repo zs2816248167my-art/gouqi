@@ -9,6 +9,28 @@ import java.time.temporal.ChronoUnit
 class OrderAnalyticsTest {
     private val now = Instant.parse("2026-11-27T12:00:00Z")
 
+    @Test
+    fun countsPendingPickupWithoutCodeAsActiveAndFiltersItSeparatelyFromShipping() {
+        val pending = Order(
+            id = "ORDER-TAOBAO-PICKUP",
+            platform = ShoppingPlatform.TAOBAO,
+            title = "到站无码包裹",
+            items = listOf(OrderItem("到站无码包裹")),
+            totalAmountFen = 1000,
+            status = OrderStatus.PENDING_PICKUP,
+            createdAt = now,
+            shipment = Shipment("中通快递", "ZT123456789012", "待签收", pickupStation = "阳光花园菜鸟驿站"),
+        )
+        val shipping = pending.copy(id = "ORDER-TAOBAO-SHIPPING", status = OrderStatus.SHIPPING, shipment = null)
+        val delivered = pending.copy(id = "ORDER-TAOBAO-DELIVERED", status = OrderStatus.DELIVERED)
+        val metrics = OrderAnalytics.computeDashboardMetrics(listOf(pending, shipping, delivered), now)
+        assertEquals(1, metrics.pendingPickupCount)
+        assertEquals(listOf(pending), metrics.pendingPickupOrders)
+        assertEquals(1, metrics.shippingCount)
+        assertEquals(2, metrics.activeInProgressCount)
+        assertEquals(listOf(pending), OrderAnalytics.filterAndSort(listOf(pending, shipping), status = OrderStatus.PENDING_PICKUP))
+    }
+
     private val sampleOrders = listOf(
         Order(
             id = "ORDER-JD-1001",

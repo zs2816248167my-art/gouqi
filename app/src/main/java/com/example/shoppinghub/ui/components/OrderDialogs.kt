@@ -190,6 +190,8 @@ fun OrderDetailDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                OrderPickupInfo(order = order, onCopied = onCopied)
+
                 // Apple Inset Grouped 基础信息块
                 Column(
                     modifier = Modifier
@@ -278,37 +280,6 @@ fun OrderDetailDialog(
 
                 val activeShipment = order.shipment
                 if (order.status != OrderStatus.CANCELED || activeShipment != null) {
-                    if (!activeShipment?.pickupCode.isNullOrBlank()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(colors.pickupBg)
-                                .border(1.dp, colors.pickupBorder, RoundedCornerShape(14.dp))
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    "取件码：${activeShipment!!.pickupCode}",
-                                    color = colors.amber,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 16.sp,
-                                    style = TabularNumberStyle,
-                                )
-                                activeShipment.pickupStation?.let { station ->
-                                    Text(station, color = colors.mutedInk, fontSize = 12.sp)
-                                }
-                            }
-                            CopyActionButton(
-                                onCopy = {
-                                    context.copyPlainText(activeShipment!!.pickupCode!!)
-                                    onCopied("已复制取件码")
-                                },
-                            )
-                        }
-                    }
-
                     val canOpenWeb = order.platform in ShoppingPlatform.syncablePlatforms &&
                         order.platform != ShoppingPlatform.DOUYIN ||
                         !activeShipment?.trackingNo.isNullOrBlank()

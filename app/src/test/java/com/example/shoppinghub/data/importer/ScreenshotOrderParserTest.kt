@@ -103,6 +103,7 @@ class ScreenshotOrderParserTest {
         assertEquals("SF1234567890123", parsed.trackingNo)
         assertEquals("12-3-4567", parsed.pickupCode)
         assertEquals("阳光花园3栋菜鸟驿站", parsed.pickupStation)
+        assertEquals(OrderStatus.PENDING_PICKUP, parsed.status)
     }
 
     @Test

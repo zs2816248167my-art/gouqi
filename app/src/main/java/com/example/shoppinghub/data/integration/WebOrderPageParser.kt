@@ -2,6 +2,7 @@ package com.example.shoppinghub.data.integration
 
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.tracking.ExpressCarrierDetector
+import com.example.shoppinghub.data.tracking.ParcelMessageParser
 import java.time.Clock
 import java.time.Instant
 import java.time.LocalDate
@@ -90,7 +91,7 @@ object WebOrderPageParser {
         "交易关闭", "交易取消", "已取消", "订单已取消", "订单取消", "超时关闭", "超时未支付", "拼单失败",
         "待付款", "等待买家付款", "等待付款", "待支付", "未付款",
         "待发货", "买家已付款", "等待卖家发货", "等待发货", "待出库", "正在出库", "待成团", "待分享", "拼单成功", "已成团",
-        "待收货", "待取件", "已发货", "卖家已发货", "运输中", "派送中", "正在派送", "已揽件", "已揽收", "已到达驿站", "代收点",
+        "待收货", "待签收", "待取件", "已发货", "卖家已发货", "运输中", "派送中", "正在派送", "已揽件", "已揽收", "已到达驿站", "代收点",
         "已签收", "交易成功", "交易完成", "已完成", "待评价", "已评价",
     )
 
@@ -102,16 +103,22 @@ object WebOrderPageParser {
     private val canceledKeywords = listOf("交易关闭", "交易取消", "已取消", "订单已取消", "订单取消", "超时关闭", "超时未支付", "拼单失败")
     private val toPayKeywords = listOf("等待买家付款", "等待付款", "待付款", "待支付", "未付款")
     private val toShipKeywords = listOf("待发货", "买家已付款", "等待卖家发货", "等待发货", "待出库", "正在出库", "待成团", "待分享", "拼单成功", "已成团")
-    private val shippingKeywords = listOf("待收货", "待取件", "已发货", "卖家已发货", "运输中", "派送中", "正在派送", "已揽件", "已揽收", "已到达驿站", "代收点")
+    private val pickupKeywords = listOf("待签收", "待取件", "等待取件", "已到达驿站", "已到站", "已入柜", "已投柜", "驿站代收")
+    private val shippingKeywords = listOf("待收货", "已发货", "卖家已发货", "运输中", "派送中", "正在派送", "已揽件", "已揽收")
     private val deliveredKeywords = listOf("已签收", "交易成功", "交易完成", "已完成", "待评价", "已评价")
 
     /** 统一将平台原始订单状态文本规范化为应用内标准状态标签 */
     fun normalizeStatusText(raw: String): String? {
         val text = raw.replace(Regex("\\s+"), "")
         if (text.isEmpty()) return null
+        val personallyDelivered = listOf("本人签收", "已取件", "已取出", "取件成功", "已领取").any(text::contains) &&
+            !Regex("(?:快递员|揽件员|上门).{0,12}(?:已取件|取件成功)").containsMatchIn(text)
+        val pendingPickup = pickupKeywords.any(text::contains) || ParcelMessageParser.isProxyPickupDelivered(text)
 
         if (text.contains("退款关闭") || text.contains("售后关闭")) {
             return when {
+                personallyDelivered -> "已签收"
+                pendingPickup -> "待签收"
                 deliveredKeywords.any(text::contains) -> "已签收"
                 shippingKeywords.any(text::contains) -> "运输中"
                 toShipKeywords.any(text::contains) -> "待发货"
@@ -123,8 +130,10 @@ object WebOrderPageParser {
             refundedKeywords.any(text::contains) -> "已退款"
             afterSaleKeywords.any(text::contains) -> "售后中"
             canceledKeywords.any(text::contains) -> "已取消"
+            personallyDelivered -> "已签收"
             toPayKeywords.any(text::contains) -> "待付款"
             toShipKeywords.any(text::contains) -> "待发货"
+            pendingPickup -> "待签收"
             shippingKeywords.any(text::contains) -> "运输中"
             deliveredKeywords.any(text::contains) -> "已签收"
             else -> null

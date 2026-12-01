@@ -271,6 +271,7 @@ object PddOrderPageScript {
             }
           }
           const atBottom = maxScroll - (scroller.scrollTop || 0) <= 24;
+          ${PlatformOrderPageScript.ORDER_LIST_COVERAGE_SCRIPT}
           let paginationTriggered = false;
           if (autoScroll && orderPage && !loginRequired && !emptyOrders && atBottom && !loading && !paginationFailed) {
             const control = Array.from(document.querySelectorAll('button, a, [role="button"]')).find((el) => {
@@ -307,6 +308,8 @@ object PddOrderPageScript {
             loading,
             paginationTriggered,
             paginationFailed,
+            allOrdersScope: orderListCoverage.allOrdersScope,
+            reachedEnd: orderListCoverage.reachedEnd && !paginationTriggered && !loading && !paginationFailed,
             contentExtent: scroller.scrollHeight,
           });
         })()

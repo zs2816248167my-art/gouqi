@@ -23,6 +23,79 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(AndroidJUnit4::class)
 class PlatformOrderPageScriptInstrumentedTest {
     @Test
+    fun completeOrderScopeRequiresExplicitAllTabAndLastPageEvidence() {
+        listOf(ShoppingPlatform.TAOBAO, ShoppingPlatform.PDD).forEach { platform ->
+            val payload = evaluate(
+                html = "<html><body><div role='tab' aria-selected='true'>全部订单</div><main>暂无订单</main><button disabled>下一页</button></body></html>",
+                baseUrl = orderPageUrl(platform),
+                script = PlatformOrderPageScript.scanScriptFor(platform, autoScroll = false),
+            )
+            assertTrue("全部订单范围未被识别：$payload", payload.getBoolean("allOrdersScope"))
+            assertTrue("有效空列表应形成末页证据：$payload", payload.getBoolean("reachedEnd"))
+            val filtered = evaluate(
+                html = "<html><body><div role='tab' aria-selected='true'>待收货</div><main>暂无订单</main></body></html>",
+                baseUrl = orderPageUrl(platform),
+                script = PlatformOrderPageScript.scanScriptFor(platform, autoScroll = false),
+            )
+            assertEquals(false, filtered.getBoolean("allOrdersScope"))
+        }
+    }
+
+    @Test
+    fun enabledNextPagePreventsCompleteSnapshotEvenAtDocumentBottom() {
+        val payload = evaluate(
+            html = "<html><body><div role='tab' aria-selected='true'>全部订单</div><main>我的订单</main><button>下一页</button></body></html>",
+            baseUrl = orderPageUrl(ShoppingPlatform.TAOBAO),
+            script = PlatformOrderPageScript.scanScriptFor(ShoppingPlatform.TAOBAO, autoScroll = false),
+        )
+        assertTrue(payload.getBoolean("allOrdersScope"))
+        assertEquals(false, payload.getBoolean("reachedEnd"))
+    }
+
+    @Test
+    fun payloadLimitCannotTurnAClippedPageIntoCompleteSnapshot() {
+        listOf(120, 121).forEach { orderCount ->
+            val ordersHtml = (1..orderCount).joinToString("\n") { index ->
+                val number = "2026120100000${index.toString().padStart(6, '0')}"
+                """
+                    <section class="js-order-container" data-id="$number">
+                      <div>订单号：$number</div>
+                      <div class="item-title">无线机械键盘商品 $index</div>
+                      <div class="actual-fee">268.00</div><div class="status">待收货</div>
+                    </section>
+                """.trimIndent()
+            }
+            val payload = evaluate(
+                html = "<html><body><div role='tab' aria-selected='true'>全部订单</div><main>$ordersHtml</main><button disabled>下一页</button></body></html>",
+                baseUrl = orderPageUrl(ShoppingPlatform.TAOBAO),
+                script = """
+                    (() => {
+                      document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight;
+                      return ${PlatformOrderPageScript.scanScriptFor(ShoppingPlatform.TAOBAO, autoScroll = false)};
+                    })()
+                """.trimIndent(),
+            )
+            val truncated = orderCount > 120
+            assertEquals(120, payload.getJSONArray("structuredOrders").length())
+            assertEquals(120, payload.getJSONArray("blocks").length())
+            assertTrue(payload.getBoolean("allOrdersScope"))
+            assertEquals("载荷截断证据与实际订单数不符：$orderCount", truncated, payload.getBoolean("payloadTruncated"))
+            assertEquals(!truncated, payload.getBoolean("reachedEnd"))
+            assertEquals(
+                "被截断的单页不能授权删除对账：$orderCount",
+                !truncated,
+                PlatformSnapshotEvidence(
+                    accountKey = "test-account",
+                    authenticated = payload.getBoolean("authenticated"),
+                    allOrdersScope = payload.getBoolean("allOrdersScope"),
+                    reachedEnd = payload.getBoolean("reachedEnd"),
+                    truncated = payload.getBoolean("payloadTruncated"),
+                ).permitsReconciliation,
+            )
+        }
+    }
+
+    @Test
     fun scannerReadsVisibleImageAndAddressOnSupportedOrderPages() {
         val platforms = listOf(
             ShoppingPlatform.JD,

@@ -5,6 +5,7 @@ import com.example.shoppinghub.data.capture.CapturedCheckoutOrder
 import com.example.shoppinghub.data.importer.CsvImportResult
 import com.example.shoppinghub.data.importer.OrderCsvImporter
 import com.example.shoppinghub.data.integration.WebSyncPayloadDecoder
+import com.example.shoppinghub.data.integration.PlatformSnapshotEvidence
 import com.example.shoppinghub.data.model.Order
 import com.example.shoppinghub.data.model.OrderItem
 import com.example.shoppinghub.data.model.OrderStatus
@@ -83,6 +84,11 @@ class LocalOrderRepository internal constructor(
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var loaded = false
     private val orders = MutableStateFlow<List<Order>>(emptyList())
+    // 与订单写入同一份存储，避免进程中断后归属与订单内容不一致。空账号表示待重新认领的旧同步记录。
+    private val platformOrderAccounts = mutableMapOf<String, String>()
+    private val localOnlyOrderIds = mutableSetOf<String>()
+    private val deletedPlatformOrderIds = mutableSetOf<String>()
+    private val deletedTrackingNumbers = mutableSetOf<String>()
 
     init {
         if (asyncPreload) {
@@ -102,12 +108,32 @@ class LocalOrderRepository internal constructor(
         ensureLoadedLocked()
     }
 
-    fun importCsv(csv: String, fromWebSync: Boolean = false): CsvImportResult = synchronized(lock) {
+    fun importCsv(
+        csv: String,
+        fromWebSync: Boolean = false,
+        syncAccountKey: String? = null,
+    ): CsvImportResult = synchronized(lock) {
         ensureLoadedLocked()
         val result = OrderCsvImporter.parse(csv)
         val current = orders.value.associateByTo(linkedMapOf()) { it.id }
         var updatedCount = 0
         result.orders.forEach { incoming ->
+            // 用户主动导入或平台再次明确返回订单，允许恢复此前删除的记录。
+            deletedPlatformOrderIds.remove(incoming.id)
+            incoming.shipment?.trackingNo?.takeIf(String::isNotBlank)?.let {
+                deletedTrackingNumbers.remove(trackingIdentity(incoming.platform, it))
+            }
+            if (fromWebSync) {
+                if (incoming.id !in localOnlyOrderIds) {
+                    val account = syncAccountKey?.takeIf(String::isNotBlank)
+                    if (account != null || incoming.id !in platformOrderAccounts) {
+                        platformOrderAccounts[incoming.id] = account.orEmpty()
+                    }
+                }
+            } else {
+                localOnlyOrderIds += incoming.id
+                platformOrderAccounts.remove(incoming.id)
+            }
             val incomingTrackNo = incoming.shipment?.trackingNo?.trim().orEmpty()
             val tempTrackOrder = if (
                 !incoming.id.contains("-TRACK-") &&
@@ -232,7 +258,7 @@ class LocalOrderRepository internal constructor(
                 }
             }
         }
-        val updated = current.values.sortedByDescending(Order::createdAt)
+        val updated = current.values.map(::resolveOrderShipment).sortedByDescending(Order::createdAt)
         if (result.orders.isNotEmpty()) {
             orders.value = updated
             saveOrders(updated)
@@ -248,6 +274,16 @@ class LocalOrderRepository internal constructor(
 
     fun saveOrder(order: Order) = synchronized(lock) {
         ensureLoadedLocked()
+        val existing = orders.value.firstOrNull { it.id == order.id }
+        // 编辑已归属账号的平台订单时保留来源，确保后续仍能跟随平台删除。
+        if (existing?.platform != order.platform || platformOrderAccounts[order.id].isNullOrBlank()) {
+            localOnlyOrderIds += order.id
+            platformOrderAccounts.remove(order.id)
+        }
+        deletedPlatformOrderIds.remove(order.id)
+        order.shipment?.trackingNo?.takeIf(String::isNotBlank)?.let {
+            deletedTrackingNumbers.remove(trackingIdentity(order.platform, it))
+        }
         val updated = (orders.value.filterNot { it.id == order.id } + order)
             .sortedByDescending(Order::createdAt)
         orders.value = updated
@@ -262,7 +298,13 @@ class LocalOrderRepository internal constructor(
     ): Boolean = synchronized(lock) {
         ensureLoadedLocked()
         val existing = orders.value.firstOrNull { it.id == orderId } ?: return@synchronized false
+        val returningToShipping = existing.status == OrderStatus.PENDING_PICKUP && newStatus == OrderStatus.SHIPPING
         val note = eventDescription?.trim()?.takeIf(String::isNotEmpty)
+            ?: when {
+                newStatus == OrderStatus.DELIVERED -> "用户确认已取件，本人签收"
+                returningToShipping -> MANUAL_SHIPPING_STATUS_EVENT
+                else -> null
+            }
         val updatedEvents = if (note != null) {
             (existing.shipment?.events.orEmpty() + ShipmentEvent(
                 description = note,
@@ -280,7 +322,7 @@ class LocalOrderRepository internal constructor(
                 state = newStatus.label,
                 eta = existing.shipment?.eta,
                 events = updatedEvents,
-                pickupCode = if (newStatus == OrderStatus.DELIVERED) null else existing.shipment?.pickupCode,
+                pickupCode = if (newStatus == OrderStatus.DELIVERED || returningToShipping) null else existing.shipment?.pickupCode,
                 pickupStation = existing.shipment?.pickupStation,
             )
         } else {
@@ -306,10 +348,15 @@ class LocalOrderRepository internal constructor(
         ensureLoadedLocked()
         val existing = orders.value.firstOrNull { it.id == orderId } ?: return@synchronized false
         val mergedShipment = mergeShipment(existing.shipment, shipment) ?: shipment
-        val resolvedStatus = newStatus ?: existing.status
+        val resolvedStatus = ParcelMessageParser.resolveShipmentStatus(
+            newStatus ?: existing.status, mergedShipment.events, mergedShipment.pickupCode,
+        )
         val updatedOrder = existing.copy(
             status = resolvedStatus,
-            shipment = mergedShipment.copy(state = resolvedStatus.label),
+            shipment = mergedShipment.copy(
+                state = resolvedStatus.label,
+                pickupCode = if (resolvedStatus == OrderStatus.DELIVERED) null else mergedShipment.pickupCode,
+            ),
             isDemo = false,
         )
         val updated = (orders.value.filterNot { it.id == orderId } + updatedOrder)
@@ -453,22 +500,26 @@ class LocalOrderRepository internal constructor(
             captured.createdAt
         }
 
+        val shipmentStatus = ParcelMessageParser.resolveShipmentStatus(
+            resolvedStatus, mergedShipment?.events.orEmpty(), mergedShipment?.pickupCode,
+        )
         val resultOrder = Order(
             id = resolvedId,
             platform = captured.platform,
             title = resolvedTitle,
             items = mergedItems,
             totalAmountFen = resolvedAmountFen,
-            status = resolvedStatus,
+            status = shipmentStatus,
             createdAt = resolvedCreatedAt,
             shipment = mergedShipment?.copy(
-                state = resolvedStatus.label,
-                pickupCode = if (resolvedStatus == OrderStatus.DELIVERED) null else mergedShipment.pickupCode,
+                state = shipmentStatus.label,
+                pickupCode = if (shipmentStatus == OrderStatus.DELIVERED) null else mergedShipment.pickupCode,
             ),
             isDemo = false,
             shippingAddress = captured.shippingAddress ?: baseOrder?.shippingAddress,
         )
 
+        if (resultOrder.id in deletedPlatformOrderIds) return@synchronized resultOrder to false
         current[resultOrder.id] = resultOrder
         val updated = current.values.sortedByDescending(Order::createdAt)
         orders.value = updated
@@ -489,6 +540,12 @@ class LocalOrderRepository internal constructor(
             } ?: findMatchingToShipOrderForParcel(parcel)
         }
 
+        // 通知只有接收时间；人工确认已取件后，晚到的到站/运输通知不能成为新物流。
+        if (existing?.status == OrderStatus.DELIVERED &&
+            parcel.status in setOf(OrderStatus.SHIPPING, OrderStatus.PENDING_PICKUP) &&
+            existing.shipment?.events.orEmpty().any { it.description.trim() in MANUAL_PICKUP_CONFIRMATIONS }
+        ) return@synchronized existing
+
         val incomingEvent = ShipmentEvent(
             description = parcel.eventDescription,
             location = parcel.pickupStation,
@@ -498,11 +555,14 @@ class LocalOrderRepository internal constructor(
             val mergedEvents = (existing.shipment?.events.orEmpty() + incomingEvent)
                 .distinctBy { it.description }
                 .sortedByDescending(ShipmentEvent::occurredAt)
-            val resolvedStatus = if (existing.status == OrderStatus.DELIVERED && parcel.status != OrderStatus.AFTER_SALE) {
+            val baseStatus = if (existing.status == OrderStatus.DELIVERED && parcel.status != OrderStatus.AFTER_SALE) {
                 OrderStatus.DELIVERED
             } else {
                 parcel.status
             }
+            val resolvedStatus = ParcelMessageParser.resolveShipmentStatus(
+                baseStatus, mergedEvents, parcel.pickupCode ?: existing.shipment?.pickupCode,
+            )
             existing.copy(
                 status = resolvedStatus,
                 shipment = Shipment(
@@ -513,7 +573,7 @@ class LocalOrderRepository internal constructor(
                     state = resolvedStatus.label,
                     eta = existing.shipment?.eta,
                     events = mergedEvents,
-                    pickupCode = parcel.pickupCode ?: existing.shipment?.pickupCode,
+                    pickupCode = if (resolvedStatus == OrderStatus.DELIVERED) null else parcel.pickupCode ?: existing.shipment?.pickupCode,
                     pickupStation = parcel.pickupStation ?: existing.shipment?.pickupStation,
                 ),
                 isDemo = false,
@@ -524,26 +584,30 @@ class LocalOrderRepository internal constructor(
             } else {
                 "ORDER-${parcel.platform.name}-PICKUP-${parcel.dedupeKey}"
             }
+            val resolvedStatus = ParcelMessageParser.resolveShipmentStatus(parcel.status, listOf(incomingEvent), parcel.pickupCode)
             Order(
                 id = targetId,
                 platform = parcel.platform,
                 title = parcel.title,
                 items = listOf(OrderItem(parcel.title)),
                 totalAmountFen = 0L,
-                status = parcel.status,
+                status = resolvedStatus,
                 createdAt = now,
                 shipment = Shipment(
                     company = parcel.carrier,
                     trackingNo = parcel.trackingNo,
-                    state = parcel.status.label,
+                    state = resolvedStatus.label,
                     events = listOf(incomingEvent),
-                    pickupCode = parcel.pickupCode,
+                    pickupCode = if (resolvedStatus == OrderStatus.DELIVERED) null else parcel.pickupCode,
                     pickupStation = parcel.pickupStation,
                 ),
                 isDemo = false,
             )
         }
 
+        if (resultOrder.id in deletedPlatformOrderIds ||
+            (parcel.trackingNo.isNotBlank() && trackingIdentity(parcel.platform, parcel.trackingNo) in deletedTrackingNumbers)
+        ) return@synchronized resultOrder
         val updated = (orders.value.filterNot { it.id == resultOrder.id } + resultOrder)
             .sortedByDescending(Order::createdAt)
         orders.value = updated
@@ -556,6 +620,8 @@ class LocalOrderRepository internal constructor(
         val updated = orders.value.filterNot { it.id == orderId }
         val removed = updated.size != orders.value.size
         if (removed) {
+            platformOrderAccounts.remove(orderId)
+            localOnlyOrderIds.remove(orderId)
             orders.value = updated
             saveOrders(updated)
         }
@@ -586,6 +652,61 @@ class LocalOrderRepository internal constructor(
     fun findOrderById(orderId: String): Order? = synchronized(lock) {
         ensureLoadedLocked()
         orders.value.firstOrNull { it.id == orderId }
+    }
+
+    fun snapshotOrders(): List<Order> = synchronized(lock) {
+        ensureLoadedLocked()
+        orders.value.toList()
+    }
+
+    /** 部分扫描只重新认领确实看见的历史记录，不依据缺失项删除。 */
+    fun reconcilePlatformSnapshot(
+        platform: ShoppingPlatform,
+        presentOrderNumbers: Set<String>,
+        evidence: PlatformSnapshotEvidence,
+    ): Int = synchronized(lock) {
+        ensureLoadedLocked()
+        if (!evidence.authenticated || evidence.accountKey.isBlank() || !evidence.allOrdersScope) {
+            return@synchronized 0
+        }
+        var metadataChanged = false
+        orders.value.forEach { order ->
+            if (order.platform == platform && order.id !in localOnlyOrderIds &&
+                order.displayOrderNumber() in presentOrderNumbers &&
+                order.id.startsWith("ORDER-${platform.name}-") &&
+                !order.displayOrderNumber().startsWith("AUTO-") &&
+                !order.displayOrderNumber().startsWith("TRACK-") &&
+                !order.displayOrderNumber().startsWith("PICKUP-")
+            ) {
+                if (platformOrderAccounts[order.id] != evidence.accountKey) {
+                    platformOrderAccounts[order.id] = evidence.accountKey
+                    metadataChanged = true
+                }
+            }
+        }
+        val updated = if (evidence.permitsReconciliation) {
+            orders.value.filterNot { order ->
+                order.platform == platform && order.id !in localOnlyOrderIds &&
+                    platformOrderAccounts[order.id] == evidence.accountKey &&
+                    order.displayOrderNumber() !in presentOrderNumbers
+            }
+        } else {
+            orders.value
+        }
+        val removed = orders.value.size - updated.size
+        if (removed > 0) {
+            val remainingIds = updated.mapTo(hashSetOf(), Order::id)
+            orders.value.filter { it.id !in remainingIds }.forEach { order ->
+                deletedPlatformOrderIds += order.id
+                order.shipment?.trackingNo?.takeIf(String::isNotBlank)?.let {
+                    deletedTrackingNumbers += trackingIdentity(order.platform, it)
+                }
+            }
+            platformOrderAccounts.keys.retainAll(remainingIds)
+            orders.value = updated
+        }
+        if (metadataChanged || removed > 0) saveOrders(updated)
+        removed
     }
 
     fun getOrderMissingInfo(order: Order): OrderMissingInfo {
@@ -626,7 +747,7 @@ class LocalOrderRepository internal constructor(
             .filter { it.platform == platform && !it.isDemo && it.status != OrderStatus.CANCELED }
             .filter { cutoff == null || !it.createdAt.isBefore(cutoff) }
             .map { order -> order to getOrderMissingInfo(order) }
-            .filter { (_, missing) -> missing.hasAnyMissing }
+            .filter { (order, missing) -> missing.hasAnyMissing || needsAutomaticLogisticsRefresh(order) }
             .sortedWith(
                 compareBy<Pair<Order, OrderMissingInfo>>(
                     { (order, missing) ->
@@ -661,8 +782,7 @@ class LocalOrderRepository internal constructor(
             }
             .map { order -> order to getOrderMissingInfo(order) }
             .filter { (order, missing) ->
-                missing.hasAnyMissing || (order.status != OrderStatus.TO_PAY &&
-                    order.status != OrderStatus.TO_SHIP && order.status != OrderStatus.CANCELED)
+                missing.hasAnyMissing || needsAutomaticLogisticsRefresh(order)
             }
             .sortedWith(
                 compareBy<Pair<Order, OrderMissingInfo>>(
@@ -678,6 +798,12 @@ class LocalOrderRepository internal constructor(
             .map { (order, _) -> order }
             .toList()
     }
+
+    private fun needsAutomaticLogisticsRefresh(order: Order): Boolean =
+        !order.status.isTerminal && order.status != OrderStatus.TO_PAY && order.status != OrderStatus.TO_SHIP
+
+    private fun trackingIdentity(platform: ShoppingPlatform, trackingNo: String): String =
+        "${platform.name}:${trackingNo.trim().uppercase(java.util.Locale.ROOT)}"
 
     /** 合并详情页补抓到的缺失字段（仅补齐空缺，不覆盖已有有效数据；支持本地截屏图升级为网页图） */
     fun applyDetailPatches(platform: ShoppingPlatform, patches: List<OrderDetailPatch>): Int = synchronized(lock) {
@@ -741,7 +867,7 @@ class LocalOrderRepository internal constructor(
             val extractedPickup = if (effectivePatchEvents.isNotEmpty()) {
                 ParcelMessageParser.extractPickupInfo(
                     effectivePatchEvents,
-                    isDelivered = existing.status == OrderStatus.DELIVERED,
+                    isDelivered = ParcelMessageParser.resolveShipmentStatus(existing.status, effectivePatchEvents) == OrderStatus.DELIVERED,
                 )
             } else {
                 null
@@ -760,14 +886,14 @@ class LocalOrderRepository internal constructor(
                     trackingNo = patchTracking.orEmpty(),
                     state = existing.status.label,
                     events = effectivePatchEvents.sortedByDescending(ShipmentEvent::occurredAt),
-                    pickupCode = if (existing.status == OrderStatus.DELIVERED) null else patchPickupCode,
+                    pickupCode = patchPickupCode,
                     pickupStation = patchPickupStation,
                 )
                 currentShipment != null -> {
                     val resolvedCarrier = currentShipment.displayCarrier ?: patchCarrier ?: currentShipment.company
                     val resolvedTracking = currentShipment.trackingNo.ifBlank { patchTracking.orEmpty() }
                     val resolvedPickupCode = when {
-                        existing.status == OrderStatus.DELIVERED -> currentShipment.pickupCode
+                        ParcelMessageParser.resolveShipmentStatus(existing.status, effectivePatchEvents, patchPickupCode) == OrderStatus.DELIVERED -> null
                         !currentShipment.pickupCode.isNullOrBlank() -> currentShipment.pickupCode
                         else -> patchPickupCode
                     }
@@ -836,14 +962,22 @@ class LocalOrderRepository internal constructor(
                 existing.items
             }
 
+            val resolvedStatus = ParcelMessageParser.resolveShipmentStatus(
+                existing.status, newShipment?.events.orEmpty(), newShipment?.pickupCode,
+            )
+            val resolvedShipment = newShipment?.copy(
+                state = resolvedStatus.label,
+                pickupCode = if (resolvedStatus == OrderStatus.DELIVERED) null else newShipment.pickupCode,
+            )
             if (newTitle != existing.title || newAddress != existing.shippingAddress ||
-                newShipment != existing.shipment || newItems != existing.items
+                resolvedShipment != existing.shipment || newItems != existing.items || resolvedStatus != existing.status
             ) {
                 changedCount++
                 existing.copy(
                     title = newTitle,
                     shippingAddress = newAddress,
-                    shipment = newShipment,
+                    shipment = resolvedShipment,
+                    status = resolvedStatus,
                     items = newItems,
                 )
             } else {
@@ -937,7 +1071,24 @@ class LocalOrderRepository internal constructor(
     /** 仅清理有明确商品推荐特征的事件，保留城市轨迹、客服说明和人工摘要。 */
     private fun cleanRecommendationEvents(order: Order): Order {
         val shipment = cleanRecommendationEvents(order.shipment)
-        return if (shipment == order.shipment) order else order.copy(shipment = shipment)
+        return resolveOrderShipment(if (shipment == order.shipment) order else order.copy(shipment = shipment))
+    }
+
+    private fun resolveOrderShipment(order: Order): Order {
+        val shipment = order.shipment ?: return order
+        val manualShippingOverride = order.status == OrderStatus.SHIPPING &&
+            shipment.events.maxByOrNull(ShipmentEvent::occurredAt)?.description?.trim() == MANUAL_SHIPPING_STATUS_EVENT
+        val status = ParcelMessageParser.resolveShipmentStatus(
+            order.status, shipment.events, shipment.pickupCode.takeUnless { manualShippingOverride },
+        )
+        val pickup = ParcelMessageParser.extractPickupInfo(shipment.events, isDelivered = status == OrderStatus.DELIVERED)
+        val updatedShipment = shipment.copy(
+            state = status.label,
+            // 人工改回运输中后，旧到站轨迹中的取件码不能在重载时重新补回。
+            pickupCode = if (status == OrderStatus.DELIVERED || manualShippingOverride) null else shipment.pickupCode ?: pickup.pickupCode,
+            pickupStation = selectMoreSpecificStation(shipment.pickupStation, pickup.pickupStation),
+        )
+        return if (status == order.status && updatedShipment == shipment) order else order.copy(status = status, shipment = updatedShipment)
     }
 
     private fun cleanRecommendationEvents(shipment: Shipment?): Shipment? {
@@ -1005,6 +1156,8 @@ class LocalOrderRepository internal constructor(
                 put("createdAt", order.createdAt.toString())
                 put("isDemo", order.isDemo)
                 put("shippingAddress", order.shippingAddress ?: JSONObject.NULL)
+                if (order.id in platformOrderAccounts) put("platformSyncAccount", platformOrderAccounts[order.id])
+                if (order.id in localOnlyOrderIds) put("localOnly", true)
                 put("items", JSONArray().apply {
                     order.items.forEach { item ->
                         put(JSONObject().apply {
@@ -1036,6 +1189,12 @@ class LocalOrderRepository internal constructor(
                 }
             })
         }
+        if (deletedPlatformOrderIds.isNotEmpty() || deletedTrackingNumbers.isNotEmpty()) {
+            put(JSONObject().put("_syncMetadata", JSONObject().apply {
+                put("deletedOrderIds", JSONArray(deletedPlatformOrderIds.toList()))
+                put("deletedTrackingNumbers", JSONArray(deletedTrackingNumbers.toList()))
+            }))
+        }
     }.toString()
 
     private fun decodeOrders(raw: String): List<Order> = runCatching {
@@ -1044,6 +1203,18 @@ class LocalOrderRepository internal constructor(
             // 单笔容错解析，避免个别损坏记录导致整库订单加载失败
             runCatching {
                 val json = array.getJSONObject(index)
+                json.optJSONObject("_syncMetadata")?.let { metadata ->
+                    val ids = metadata.optJSONArray("deletedOrderIds") ?: JSONArray()
+                    (0 until ids.length()).mapTo(deletedPlatformOrderIds) { ids.getString(it) }
+                    val tracking = metadata.optJSONArray("deletedTrackingNumbers") ?: JSONArray()
+                    (0 until tracking.length()).mapTo(deletedTrackingNumbers) { tracking.getString(it) }
+                    return@runCatching null
+                }
+                val storedId = json.getString("id")
+                if (json.has("platformSyncAccount")) {
+                    platformOrderAccounts[storedId] = json.optString("platformSyncAccount")
+                }
+                if (json.optBoolean("localOnly")) localOnlyOrderIds += storedId
                 val itemsJson = json.optJSONArray("items") ?: JSONArray()
                 val items = (0 until itemsJson.length()).mapNotNull { itemIndex ->
                     runCatching {
@@ -1099,6 +1270,10 @@ class LocalOrderRepository internal constructor(
         private const val PREFERENCES_NAME = "shopping_hub"
         private const val KEY_ORDERS = "orders_v1"
         private const val STORAGE_FILE_NAME = "orders_v1.json"
+        private const val MANUAL_SHIPPING_STATUS_EVENT = "状态更新为运输中"
+        private val MANUAL_PICKUP_CONFIRMATIONS = setOf(
+            "已取件签收", "用户确认已取件，本人签收", "状态更新为${OrderStatus.DELIVERED.label}",
+        )
         private val GENERIC_STATION_BRANDS = setOf(
             "菜鸟驿站", "丰巢快递柜", "丰巢柜", "丰巢", "兔喜生活", "兔喜超市", "兔喜",
             "妈妈驿站", "熊猫快收", "快宝驿站", "京东自提柜", "京东帮", "快递驿站", "快递柜", "自提点",

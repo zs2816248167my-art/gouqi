@@ -6,7 +6,7 @@
   - `Models.kt` 定义平台、订单、订单状态、排序选项、承运信息（含 `pickupCode` / `pickupStation` / `displayCarrier`）、物流节点及金额解析辅助方法 `parseYuanToFenOrNull`。
   - `OrderAnalytics.kt` 提供纯 Kotlin 搜索过滤（涵盖取件码/驿站/单号/规格）、多维排序、Dashboard 驾驶舱核心指标（近 7/30 天支出、笔均单价、履约率、待取件列表、全量及真实平台消费占比）。
 - `data/importer/OrderCsvImporter`：负责 CSV 解析、中文列名映射（含 `variant`/`quantity`/`pickupCode`/`pickupStation`）、重复订单合并、物流时间线拼接，以及标准 UTF-8 CSV 导出。
-- `data/repository/LocalOrderRepository`：在应用私有目录 `filesDir/orders_v1.json` 中原子持久化订单（首次自动从旧版 `SharedPreferences` 迁移，单笔容错解码），支持 CSV 导入合并、单笔保存、快捷状态更新、快递轨迹刷新 (`updateOrderShipment`) 及通知/短信包裹合并 (`upsertCapturedParcel`)。
+- `data/repository/LocalOrderRepository`：在应用私有目录 `filesDir/orders_v1.json` 中原子持久化订单（首次自动从旧版 `SharedPreferences` 迁移，单笔容错解码），支持 CSV 导入合并、单笔保存、快捷状态更新、快递轨迹刷新 (`updateOrderShipment`) 及通知/短信包裹合并 (`upsertCapturedParcel`)。同文件保存网页来源、账号归属和已删除订单墓碑，防止旧通知将平台删除订单重新插入；`snapshotOrders()` 可等待初始加载完成后返回真实仓储快照。
 - `data/integration`：
   - `PlatformOrderPageScript.kt` / `PddOrderPageScript.kt`：为京东、淘宝、天猫、拼多多、抖音提供结构化 DOM/JS 状态提取脚本与通用兜底。
   - `WebSyncPayloadDecoder.kt`：统一解析前后台 WebView 注入脚本返回的 JSON 载荷、结构化订单及拼多多块列表。
@@ -21,6 +21,7 @@
   - `ParcelMessageParser.kt`：纯 Kotlin 解析抖音商城/淘宝/京东/拼多多/菜鸟/丰巢/短信通知中的运单号、取件码、驿站与商品摘要，并过滤普通登录验证码。
   - `OrderNotificationListenerService.kt`：系统 `NotificationListenerService` 实现，本地后台捕获快递与电商通知并合并到本地仓库。
   - `ExpressTrackingClient.kt` & `ExpressTrackingConfigStore.kt`：支持快递100与快递鸟 MD5/Base64 签名请求及物流时间线解析。
+  - `TrackingRefreshCoordinator.kt`：筛选并优先刷新待签收订单，通过协程信号量将自动和手动物流刷新的 API 请求限制为最多 3 并发，并共享相同配置、承运商和运单的进行中查询。设置页的接口配置测试使用独立调用。`ParcelMessageParser.resolveShipmentStatus()` 统一区分驿站代收和本人签收，供网页、通知、CSV 与 API 合并使用。
 - `ui/`：
   - `ShoppingHubViewModel.kt`：通过 `Dispatchers.Default` 后台流预计算 Dashboard 指标与各页面过滤排序列表，减轻主线程重组负担。
   - `MainActivity.kt`：响应式 Dashboard 导航外壳（宽屏 `NavigationRail` 侧栏 + 窄屏 `NavigationBar` 底栏，支持实时角标提示与 Edge-to-Edge）。
@@ -31,6 +32,8 @@
 
 `PlatformWebActivity` 负责一次性登录授权（开启 `PlatformOrderPageScript.NETWORK_HOOK_SCRIPT` 与 `PlatformWebConfig` 跨端跳转拦截）。当检测到任意平台已登录（即便登录后跳转到首页或个人中心，也会自动导航到订单页或通过认证 Cookie 确认），立即保存连接态、写入当前可见订单并关闭网页，将后续同步交由后台执行。
 
-后台同步由进程级 `BackgroundOrderSyncManager`（驱动共享无头 `PlatformAutoSyncWebView`）、`OrderAutoSyncService`（`dataSync` 前台服务与定时轮询）和 `OrderSyncJobService`（`JobScheduler` 系统兜底任务）共同完成：支持首次全量与后续增量实时刷新、批量边扫边写入共享单例 `LocalOrderRepository`、多周期连续校验防误判过期，以及与 `OrderNotificationListenerService` 联动在收到电商/快递通知后立即触发增量同步。
+同步由进程级 `BackgroundOrderSyncManager` 驱动无头 `PlatformAutoSyncWebView`；当前以进入应用、返回前台及手动操作作为网页扫描入口，周期循环保持关闭，通知监听只合并本地捕获的信息。有效前台恢复事件以 10 秒防抖触发完整列表扫描，同时 `ShoppingHubViewModel` 从仓储快照并行刷新活跃运单，不等待列表扫描完成。接口结果逐笔落盘，失败后仍可从平台网页补全；单笔网页详情使用独立工作池，每平台最多 2 笔，淘宝和天猫共享 2 个名额。列表 worker 原有的详情补全不计入该池，因此该数字不代表所有 WebView 的总并发上限。
+
+完整扫描累计全部存在的订单号，包含被状态过滤或暂不能完整解析的订单。传统整页翻页继续使用同轮扫描状态；列表导入与删除对账按同一队列执行。只有 `PlatformSnapshotEvidence` 同时满足已认证、稳定账号、全部订单范围、明确末页、无截断、无解析或处理失败时，才对该账号网页来源订单执行删除。账号标识从稳定用户 Cookie 派生 SHA-256 摘要，不保存原始账号 Cookie 到订单文件。旧版未记录来源的历史订单不会仅因本轮缺失被删除，需在平台再次出现后重新建立归属。
 
 `data/integration/PlatformIntegration.kt` 保留官方 API 能力目录（可在控制中心查看）和 `PlatformConnector` 插件边界，供未来接入自有 OAuth 服务端时扩展。

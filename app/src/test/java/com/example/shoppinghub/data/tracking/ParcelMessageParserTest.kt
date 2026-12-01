@@ -36,7 +36,55 @@ class ParcelMessageParserTest {
         assertEquals("菜鸟驿站", parcel.pickupStation)
         assertEquals("顺丰速运", parcel.carrier)
         assertEquals("SF123456789012", parcel.trackingNo)
-        assertEquals(OrderStatus.SHIPPING, parcel.status)
+        assertEquals("待签收", parcel.status.label)
+    }
+
+    @Test
+    fun recognizesStationArrivalWithoutPickupCodeAndKeepsSortingCenterInTransit() {
+        val pending = ParcelMessageParser.parse(
+            text = "您的淘宝包裹已到达杭州市文三路100号菜鸟驿站，运单号 ZT123456789012，请及时领取。",
+        )!!
+        assertEquals("待签收", pending.status.label)
+        assertNull(pending.pickupCode)
+        assertEquals("杭州市文三路100号菜鸟驿站", pending.pickupStation)
+
+        val inTransit = ParcelMessageParser.parse(
+            text = "中通快递单号 ZT123456789012，包裹已到达杭州分拣中心并入库。",
+        )!!
+        assertEquals(OrderStatus.SHIPPING, inTransit.status)
+    }
+
+    @Test
+    fun latestPersonalPickupClearsHistoricalCodeEvenWhenDeliveryFlagIsMissing() {
+        val now = java.time.Instant.parse("2026-12-01T04:00:00Z")
+        val events = listOf(
+            com.example.shoppinghub.data.model.ShipmentEvent(
+                description = "包裹已存入阳光花园丰巢智能柜，取件码667788",
+                occurredAt = now.minusSeconds(3600),
+            ),
+            com.example.shoppinghub.data.model.ShipmentEvent(
+                description = "收件人已取件，取件成功",
+                occurredAt = now,
+            ),
+        )
+        assertNull(ParcelMessageParser.extractPickupInfo(events).pickupCode)
+    }
+
+    @Test
+    fun resolvesLatestShipmentStatusWithoutTreatingCourierCollectionAsDelivery() {
+        val now = java.time.Instant.parse("2026-12-01T04:00:00Z")
+        fun event(text: String, secondsBefore: Long = 0) = com.example.shoppinghub.data.model.ShipmentEvent(
+            description = text,
+            occurredAt = now.minusSeconds(secondsBefore),
+        )
+        for (text in listOf("快递员已取件，运往分拣中心", "上门取件成功，包裹开始运输")) {
+            assertEquals(OrderStatus.SHIPPING, ParcelMessageParser.resolveShipmentStatus(OrderStatus.SHIPPING, listOf(event(text))))
+        }
+        val history = listOf(event("已签收，签收人：本人"), event("快件已存入阳光花园丰巢柜，取件码667788", 3600))
+        assertEquals(OrderStatus.DELIVERED, ParcelMessageParser.resolveShipmentStatus(OrderStatus.SHIPPING, history, "667788"))
+        assertEquals(OrderStatus.DELIVERED, ParcelMessageParser.resolveShipmentStatus(OrderStatus.DELIVERED, emptyList(), "667788"))
+        assertEquals(OrderStatus.PENDING_PICKUP, ParcelMessageParser.resolveShipmentStatus(OrderStatus.DELIVERED, listOf(event("快件已到达阳光花园菜鸟驿站"))))
+        assertEquals(OrderStatus.REFUNDED, ParcelMessageParser.resolveShipmentStatus(OrderStatus.REFUNDED, history, "667788"))
     }
 
     @Test
@@ -86,6 +134,7 @@ class ParcelMessageParserTest {
 
         val lockerStation = ParcelMessageParser.extractPickupStation("包裹已存入阳光花园3栋丰巢智能柜，取件码884920")
         assertEquals("阳光花园3栋丰巢智能柜", lockerStation)
+        assertEquals("文三路100号一楼便利店", ParcelMessageParser.extractPickupStation("取件地址：文三路100号一楼便利店，取件码884920"))
     }
 
     @Test

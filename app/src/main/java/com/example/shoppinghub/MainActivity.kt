@@ -2,9 +2,11 @@ package com.example.shoppinghub
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -63,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -85,6 +88,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -94,6 +98,8 @@ import com.example.shoppinghub.data.importer.OrderCsvImporter
 import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.tracking.ExpressPhoneLookup
+import com.example.shoppinghub.data.update.AppUpdate
+import com.example.shoppinghub.data.update.GithubReleaseUpdater
 import com.example.shoppinghub.ui.ShoppingHubViewModel
 import com.example.shoppinghub.ui.components.DynamicStatusPill
 import com.example.shoppinghub.ui.components.FloatingGlassBottomBar
@@ -118,6 +124,7 @@ import com.example.shoppinghub.ui.theme.appleGlassBorder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.nio.charset.StandardCharsets
 
 class MainActivity : ComponentActivity() {
@@ -127,6 +134,28 @@ class MainActivity : ComponentActivity() {
         setContent { ShoppingHubApp() }
     }
 }
+
+private data class UpdateUiState(
+    val status: String = "尚未检查",
+    val isChecking: Boolean = false,
+    val update: AppUpdate? = null,
+    val isDownloading: Boolean = false,
+    val progressPercent: Int? = null,
+    val downloadedApkPath: String? = null,
+)
+
+private const val UPDATE_PREFERENCES = "app_updates"
+private const val UPDATE_CHECKED_AT_KEY = "last_checked_at"
+private const val UPDATE_STATUS_KEY = "last_status"
+private const val UPDATE_VERSION_KEY = "version_name"
+private const val UPDATE_TAG_KEY = "tag_name"
+private const val UPDATE_URL_KEY = "apk_url"
+private const val UPDATE_NOTES_KEY = "release_notes"
+private const val AUTO_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
+
+@Suppress("DEPRECATION")
+private fun installedVersionName(context: Context): String =
+    context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
 
 @Composable
 private fun ShoppingHubApp(
@@ -138,6 +167,39 @@ private fun ShoppingHubApp(
     val scope = rememberCoroutineScope()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val updatePreferences = remember(context) {
+        context.getSharedPreferences(UPDATE_PREFERENCES, Context.MODE_PRIVATE)
+    }
+    val appVersionName = remember(context) { installedVersionName(context) }
+    val releaseUpdater = remember(context) { GithubReleaseUpdater(context.applicationContext) }
+    val savedUpdate = remember(updatePreferences) {
+        updatePreferences.getString(UPDATE_VERSION_KEY, null)?.let { version ->
+            val tag = updatePreferences.getString(UPDATE_TAG_KEY, null)
+            val url = updatePreferences.getString(UPDATE_URL_KEY, null)
+            if (tag != null && url != null) {
+                AppUpdate(
+                    versionName = version,
+                    tagName = tag,
+                    apkUrl = url,
+                    releaseNotes = updatePreferences.getString(UPDATE_NOTES_KEY, "").orEmpty(),
+                )
+            } else null
+        }
+    }
+    var updateUiState by remember {
+        mutableStateOf(
+            UpdateUiState(
+                status = updatePreferences.getString(UPDATE_STATUS_KEY, "尚未检查").orEmpty(),
+                update = savedUpdate,
+                downloadedApkPath = savedUpdate?.let { update ->
+                    File(
+                        context.cacheDir,
+                        "${GithubReleaseUpdater.UPDATE_DIRECTORY}/gouqi-${update.tagName}-android.apk",
+                    ).takeIf(File::isFile)?.absolutePath
+                },
+            ),
+        )
+    }
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
     val useRail = screenWidthDp >= 640
 
@@ -281,14 +343,127 @@ private fun ShoppingHubApp(
         }
     }
 
+    fun checkForUpdates(force: Boolean) {
+        val now = System.currentTimeMillis()
+        val lastCheckedAt = updatePreferences.getLong(UPDATE_CHECKED_AT_KEY, 0L)
+        if (!force && now - lastCheckedAt < AUTO_UPDATE_CHECK_INTERVAL_MS) return
+        if (updateUiState.isChecking || updateUiState.isDownloading) return
+
+        updateUiState = updateUiState.copy(isChecking = true, status = "正在检查 GitHub 最新版本…")
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { releaseUpdater.checkLatest(appVersionName) }
+            }.onSuccess { update ->
+                val status = if (update == null) "当前已是最新版本" else "已发现新版本 v${update.versionName}，可下载更新"
+                updatePreferences.edit()
+                    .putLong(UPDATE_CHECKED_AT_KEY, System.currentTimeMillis())
+                    .putString(UPDATE_STATUS_KEY, status)
+                    .putString(UPDATE_VERSION_KEY, update?.versionName)
+                    .putString(UPDATE_TAG_KEY, update?.tagName)
+                    .putString(UPDATE_URL_KEY, update?.apkUrl)
+                    .putString(UPDATE_NOTES_KEY, update?.releaseNotes?.take(4_000))
+                    .apply()
+                val newlyAvailable = update != null && updateUiState.update?.tagName != update.tagName
+                updateUiState = updateUiState.copy(
+                    status = status,
+                    isChecking = false,
+                    update = update,
+                    downloadedApkPath = updateUiState.downloadedApkPath
+                        ?.takeIf { update?.tagName == updateUiState.update?.tagName },
+                )
+                if (newlyAvailable) {
+                    snackbarHostState.showSnackbar("发现新版本 v${update?.versionName}，可在设置中下载")
+                }
+            }.onFailure { error ->
+                updateUiState = updateUiState.copy(
+                    status = "检查失败：${error.message ?: "网络连接异常"}",
+                    isChecking = false,
+                )
+            }
+        }
+    }
+
+    fun downloadUpdate() {
+        val update = updateUiState.update ?: return
+        if (updateUiState.isDownloading) return
+        updateUiState = updateUiState.copy(
+            isDownloading = true,
+            progressPercent = -1,
+            status = "正在下载 v${update.versionName}…",
+        )
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    releaseUpdater.download(update) { progress ->
+                        (context as? Activity)?.runOnUiThread {
+                            updateUiState = updateUiState.copy(progressPercent = progress)
+                        }
+                    }
+                }
+            }.onSuccess { apkFile ->
+                updateUiState = updateUiState.copy(
+                    isDownloading = false,
+                    progressPercent = 100,
+                    downloadedApkPath = apkFile.absolutePath,
+                    status = "v${update.versionName} 已下载，安装前需确认系统提示",
+                )
+                snackbarHostState.showSnackbar("更新包已下载，可在设置中安装")
+            }.onFailure { error ->
+                updateUiState = updateUiState.copy(
+                    isDownloading = false,
+                    progressPercent = null,
+                    status = "下载失败：${error.message ?: "请检查网络后重试"}",
+                )
+            }
+        }
+    }
+
+    fun installDownloadedUpdate() {
+        val apkFile = updateUiState.downloadedApkPath?.let(::File)?.takeIf(File::isFile)
+        if (apkFile == null) {
+            updateUiState = updateUiState.copy(downloadedApkPath = null, status = "安装包已清理，请重新下载")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")),
+                )
+            }.onFailure {
+                scope.launch { snackbarHostState.showSnackbar("请在系统设置中允许购齐安装未知应用") }
+            }
+            return
+        }
+        runCatching {
+            val apkUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile,
+            )
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                },
+            )
+        }.onFailure { error ->
+            scope.launch { snackbarHostState.showSnackbar("无法打开系统安装器：${error.message ?: "未知错误"}") }
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.onAppResumed()
+                checkForUpdates(force = false)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(Unit) {
+        checkForUpdates(force = false)
     }
 
     val captureFromClipboardAction = {
@@ -528,6 +703,14 @@ private fun ShoppingHubApp(
                                 latestSampleTrackingNo = uiState.orders.firstNotNullOfOrNull {
                                     it.shipment?.trackingNo?.takeIf(String::isNotBlank)
                                 }.orEmpty(),
+                                appVersionName = appVersionName,
+                                updateStatus = updateUiState.status,
+                                isCheckingForUpdates = updateUiState.isChecking,
+                                availableUpdateVersion = updateUiState.update?.versionName,
+                                updateReleaseNotes = updateUiState.update?.releaseNotes.orEmpty(),
+                                isDownloadingUpdate = updateUiState.isDownloading,
+                                downloadProgressPercent = updateUiState.progressPercent,
+                                isUpdateDownloaded = updateUiState.downloadedApkPath != null,
                                 bottomOverlayPadding = bottomOverlayPadding,
                                 onImport = { importPicker.launch(CSV_MIME_TYPES) },
                                 onImportScreenshot = { showScreenshotImportDialog = true },
@@ -585,6 +768,9 @@ private fun ShoppingHubApp(
                                     viewModel.testTrackingConfig(config, trackingNo, carrierName, cb)
                                 },
                                 onOpenPhoneLookup = { showPhoneLookupDialog = true },
+                                onCheckForUpdates = { checkForUpdates(force = true) },
+                                onDownloadUpdate = ::downloadUpdate,
+                                onInstallUpdate = ::installDownloadedUpdate,
                             )
                         }
                     }
@@ -749,7 +935,7 @@ private fun ShoppingHubApp(
 
         if (showPhoneLookupDialog) {
             val activeShipmentCount = remember(uiState.orders) {
-                uiState.orders.count { it.status != OrderStatus.DELIVERED && !it.shipment?.trackingNo.isNullOrBlank() }
+                uiState.orders.count { !it.status.isTerminal && !it.shipment?.trackingNo.isNullOrBlank() }
             }
             PhoneExpressLookupDialog(
                 initialPhone = uiState.trackingConfig.userPhone,

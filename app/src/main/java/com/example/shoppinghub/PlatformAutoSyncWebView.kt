@@ -18,6 +18,7 @@ import com.example.shoppinghub.data.integration.PlatformSessionStore
 import com.example.shoppinghub.data.integration.PlatformWebConfig
 import com.example.shoppinghub.data.integration.StructuredWebOrder
 import com.example.shoppinghub.data.integration.SyncMode
+import com.example.shoppinghub.data.integration.PlatformSnapshotEvidence
 import com.example.shoppinghub.data.integration.SyncPolicy
 import com.example.shoppinghub.data.integration.WebOrderPageParser
 import com.example.shoppinghub.data.integration.WebOrderScanAccumulator
@@ -48,6 +49,7 @@ class PlatformAutoSyncWebView(
     private val onAuthExpired: (ShoppingPlatform) -> Unit = {},
     private val onSyncFinished: (ShoppingPlatform, Boolean) -> Unit = { _, _ -> },
     private val onIdle: (ShoppingPlatform) -> Unit = {},
+    private val accountKeyProvider: () -> String? = { PlatformSessionStore.currentAccountKey(platform) },
 ) : WebView(context.applicationContext) {
 
     private data class BatchEvaluation(
@@ -128,6 +130,16 @@ class PlatformAutoSyncWebView(
     private val detailFailedOrderIds = linkedSetOf<String>()
     private val refreshedLogisticsOrderIds = linkedSetOf<String>()
     private var unimportableOrderCount = 0
+    private val presentOrderNumbers = linkedSetOf<String>()
+    private var scanAccountKey: String? = null
+    private var scanAllOrdersScope = true
+    private var scanReachedEnd = false
+    private var scanTruncated = false
+    private var scanAccountChanged = false
+    private var scanParseFailed = false
+    private var reconciledOrderCount = 0
+    private var snapshotReconciled = false
+    private var scanProcessingFailed = false
 
     init {
         val desktopMode = PlatformSessionStore.isDesktopUaPreferred(this.context, platform)
@@ -153,6 +165,13 @@ class PlatformAutoSyncWebView(
                     return
                 }
                 if (detailEnrichActive) return
+                if (scanCycleActive) {
+                    // 列表翻页导航保留本轮累计的订单和覆盖证据，不能重新从空集合开始。
+                    evaluationPending = false
+                    handler.removeCallbacks(scanRunnable)
+                    view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null)
+                    return
+                }
                 generation++
                 scanCycleActive = false
                 evaluationPending = false
@@ -173,6 +192,8 @@ class PlatformAutoSyncWebView(
                 if (detailEnrichActive) return
                 if (!scanCycleActive) {
                     beginScanCycle()
+                } else {
+                    scheduleScan(INITIAL_SCAN_DELAY_MS)
                 }
             }
 
@@ -463,6 +484,16 @@ class PlatformAutoSyncWebView(
         detailFailedOrderIds.clear()
         refreshedLogisticsOrderIds.clear()
         unimportableOrderCount = 0
+        presentOrderNumbers.clear()
+        scanAccountKey = accountKeyProvider()
+        scanAllOrdersScope = true
+        scanReachedEnd = false
+        scanTruncated = false
+        scanAccountChanged = false
+        scanParseFailed = false
+        reconciledOrderCount = 0
+        snapshotReconciled = false
+        scanProcessingFailed = false
         emptyPageChecks = 0
         progressWaitTicks = 0
         genericScanTicks = 0
@@ -583,6 +614,9 @@ class PlatformAutoSyncWebView(
 
         consecutiveAuthFailures = 0
         PlatformSessionStore.setNeedsRelogin(context, platform, false)
+        observeSnapshotCoverage(payload)
+        presentOrderNumbers += batchOrderIds
+        presentOrderNumbers += blocks.mapNotNull(PddOrderBlockMerger::orderId)
 
         if (blocks.isEmpty() && totalOrderCount == 0 && !payload.optBoolean("emptyOrders") &&
             !payload.optBoolean("paginationFailed")
@@ -661,9 +695,8 @@ class PlatformAutoSyncWebView(
         unimportableOrderCount += batchOrderIds.count { it !in representedIds }
 
         eval.filteredCsv?.let { csv ->
-            parserExecutor.execute {
-                if (scanGeneration != generation || !isSyncing) return@execute
-                val imported = repository.importCsv(csv, fromWebSync = true)
+            executeDetailParserTask(scanGeneration) {
+                val imported = repository.importCsv(csv, fromWebSync = true, syncAccountKey = scanAccountKey)
                 imported.orders.forEach { liveImportedOrderIds.add(it.id) }
             }
         }
@@ -680,6 +713,11 @@ class PlatformAutoSyncWebView(
             scanProgress.isComplete ||
             reachedOrderCap ||
             reachedIncrementalCap
+        if (shouldStopNow) {
+            scanTruncated = scanTruncated || eval.reachedTimeCutoff || eval.reachedKnownHistory ||
+                reachedOrderCap || reachedIncrementalCap
+        }
+        if (payload.optBoolean("paginationFailed")) scanTruncated = true
 
         acknowledgePddBatch(batchOrderIds, scanGeneration) {
             when {
@@ -751,6 +789,7 @@ class PlatformAutoSyncWebView(
 
         consecutiveAuthFailures = 0
         PlatformSessionStore.setNeedsRelogin(context, platform, false)
+        observeSnapshotCoverage(payload)
         emptyPageChecks = 0
         genericScanTicks++
 
@@ -763,6 +802,8 @@ class PlatformAutoSyncWebView(
             }
         }
         val domBlocks = WebSyncPayloadDecoder.readStringArray(payload, "blocks")
+        presentOrderNumbers += structuredBatch.map { it.orderId }.filter(String::isNotBlank)
+        presentOrderNumbers += domBlocks.mapNotNull(PddOrderBlockMerger::orderId)
 
         val changedStructured = structuredBatch.filter { order ->
             val hash = order.hashCode()
@@ -790,6 +831,8 @@ class PlatformAutoSyncWebView(
             emptyList()
         }
         val eval = evaluateBatchAndFilter(batchOrders)
+        val changedIds = changedStructured.map { it.orderId }.toSet() + changedDom.mapNotNull(PddOrderBlockMerger::orderId)
+        if (batchOrders.map { it.displayOrderNumber() }.toSet().containsAll(changedIds).not()) scanParseFailed = true
 
         batchOrders.forEach { order ->
             if (order.status != OrderStatus.CANCELED && (cutoffInstant == null || !order.createdAt.isBefore(cutoffInstant))) {
@@ -805,9 +848,8 @@ class PlatformAutoSyncWebView(
         )
 
         eval.filteredCsv?.let { csv ->
-            parserExecutor.execute {
-                if (scanGeneration != generation || !isSyncing) return@execute
-                val imported = repository.importCsv(csv, fromWebSync = true)
+            executeDetailParserTask(scanGeneration) {
+                val imported = repository.importCsv(csv, fromWebSync = true, syncAccountKey = scanAccountKey)
                 imported.orders.forEach { liveImportedOrderIds.add(it.id) }
             }
         }
@@ -817,17 +859,26 @@ class PlatformAutoSyncWebView(
 
         val maxTicks = if (activeMode == SyncMode.FULL) GENERIC_FULL_MAX_TICKS else GENERIC_INCREMENTAL_MAX_TICKS
         val reachedOrderCap = scanProgress.reachedLimit || discoveredOrderIds.size >= effectiveMaxOrders
-        if (payload.optBoolean("emptyOrders") ||
+        if (payload.optBoolean("paginationFailed") || payload.optBoolean("emptyOrders") ||
             eval.reachedTimeCutoff ||
             eval.reachedKnownHistory ||
             reachedOrderCap ||
             scanProgress.isComplete ||
             genericScanTicks >= maxTicks
         ) {
-            completeScanWithEnrich(scanGeneration, reachedOrderCap)
+            scanTruncated = scanTruncated || eval.reachedTimeCutoff || eval.reachedKnownHistory ||
+                reachedOrderCap || (genericScanTicks >= maxTicks && !scanReachedEnd) || payload.optBoolean("paginationFailed")
+            completeScanWithEnrich(scanGeneration, reachedOrderCap, paginationFailed = payload.optBoolean("paginationFailed"))
         } else {
             scheduleScan(PAGE_POLL_DELAY_MS)
         }
+    }
+
+    private fun observeSnapshotCoverage(payload: JSONObject) {
+        scanAllOrdersScope = scanAllOrdersScope && payload.optBoolean("allOrdersScope")
+        scanReachedEnd = payload.optBoolean("reachedEnd")
+        scanTruncated = scanTruncated || payload.optBoolean("payloadTruncated")
+        if (accountKeyProvider() != scanAccountKey) scanAccountChanged = true
     }
 
     private fun evaluateBatchAndFilter(parsedOrders: List<Order>): BatchEvaluation {
@@ -888,10 +939,24 @@ class PlatformAutoSyncWebView(
         handler.removeCallbacks(scanRunnable)
         handler.removeCallbacks(timeoutRunnable)
         val scannedOrderIds = discoveredOrderIds.toSet()
+        val snapshotNumbers = presentOrderNumbers.toSet()
+        val snapshotEvidence = PlatformSnapshotEvidence(
+            accountKey = scanAccountKey.orEmpty(),
+            authenticated = !scanAccountChanged,
+            allOrdersScope = scanAllOrdersScope,
+            reachedEnd = scanReachedEnd,
+            truncated = scanTruncated || reachedLimit || paginationFailed,
+            parseFailed = scanParseFailed || unimportableOrderCount > 0,
+        )
         val historicalCandidateLimit = effectiveMaxOrders
         val detailCutoff = cutoffInstant
         // 单线程队列保证列表先落盘；历史缺字段订单单独限量，不截断本轮订单的完整刷新。
         executeDetailParserTask(scanGeneration) {
+            if (scanProcessingFailed) return@executeDetailParserTask
+            // 与列表导入使用同一单线程队列，确保本轮已识别的订单先全部落盘，再执行差集。
+            reconciledOrderCount = repository.reconcilePlatformSnapshot(platform, snapshotNumbers, snapshotEvidence)
+            snapshotReconciled = snapshotEvidence.permitsReconciliation
+            if (snapshotReconciled) PlatformSessionStore.recordReconciliation(context, platform)
             val historicalOrderIds = repository.findOrdersMissingDetails(
                 platform = platform,
                 limit = historicalCandidateLimit,
@@ -1040,6 +1105,7 @@ class PlatformAutoSyncWebView(
                 try {
                     task()
                 } catch (_: Exception) {
+                    scanProcessingFailed = true
                     handler.post { handleDetailProcessingFailure(scanGeneration) }
                 }
             }
@@ -1068,7 +1134,7 @@ class PlatformAutoSyncWebView(
     }
 
     private fun shouldRefreshLogistics(order: Order): Boolean =
-        order.status != OrderStatus.TO_PAY && order.status != OrderStatus.TO_SHIP && order.status != OrderStatus.CANCELED
+        !order.status.isTerminal && order.status != OrderStatus.TO_PAY && order.status != OrderStatus.TO_SHIP
 
     private fun startDetailPageNavigation(
         tasks: List<DetailNavTask>,
@@ -1308,6 +1374,8 @@ class PlatformAutoSyncWebView(
                 if (unimportableOrderCount > 0) append("；$unimportableOrderCount 笔信息不完整")
                 if (detailFailedOrderIds.isNotEmpty()) append("；${detailFailedOrderIds.size} 笔详情或物流未完整读取，下次自动补查")
                 if (paginationFailed) append("；下一页未响应")
+                if (snapshotReconciled) append("；平台删除对账完成，移除 $reconciledOrderCount 笔")
+                else if (activeMode == SyncMode.FULL) append("；本轮覆盖不完整，保留未确认删除的订单")
             },
         )
         onSyncFinished(platform, detailFailedOrderIds.isEmpty())

@@ -58,6 +58,9 @@ object ParcelMessageParser {
     private val specificStationLabelPattern = Regex(
         "(?:取件地址|取件地点|驿站地址|自提点|代收点|签收人)\\s*[:：为是]?\\s*[【\\[]?([^，。,！!；;\\n（）()]{3,52}?(?:$stationSuffixKeywords)[^，。,！!；;\\n（）()]{0,16})[】\\]]?",
     )
+    private val pickupAddressPattern = Regex(
+        "(?:取件地址|取件地点|驿站地址|自提地址)\\s*[:：为是]\\s*[【\\[]?([^，。,！!；;\\n（）()】\\]]{3,80})",
+    )
     private val bracketSpecificStationPattern = Regex(
         "[【\\[]([^】\\]]{4,48}?(?:$stationSuffixKeywords)[^】\\]]{0,12})[】\\]]",
     )
@@ -109,7 +112,7 @@ object ParcelMessageParser {
             title = title,
             carrier = detectedCarrier.ifBlank { pickupStation ?: PLACEHOLDER_CARRIER },
             trackingNo = trackingNo,
-            pickupCode = pickupCode,
+            pickupCode = if (status == OrderStatus.DELIVERED) null else pickupCode,
             pickupStation = pickupStation,
             status = status,
             eventDescription = combined.take(120),
@@ -128,7 +131,7 @@ object ParcelMessageParser {
         if (events.isEmpty()) return ExtractedPickupInfo(null, null)
         val recent = events.sortedByDescending(ShipmentEvent::occurredAt).take(5)
         val latestDesc = recent.firstOrNull()?.description.orEmpty()
-        val proxyPending = isProxyPickupDelivered(latestDesc)
+        val proxyPending = isPendingPickupEvent(latestDesc)
 
         var bestCode: String? = null
         var bestStation: String? = null
@@ -151,7 +154,7 @@ object ParcelMessageParser {
             }
         }
 
-        val finalCode = if (isDelivered && !proxyPending) null else bestCode
+        val finalCode = if (isDeliveredEvent(latestDesc) || (isDelivered && !proxyPending)) null else bestCode
         return ExtractedPickupInfo(
             pickupCode = finalCode,
             pickupStation = bestStation,
@@ -162,19 +165,53 @@ object ParcelMessageParser {
     fun isProxyPickupDelivered(latestEventDesc: String): Boolean {
         val text = latestEventDesc.trim()
         if (text.isEmpty()) return false
-        if (listOf("本人签收", "签收人：本人", "签收人:本人", "已取件", "已取出", "取件成功").any(text::contains)) {
+        if (isPersonallyDelivered(text)) {
             return false
         }
         val hasStationMarker = stationPattern.containsMatchIn(text)
-        val hasProxyAction = listOf("暂存", "存入", "已放入", "待取件", "代收", "取件码", "提货码", "凭码")
+        val hasProxyAction = listOf("暂存", "存入", "已放入", "待取件", "代收", "签收", "取件码", "提货码", "凭码", "已到站", "已到达", "已入库", "已投柜", "已入柜", "请领取", "请及时领取")
             .any(text::contains)
         return hasStationMarker && hasProxyAction
     }
+
+    /** 以最新轨迹区分驿站代收与本人领取，避免历史取件码覆盖已签收结果。 */
+    fun resolveShipmentStatus(
+        fallbackStatus: OrderStatus,
+        events: List<ShipmentEvent>,
+        pickupCode: String? = null,
+    ): OrderStatus {
+        if (fallbackStatus in setOf(OrderStatus.CANCELED, OrderStatus.REFUNDED, OrderStatus.AFTER_SALE)) {
+            return fallbackStatus
+        }
+        val latest = events.maxByOrNull(ShipmentEvent::occurredAt)?.description.orEmpty()
+        return when {
+            isDeliveredEvent(latest) -> OrderStatus.DELIVERED
+            isPendingPickupEvent(latest) -> OrderStatus.PENDING_PICKUP
+            fallbackStatus == OrderStatus.DELIVERED -> OrderStatus.DELIVERED
+            !pickupCode.isNullOrBlank() -> OrderStatus.PENDING_PICKUP
+            else -> fallbackStatus
+        }
+    }
+
+    private fun isPersonallyDelivered(text: String): Boolean {
+        if (Regex("(?:快递员|揽件员|上门).{0,12}(?:已取件|取件成功)").containsMatchIn(text)) return false
+        return listOf("本人签收", "签收人：本人", "签收人:本人", "收件人已签收", "已取件", "已取出", "取件成功", "已领取", "已自提").any(text::contains)
+    }
+
+    private fun isDeliveredEvent(text: String): Boolean = isPersonallyDelivered(text) ||
+        (listOf("已签收", "签收成功").any(text::contains) && !isPendingPickupEvent(text))
+
+    private fun isPendingPickupEvent(text: String): Boolean = !isPersonallyDelivered(text) &&
+        (isProxyPickupDelivered(text) || text.contains("待取件") || text.contains("等待取件") || extractPickupCode(text) != null)
 
     fun extractPickupCode(text: String): String? =
         pickupCodePattern.find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
 
     fun extractPickupStation(text: String): String? {
+        val addressMatch = pickupAddressPattern.find(text)?.groupValues?.getOrNull(1)
+            ?.let(::cleanStationName)
+        if (!addressMatch.isNullOrBlank()) return addressMatch
+
         val actionMatch = specificStationActionPattern.find(text)?.groupValues?.getOrNull(1)
             ?.let(::cleanStationName)
         if (!actionMatch.isNullOrBlank()) return actionMatch
@@ -235,9 +272,11 @@ object ParcelMessageParser {
     private fun detectStatus(text: String, pickupCode: String?): OrderStatus = when {
         listOf("已退款", "退款成功").any { text.contains(it) } -> OrderStatus.REFUNDED
         listOf("退款", "售后").any { text.contains(it) } -> OrderStatus.AFTER_SALE
-        listOf("已签收", "已取件", "已代收", "签收成功").any { text.contains(it) } &&
+        isPersonallyDelivered(text) -> OrderStatus.DELIVERED
+        listOf("已签收", "已代收", "签收成功").any { text.contains(it) } &&
             !isProxyPickupDelivered(text) -> OrderStatus.DELIVERED
-        pickupCode != null || listOf("待取件", "派送中", "正在派送", "已发货", "已揽收", "到达", "已入库", "包裹")
+        isProxyPickupDelivered(text) || pickupCode != null || text.contains("待取件") -> OrderStatus.PENDING_PICKUP
+        listOf("派送中", "正在派送", "已发货", "已揽收", "到达", "已入库", "包裹")
             .any { text.contains(it) } -> OrderStatus.SHIPPING
         else -> OrderStatus.SHIPPING
     }

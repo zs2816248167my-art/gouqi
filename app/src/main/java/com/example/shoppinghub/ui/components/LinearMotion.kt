@@ -699,6 +699,23 @@ fun LinearStatusIcon(
                     center = center,
                 )
             }
+            OrderStatus.PENDING_PICKUP -> {
+                drawCircle(color = color, radius = radius, center = center, style = Stroke(width = strokeWidth))
+                drawLine(
+                    color = color,
+                    start = center,
+                    end = Offset(center.x, center.y - radius * 0.55f),
+                    strokeWidth = strokeWidth,
+                    cap = StrokeCap.Round,
+                )
+                drawLine(
+                    color = color,
+                    start = center,
+                    end = Offset(center.x + radius * 0.40f, center.y),
+                    strokeWidth = strokeWidth,
+                    cap = StrokeCap.Round,
+                )
+            }
             OrderStatus.DELIVERED -> {
                 drawCircle(
                     color = color,

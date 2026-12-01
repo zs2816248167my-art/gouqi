@@ -3,6 +3,40 @@ package com.example.shoppinghub.data.integration
 import com.example.shoppinghub.data.model.ShoppingPlatform
 
 object PlatformOrderPageScript {
+    /** 显式的全部订单范围与末页证据；滚动到底本身不能证明所有分页都已读取。 */
+    internal val ORDER_LIST_COVERAGE_SCRIPT = """
+        const orderListCoverage = (() => {
+          const label = (el) => String(el?.innerText || el?.getAttribute('aria-label') || el?.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+          const selected = Array.from(document.querySelectorAll('[role="tab"][aria-selected="true"], [aria-current="page"], .tabs .active, .tabs .selected, [class*="tab"] .active, [class*="tab"] .selected, [class*="tab"][class*="active"]')).filter(visible);
+          const allLabel = /^(?:全部|全部订单|所有订单|所有宝贝|全部商品)$/;
+          const hasAllTab = selected.some((el) => allLabel.test(label(el)));
+          const selectedOther = selected.some((el) => /^(?:待付款|待支付|待发货|待收货|待评价|已完成|已取消|退款|售后)/.test(label(el)));
+          const headingAll = Array.from(document.querySelectorAll('h1, h2, [role="heading"]')).filter(visible).some((el) => allLabel.test(label(el)));
+          const params = new URLSearchParams(location.search);
+          const filteredQuery = Array.from(params.entries()).some(([key, value]) =>
+            /^(?:status|order_status|orderStatus|tradeStatus|state|tab|tabCode|type|keyword|search|q|startDate|endDate|date|time|dateRange|timeRange)$/i.test(key) &&
+            value !== '' && !/^(?:all|0)$/i.test(value));
+          const searchValue = Array.from(document.querySelectorAll('input[type="search"], input[name="keyword"], input[name="orderSearch"], input[name="orderId"], input[name="startDate"], input[name="endDate"]')).some((el) => visible(el) && String(el.value || '').trim());
+          const limitedDate = Array.from(document.querySelectorAll('select, [class*="time-list"] .curr, [class*="time-list"] .selected')).filter(visible).some((el) => {
+            const text = el.tagName === 'SELECT' ? label(el.options[el.selectedIndex]) : label(el);
+            return /近.{0,5}(?:月|年|天)|今年|去年|最近|[12][0-9]{3}年/.test(text) && !/全部时间|所有时间/.test(text);
+          });
+          const controls = Array.from(document.querySelectorAll('button, a, [role="button"], .pagination-next, .ui-pager-next, .pn-next')).filter(visible);
+          const isNext = (el) => /^(?:加载更多(?:订单)?|查看更多订单|下一页|后页|下一页\s*[›>»]|[›>»])$/.test(label(el)) &&
+            (label(el).length > 1 || Boolean(el.closest('[class*="pagination"], [class*="pager"], nav[aria-label*="分页"]')));
+          const nextControls = controls.filter(isNext);
+          const disabled = (el) => Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true' || /(?:^|[\s_-])disabled(?:$|[\s_-])/i.test(String(el.className || '')));
+          const nextControl = nextControls.find((el) => !disabled(el));
+          const explicitEnd = /没有更多(?:订单)?了?|已(?:经)?显示全部订单|已加载全部订单|已经到底了|到底啦|暂无更多订单/.test(bodyText);
+          const disabledLastPage = nextControls.length > 0 && nextControls.every(disabled);
+          return {
+            allOrdersScope: (hasAllTab || headingAll) && !selectedOther && !filteredQuery && !searchValue && !limitedDate,
+            reachedEnd: atBottom && !loading && !nextControl && (emptyOrders || explicitEnd || disabledLastPage),
+            nextControl,
+          };
+        })();
+    """.trimIndent()
+
     val ORDER_URLS = mapOf(
         ShoppingPlatform.JD to "https://order.jd.com/center/list.action",
         ShoppingPlatform.PDD to PddOrderPageScript.ORDER_URL,
@@ -1090,7 +1124,7 @@ object PlatformOrderPageScript {
               const t = clean(el.innerText, 24);
               return /^(?:正在加载|加载中|请稍候)[.…]*$/.test(t);
             });
-          const loading = hasVisibleLoadingWidget || hasVisibleLoadingText;
+          let loading = hasVisibleLoadingWidget || hasVisibleLoadingText;
           const riskChallenge = /sec\.taobao\.com|punish|baxia|cfe\.m\.jd\.com|\/verify|captcha/i.test(location.href) ||
             (structured.size === 0 && byOrder.size === 0 && /请拖动滑块|拖动滑块|滑块验证|人机验证|安全验证|安全校验|语音验证码|语音验证|电话验证码|电话验证|请接听|接听电话|短信验证码|访问过于频繁|验证码验证/.test(bodyText));
 
@@ -1111,6 +1145,20 @@ object PlatformOrderPageScript {
             }
           }
           const atBottom = maxScroll - (scroller.scrollTop || 0) <= 24;
+          $ORDER_LIST_COVERAGE_SCRIPT
+          const listSignature = location.pathname + location.search + '|' + Array.from(new Set([...structured.keys(), ...byOrder.keys()])).join(',');
+          const previousNext = window.__shoppingHubNextPage;
+          const nextPending = previousNext && previousNext.signature === listSignature;
+          const paginationFailed = Boolean(nextPending && Date.now() - previousNext.clickedAt >= 15000);
+          let paginationTriggered = false;
+          if (nextPending && !paginationFailed) loading = true;
+          if (autoScroll && authenticated && atBottom && !loading && !paginationFailed && orderListCoverage.nextControl) {
+            window.__shoppingHubNextPage = {signature: listSignature, clickedAt: Date.now()};
+            orderListCoverage.nextControl.click();
+            paginationTriggered = true;
+            loading = true;
+          }
+          const payloadTruncated = structured.size > 120 || byOrder.size > 120;
 
           return JSON.stringify({
             orderPage,
@@ -1121,8 +1169,12 @@ object PlatformOrderPageScript {
             emptyOrders,
             loading,
             riskChallenge,
-            atBottom,
-            paginationTriggered: false,
+            atBottom: atBottom && !paginationTriggered,
+            paginationTriggered,
+            paginationFailed,
+            payloadTruncated,
+            allOrdersScope: orderListCoverage.allOrdersScope,
+            reachedEnd: orderListCoverage.reachedEnd && !paginationTriggered && !loading && !paginationFailed && !payloadTruncated,
             contentExtent: scroller.scrollHeight,
             structuredOrders: Array.from(structured.values()).slice(0, 120),
             blocks: Array.from(byOrder.values()).slice(0, 120),

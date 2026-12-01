@@ -107,13 +107,8 @@ object ExpressTrackingClient {
         }.sortedByDescending(ShipmentEvent::occurredAt)
 
         val rawStatus = mapExpressState(stateCode)
-        val latestDesc = events.firstOrNull()?.description.orEmpty()
-        val suggestedStatus = if (rawStatus == OrderStatus.DELIVERED && ParcelMessageParser.isProxyPickupDelivered(latestDesc)) {
-            OrderStatus.SHIPPING
-        } else {
-            rawStatus
-        }
-        val pickupInfo = ParcelMessageParser.extractPickupInfo(events, isDelivered = suggestedStatus == OrderStatus.DELIVERED)
+        val pickupInfo = ParcelMessageParser.extractPickupInfo(events, isDelivered = rawStatus == OrderStatus.DELIVERED)
+        val suggestedStatus = ParcelMessageParser.resolveShipmentStatus(rawStatus, events, pickupInfo.pickupCode)
 
         return ExpressQueryResult(
             success = true,
@@ -155,13 +150,8 @@ object ExpressTrackingClient {
         }.sortedByDescending(ShipmentEvent::occurredAt)
 
         val rawStatus = mapExpressState(stateCode)
-        val latestDesc = events.firstOrNull()?.description.orEmpty()
-        val suggestedStatus = if (rawStatus == OrderStatus.DELIVERED && ParcelMessageParser.isProxyPickupDelivered(latestDesc)) {
-            OrderStatus.SHIPPING
-        } else {
-            rawStatus
-        }
-        val pickupInfo = ParcelMessageParser.extractPickupInfo(events, isDelivered = suggestedStatus == OrderStatus.DELIVERED)
+        val pickupInfo = ParcelMessageParser.extractPickupInfo(events, isDelivered = rawStatus == OrderStatus.DELIVERED)
+        val suggestedStatus = ParcelMessageParser.resolveShipmentStatus(rawStatus, events, pickupInfo.pickupCode)
 
         return ExpressQueryResult(
             success = true,

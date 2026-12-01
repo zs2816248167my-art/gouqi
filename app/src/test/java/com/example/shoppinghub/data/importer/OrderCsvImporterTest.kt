@@ -9,6 +9,25 @@ import java.time.ZoneId
 
 class OrderCsvImporterTest {
     @Test
+    fun preservesPendingPickupOnRoundTripAndUsesLatestTraceToClearHistoricalCode() {
+        val csv = """platform,orderId,title,amount,status,createdAt,carrier,trackingNo,pickupCode,pickupStation,event,eventAt
+淘宝,TB-PICKUP,待领取商品,19.90,待签收,2026-12-01,中通快递,ZT123456789012,,阳光花园菜鸟驿站,包裹已到达阳光花园菜鸟驿站,2026-12-01 10:00:00
+淘宝,TB-DONE,已领取商品,19.90,运输中,2026-12-01,中通快递,ZT123456789013,12-3-4567,阳光花园菜鸟驿站,包裹已存入阳光花园菜鸟驿站取件码12-3-4567,2026-12-01 10:00:00
+淘宝,TB-DONE,已领取商品,19.90,运输中,2026-12-01,中通快递,ZT123456789013,12-3-4567,阳光花园菜鸟驿站,收件人已取件取件成功,2026-12-01 11:00:00
+"""
+        val orders = OrderCsvImporter.parse(csv).orders
+        assertEquals(2, orders.size)
+        assertEquals(OrderStatus.PENDING_PICKUP, orders[0].status)
+        assertEquals(OrderStatus.DELIVERED, orders[1].status)
+        assertEquals(null, orders[1].shipment?.pickupCode)
+        val roundTrip = OrderCsvImporter.parse(OrderCsvImporter.export(orders)).orders
+        assertEquals(OrderStatus.PENDING_PICKUP, roundTrip[0].status)
+        assertEquals("阳光花园菜鸟驿站", roundTrip[0].shipment?.pickupStation)
+        assertEquals(OrderStatus.DELIVERED, roundTrip[1].status)
+        assertEquals(null, roundTrip[1].shipment?.pickupCode)
+    }
+
+    @Test
     fun parsesQuotedCommasAndLogisticsEvents() {
         val csv = """platform,orderId,title,amount,status,createdAt,carrier,trackingNo,event,location,eventAt
 京东,JD-1,"键盘, 深灰色",269.00,运输中,2026-11-24 10:30:00,京东物流,TRACK-1,"包裹已从杭州分拣中心发出",杭州,2026-11-24 16:20:00

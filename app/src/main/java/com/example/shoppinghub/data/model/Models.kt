@@ -24,6 +24,7 @@ enum class OrderStatus(val label: String) {
     TO_PAY("待付款"),
     TO_SHIP("待发货"),
     SHIPPING("运输中"),
+    PENDING_PICKUP("待签收"),
     DELIVERED("已签收"),
     AFTER_SALE("售后中"),
     REFUNDED("已退款"),

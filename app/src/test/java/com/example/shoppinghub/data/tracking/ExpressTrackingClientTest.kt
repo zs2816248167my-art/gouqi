@@ -70,7 +70,7 @@ class ExpressTrackingClientTest {
         """.trimIndent()
         val k100Result = ExpressTrackingClient.parseKuaidi100Response(k100ProxyJson, "中通快递", "781234567890", zone)
         assertTrue(k100Result.success)
-        assertEquals(OrderStatus.SHIPPING, k100Result.suggestedStatus)
+        assertEquals("待签收", k100Result.suggestedStatus?.label)
         assertEquals("12-3-4567", k100Result.shipment?.pickupCode)
         assertEquals("杭州市西湖区文三路100号菜鸟驿站", k100Result.shipment?.pickupStation)
 
@@ -85,9 +85,31 @@ class ExpressTrackingClientTest {
         """.trimIndent()
         val kdniaoResult = ExpressTrackingClient.parseKdniaoResponse(kdniaoLockerJson, "顺丰速运", "SF123456789012", zone)
         assertTrue(kdniaoResult.success)
-        assertEquals(OrderStatus.SHIPPING, kdniaoResult.suggestedStatus)
+        assertEquals("待签收", kdniaoResult.suggestedStatus?.label)
         assertEquals("667788", kdniaoResult.shipment?.pickupCode)
         assertEquals("阳光花园3栋东门丰巢智能柜", kdniaoResult.shipment?.pickupStation)
+    }
+
+    @Test
+    fun recognizesStationArrivalWithoutCodeAndPersonalPickupAfterStationStorage() {
+        val arrival = ExpressTrackingClient.parseKuaidi100Response(
+            """{"status":"200","state":"3","data":[{"ftime":"2026-12-01 10:00:00","context":"快件已到达杭州市文三路100号菜鸟驿站，请及时领取"}]}""",
+            "中通快递",
+            "ZT123456789012",
+            zone,
+        )
+        assertEquals("待签收", arrival.suggestedStatus?.label)
+        assertEquals("杭州市文三路100号菜鸟驿站", arrival.shipment?.pickupStation)
+        assertEquals(null, arrival.shipment?.pickupCode)
+
+        val pickedUp = ExpressTrackingClient.parseKdniaoResponse(
+            """{"Success":true,"State":"2","Traces":[{"AcceptTime":"2026-12-01 10:00:00","AcceptStation":"包裹已存入阳光花园丰巢智能柜，取件码667788"},{"AcceptTime":"2026-12-01 11:00:00","AcceptStation":"收件人已取件，取件成功"}]}""",
+            "顺丰速运",
+            "SF123456789012",
+            zone,
+        )
+        assertEquals(OrderStatus.DELIVERED, pickedUp.suggestedStatus)
+        assertEquals(null, pickedUp.shipment?.pickupCode)
     }
 
     @Test

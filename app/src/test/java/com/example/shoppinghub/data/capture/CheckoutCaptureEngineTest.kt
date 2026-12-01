@@ -165,6 +165,52 @@ class CheckoutCaptureEngineTest {
     }
 
     @Test
+    fun stationDeliveryIsPendingPickupEvenWhenPlatformSaysDelivered() {
+        val engine = CheckoutCaptureEngine(MutableTestClock(Instant.parse("2026-12-01T03:00:00Z")))
+        val captured = engine.onScreenContent(
+            packageName = "com.taobao.taobao",
+            className = "com.taobao.OrderDetailActivity",
+            rawLines = listOf(
+                "订单详情",
+                "已签收",
+                "包裹已暂存至西安市科技路100号菜鸟驿站，请及时取件",
+                "无线蓝牙耳机",
+                "实付款 ¥199.00",
+                "订单编号：TB202612010001",
+                "快递公司：中通快递",
+                "运单号：78123456789012",
+            ),
+        )
+
+        assertNotNull(captured)
+        assertEquals("待签收", captured!!.status.label)
+        assertEquals("西安市科技路100号菜鸟驿站", captured.pickupStation)
+        assertNull(captured.pickupCode)
+    }
+
+    @Test
+    fun ordinaryAwaitingReceiptIsStillShipping() {
+        val engine = CheckoutCaptureEngine(MutableTestClock(Instant.parse("2026-12-01T03:00:00Z")))
+        val captured = engine.onScreenContent(
+            packageName = "com.taobao.taobao",
+            className = "com.taobao.OrderDetailActivity",
+            rawLines = listOf(
+                "订单详情",
+                "待收货",
+                "快件已到达西安转运中心",
+                "无线蓝牙耳机",
+                "实付款 ¥199.00",
+                "订单编号：TB202612010002",
+                "快递公司：中通快递",
+                "运单号：78123456789013",
+            ),
+        )
+
+        assertNotNull(captured)
+        assertEquals(OrderStatus.SHIPPING, captured!!.status)
+    }
+
+    @Test
     fun extractsOrderNumberAndTrackingFromOrderDetailScreen() {
         val clock = MutableTestClock(Instant.parse("2026-11-28T14:00:00Z"))
         val engine = CheckoutCaptureEngine(clock)

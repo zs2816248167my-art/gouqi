@@ -14,6 +14,17 @@ class WebOrderPageParserTest {
     private val zone = ZoneId.of("Asia/Shanghai")
 
     @Test
+    fun distinguishesStationPickupFromInTransitAndPreservesRefundPriority() {
+        assertEquals("待签收", WebOrderPageParser.normalizeStatusText("待取件"))
+        assertEquals("待签收", WebOrderPageParser.normalizeStatusText("快件已到达阳光花园菜鸟驿站"))
+        assertEquals("待签收", WebOrderPageParser.normalizeStatusText("菜鸟驿站已签收"))
+        assertEquals("运输中", WebOrderPageParser.normalizeStatusText("待收货"))
+        assertEquals("已签收", WebOrderPageParser.normalizeStatusText("驿站包裹已取件，取件成功"))
+        assertEquals("已退款", WebOrderPageParser.normalizeStatusText("商品已签收，现退款成功"))
+        assertEquals(null, WebOrderPageParser.normalizeStatusText("快递员已取件，运往分拣中心"))
+    }
+
+    @Test
     fun parsesLabeledAmountChineseDateAndShipmentDetails() {
         val result = WebOrderPageParser.parse(
             ShoppingPlatform.TAOBAO,
