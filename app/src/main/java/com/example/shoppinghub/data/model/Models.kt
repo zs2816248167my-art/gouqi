@@ -33,6 +33,10 @@ enum class OrderStatus(val label: String) {
     /** 订单是否已进入终结态，终结态订单不再计入进行中数量且增量同步遇到即可停止回溯 */
     val isTerminal: Boolean
         get() = this == DELIVERED || this == REFUNDED || this == CANCELED
+
+    /** 已退款或已取消订单不应参与消费统计，也不应从导入文件写入订单库。 */
+    val isRefundedOrCanceled: Boolean
+        get() = this == REFUNDED || this == CANCELED
 }
 
 data class OrderItem(

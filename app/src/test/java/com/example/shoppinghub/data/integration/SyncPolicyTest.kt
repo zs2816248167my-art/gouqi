@@ -16,6 +16,50 @@ class SyncPolicyTest {
     }
 
     @Test
+    fun notificationSyncRunsImmediatelyAndDebouncesRepeatedNotifications() {
+        assertTrue(
+            SyncPolicy.isNotificationSyncDue(
+                isConnected = true,
+                needsRelogin = false,
+                lastNotificationSyncAt = 0L,
+                nowMillis = 10_000L,
+            ),
+        )
+        assertFalse(
+            SyncPolicy.isNotificationSyncDue(
+                isConnected = true,
+                needsRelogin = false,
+                lastNotificationSyncAt = 10_000L,
+                nowMillis = 39_999L,
+            ),
+        )
+        assertTrue(
+            SyncPolicy.isNotificationSyncDue(
+                isConnected = true,
+                needsRelogin = false,
+                lastNotificationSyncAt = 10_000L,
+                nowMillis = 40_000L,
+            ),
+        )
+        assertFalse(
+            SyncPolicy.isNotificationSyncDue(
+                isConnected = false,
+                needsRelogin = false,
+                lastNotificationSyncAt = 0L,
+                nowMillis = 10_000L,
+            ),
+        )
+        assertFalse(
+            SyncPolicy.isNotificationSyncDue(
+                isConnected = true,
+                needsRelogin = true,
+                lastNotificationSyncAt = 0L,
+                nowMillis = 10_000L,
+            ),
+        )
+    }
+
+    @Test
     fun shouldConfirmAuthFailureRequiresMultipleConsecutiveTicks() {
         assertFalse(SyncPolicy.shouldConfirmAuthFailure(0))
         assertFalse(SyncPolicy.shouldConfirmAuthFailure(1))

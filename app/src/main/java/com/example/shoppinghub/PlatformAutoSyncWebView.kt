@@ -66,6 +66,7 @@ class PlatformAutoSyncWebView(
         val needLogistics: Boolean,
         val needImage: Boolean,
         val isSingleLookup: Boolean = false,
+        var logisticsNavigationAttempted: Boolean = false,
     )
 
     private data class SingleEnrichRequest(
@@ -654,18 +655,24 @@ class PlatformAutoSyncWebView(
         }
         val parsedBatchOrders = if (changedBlocks.isNotEmpty()) {
             val parsed = WebOrderPageParser.parse(ShoppingPlatform.PDD, changedBlocks, localZone)
-            if (parsed.parsedCount > 0) OrderCsvImporter.parse(parsed.csv, localZone).orders else emptyList()
+            if (parsed.csv.contains('\n')) {
+                val imported = OrderCsvImporter.parse(parsed.csv, localZone)
+                imported.orders + imported.terminalOrders
+            } else {
+                emptyList()
+            }
         } else {
             emptyList()
         }
-        val canceledBatchIds = parsedBatchOrders
-            .filter { it.status == OrderStatus.CANCELED }
+        val terminalBatchIds = parsedBatchOrders
+            .filter { it.status.isRefundedOrCanceled }
             .map { it.displayOrderNumber() }
             .toSet()
         val eval = evaluateBatchAndFilter(parsedOrders = parsedBatchOrders)
 
         val validIds = if (eval.filteredCsv != null) {
-            OrderCsvImporter.parse(eval.filteredCsv, localZone).orders.map { it.displayOrderNumber() }.toSet()
+            val imported = OrderCsvImporter.parse(eval.filteredCsv, localZone)
+            (imported.orders + imported.terminalOrders).map { it.displayOrderNumber() }.toSet()
         } else {
             emptySet()
         }
@@ -679,7 +686,7 @@ class PlatformAutoSyncWebView(
         }
         blocksToAccumulate.forEach { block ->
             PddOrderBlockMerger.orderId(block)?.let { id ->
-                if (id !in canceledBatchIds) discoveredOrderIds.add(id)
+                if (id !in terminalBatchIds) discoveredOrderIds.add(id)
             }
         }
 
@@ -826,7 +833,12 @@ class PlatformAutoSyncWebView(
                 domBlocks = changedDom,
                 zoneId = localZone,
             )
-            if (parsed.parsedCount > 0) OrderCsvImporter.parse(parsed.csv, localZone).orders else emptyList()
+            if (parsed.csv.contains('\n')) {
+                val imported = OrderCsvImporter.parse(parsed.csv, localZone)
+                imported.orders + imported.terminalOrders
+            } else {
+                emptyList()
+            }
         } else {
             emptyList()
         }
@@ -835,7 +847,9 @@ class PlatformAutoSyncWebView(
         if (batchOrders.map { it.displayOrderNumber() }.toSet().containsAll(changedIds).not()) scanParseFailed = true
 
         batchOrders.forEach { order ->
-            if (order.status != OrderStatus.CANCELED && (cutoffInstant == null || !order.createdAt.isBefore(cutoffInstant))) {
+            if (!order.status.isRefundedOrCanceled &&
+                (cutoffInstant == null || !order.createdAt.isBefore(cutoffInstant))
+            ) {
                 discoveredOrderIds.add(order.displayOrderNumber())
             }
         }
@@ -1200,8 +1214,22 @@ class PlatformAutoSyncWebView(
                 val pStation = json?.optString("pickupStation").orEmpty().trim()
                 val imgUrl = json?.optString("imageUrl").orEmpty().trim()
                 val etaHint = json?.optString("etaHint").orEmpty().trim()
+                val logisticsUrl = json?.optString("logisticsUrl").orEmpty().trim()
                 val patch = json?.let { WebSyncPayloadDecoder.parseDetailPatch(it, fallbackOrderNumber = orderId) }
                     ?.takeIf { it.orderNumber == orderId }
+                if (platform == ShoppingPlatform.JD && task.needLogistics && !task.logisticsNavigationAttempted &&
+                    (track.isEmpty() || patch?.events.isNullOrEmpty())
+                ) {
+                    val logisticsUri = android.net.Uri.parse(logisticsUrl)
+                    val logisticsHost = logisticsUri.host.orEmpty().lowercase()
+                    if (logisticsUri.scheme.equals("https", ignoreCase = true) &&
+                        (logisticsHost == "jd.com" || logisticsHost.endsWith(".jd.com"))
+                    ) {
+                        task.logisticsNavigationAttempted = true
+                        loadUrl(logisticsUri.toString())
+                        return@evaluateJavascript
+                    }
+                }
                 val hasLogistics = patch != null && (patch.events.isNotEmpty() ||
                     pCode.isNotEmpty() || pStation.isNotEmpty() || etaHint.isNotEmpty())
                 if (task.isSingleLookup && hasLogistics) {

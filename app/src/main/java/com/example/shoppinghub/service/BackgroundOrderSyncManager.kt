@@ -63,6 +63,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     private val interactiveLoginActive: Boolean
         get() = activeLoginTokens.isNotEmpty()
     private val lastNotificationSyncAt = mutableMapOf<ShoppingPlatform, Long>()
+    private val pendingNotificationSyncPlatforms = linkedSetOf<ShoppingPlatform>()
     private var lastAppResumeScanAtMs = 0L
     private val oneShotCallbacks = mutableListOf<() -> Unit>()
 
@@ -451,7 +452,34 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     }
 
     fun onOrderNotificationCaptured(platform: ShoppingPlatform) {
-        // 同步策略已改为每次进入购齐软件时扫描同步，不在后台监听通知时拉起无头 WebView 扫描
+        if (platform !in ShoppingPlatform.syncablePlatforms) return
+        runOnMain {
+            if (interactiveLoginActive || !PlatformSessionStore.isBackgroundSyncEnabled(appContext)) return@runOnMain
+            val connected = PlatformSessionStore.isConnected(appContext, platform)
+            val needsRelogin = PlatformSessionStore.needsRelogin(appContext, platform)
+            val now = System.currentTimeMillis()
+            if (!SyncPolicy.isNotificationSyncDue(
+                    isConnected = connected,
+                    needsRelogin = needsRelogin,
+                    lastNotificationSyncAt = lastNotificationSyncAt[platform] ?: 0L,
+                    nowMillis = now,
+                )
+            ) {
+                return@runOnMain
+            }
+            if (!isNetworkAvailable()) return@runOnMain
+
+            lastNotificationSyncAt[platform] = now
+            if (syncWorkers[platform]?.isBusy() == true || platform in pendingStaggerRunnables) {
+                pendingNotificationSyncPlatforms += platform
+                return@runOnMain
+            }
+            val mode = SyncPolicy.resolveSyncMode(
+                lastSyncAt = PlatformSessionStore.lastSyncAt(appContext, platform),
+                forceFull = false,
+            )
+            launchWorkerSync(platform, mode, prioritize = false, delayMs = 0L)
+        }
     }
 
     fun runOneShotBackgroundSync(onComplete: () -> Unit) {
@@ -539,6 +567,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     private fun pauseAllWorkersLocked() {
         pendingStaggerRunnables.values.forEach { mainHandler.removeCallbacks(it) }
         pendingStaggerRunnables.clear()
+        pendingNotificationSyncPlatforms.clear()
         syncWorkers.values.forEach { it.pauseSync() }
         cancelDetailRequests()
     }
@@ -574,6 +603,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
             },
             onIdle = { target ->
                 refreshPlatformActivity(target)
+                launchPendingNotificationSync(target)
                 if (!anyWorkerBusy()) {
                     completeOneShotCallbacks()
                 }
@@ -599,6 +629,21 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         val callbacks = oneShotCallbacks.toList()
         oneShotCallbacks.clear()
         callbacks.forEach { runCatching { it() } }
+    }
+
+    private fun launchPendingNotificationSync(platform: ShoppingPlatform) {
+        if (!pendingNotificationSyncPlatforms.remove(platform)) return
+        if (interactiveLoginActive || !PlatformSessionStore.isBackgroundSyncEnabled(appContext) ||
+            !PlatformSessionStore.isConnected(appContext, platform) ||
+            PlatformSessionStore.needsRelogin(appContext, platform) || !isNetworkAvailable()
+        ) {
+            return
+        }
+        val mode = SyncPolicy.resolveSyncMode(
+            lastSyncAt = PlatformSessionStore.lastSyncAt(appContext, platform),
+            forceFull = false,
+        )
+        launchWorkerSync(platform, mode, prioritize = false, delayMs = 0L)
     }
 
     private fun refreshFromStore() {

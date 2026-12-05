@@ -1032,6 +1032,7 @@ fun FulfillmentAndQuickControlPanel(
     onConnectPlatform: (ShoppingPlatform) -> Unit,
     onOpenSyncSettings: () -> Unit = {},
     onOpenPhoneLookup: () -> Unit = {},
+    onOpenPickupCodeLookup: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LinearTheme.colors
@@ -1230,6 +1231,16 @@ fun FulfillmentAndQuickControlPanel(
                     onClick = onOpenPhoneLookup,
                     modifier = Modifier.weight(1f),
                 )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                QuickControlButton(
+                    icon = Icons.Filled.QrCode2,
+                    label = "查询取件码",
+                    accent = colors.blue,
+                    onClick = onOpenPickupCodeLookup,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.weight(1f))
             }
         }
     }

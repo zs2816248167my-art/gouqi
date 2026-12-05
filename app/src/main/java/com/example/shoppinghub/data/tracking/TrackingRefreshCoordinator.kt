@@ -15,6 +15,9 @@ object TrackingRefreshPolicy {
     fun needsTrackingRefresh(order: Order): Boolean = !order.isDemo &&
         !order.status.isTerminal && order.status != OrderStatus.TO_PAY && order.status != OrderStatus.TO_SHIP
 
+    fun needsPickupCodeLookup(order: Order): Boolean = needsTrackingRefresh(order) &&
+        !order.shipment?.trackingNo.isNullOrBlank() && order.shipment?.pickupCode.isNullOrBlank()
+
     fun selectTargets(orders: List<Order>): List<Order> = orders
         .filter(::needsTrackingRefresh)
         .sortedWith(compareBy<Order> { it.status != OrderStatus.PENDING_PICKUP }.thenByDescending { it.createdAt })

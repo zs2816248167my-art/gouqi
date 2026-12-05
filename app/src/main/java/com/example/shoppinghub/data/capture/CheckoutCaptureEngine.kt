@@ -604,17 +604,15 @@ class CheckoutCaptureEngine(
                 if (fen != null && fen > 0L) return fen
             }
         }
-        val fallbackPrices = CURRENCY_PRICE_PATTERN.findAll(mergedLinesText)
-            .mapNotNull { parseYuanToFenOrNull(it.groupValues[1]) }
+        val unlabeledPrices = (
+            CURRENCY_PRICE_PATTERN.findAll(mergedLinesText).map { it.groupValues[1] } +
+                YUAN_UNIT_PRICE_PATTERN.findAll(mergedLinesText).map { it.groupValues[1] }
+            )
+            .mapNotNull(::parseYuanToFenOrNull)
             .filter { it in 10L..100_000_000L }
+            .distinct()
             .toList()
-        if (fallbackPrices.isNotEmpty()) return fallbackPrices.maxOrNull()
-
-        val yuanPrices = YUAN_UNIT_PRICE_PATTERN.findAll(mergedLinesText)
-            .mapNotNull { parseYuanToFenOrNull(it.groupValues[1]) }
-            .filter { it in 10L..100_000_000L }
-            .toList()
-        return yuanPrices.maxOrNull()
+        return unlabeledPrices.singleOrNull()
     }
 
     /** 把电商详情页因大字体/小数点拆成多节点的金额行（如 "实付:" + "¥58" + ".81"）还原为单行 */
@@ -823,6 +821,7 @@ class CheckoutCaptureEngine(
         if (TITLE_NOISE_SUFFIXES.any { line.endsWith(it) }) return false
         if (TITLE_NOISE_KEYWORDS.any { line.contains(it) }) return false
         if (TITLE_NOISE_PATTERNS.any { it.containsMatchIn(line) }) return false
+        if (isLogisticsTrace(line)) return false
         if (isLikelyAddressLine(line) || isLikelyVariantLine(line)) return false
         return true
     }
@@ -845,7 +844,7 @@ class CheckoutCaptureEngine(
     private fun extractShippingAddress(lines: List<String>): String? {
         for (i in lines.indices) {
             val raw = lines[i].trim()
-            if (INVALID_ADDRESS_KEYWORDS.any { raw.contains(it) }) continue
+            if (INVALID_ADDRESS_KEYWORDS.any { raw.contains(it) } || isLogisticsTrace(raw)) continue
             if (raw.startsWith("收货地址") || raw.startsWith("配送至")) {
                 val cleaned = raw
                     .removePrefix("收货地址：").removePrefix("收货地址:")
@@ -859,7 +858,7 @@ class CheckoutCaptureEngine(
         }
         for (i in lines.indices) {
             val cur = lines[i].trim()
-            if (INVALID_ADDRESS_KEYWORDS.any { cur.contains(it) }) continue
+            if (INVALID_ADDRESS_KEYWORDS.any { cur.contains(it) } || isLogisticsTrace(cur)) continue
             val phoneMatch = PHONE_PATTERN.find(cur)
             if (phoneMatch != null) {
                 val next = lines.getOrNull(i + 1)?.trim().orEmpty()
@@ -902,13 +901,16 @@ class CheckoutCaptureEngine(
 
     private fun isLikelyAddressLine(line: String): Boolean {
         if (line.length < 6 || line.length > 120) return false
-        if (INVALID_ADDRESS_KEYWORDS.any { line.contains(it) }) return false
+        if (INVALID_ADDRESS_KEYWORDS.any { line.contains(it) } || isLogisticsTrace(line)) return false
         val hasRegionToken = ADDRESS_TOKENS.count { line.contains(it) } >= 2
         val hasExplicitPrefix = line.startsWith("收货地址") || line.startsWith("配送至")
         val hasAdminAndMask = (line.contains("省") || line.contains("市") || line.contains("区") || line.contains("县")) &&
             (line.contains('*') || line.any(Char::isDigit))
         return hasRegionToken || (hasExplicitPrefix && line.length >= 6) || (hasAdminAndMask && line.length >= 7)
     }
+
+    private fun isLogisticsTrace(line: String): Boolean = LOGISTICS_TRACE_PATTERN.containsMatchIn(line) ||
+        listOf("运单号", "物流单号", "快递单号", "物流详情", "物流信息", "查看物流").any(line::contains)
 
     private fun extractLogisticsEvents(lines: List<String>, now: Instant): List<ShipmentEvent> {
         val zone = ZoneId.systemDefault()

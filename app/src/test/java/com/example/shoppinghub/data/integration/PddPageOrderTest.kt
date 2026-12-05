@@ -118,12 +118,11 @@ class PddPageOrderTest {
         ).toWebOrderBlock(shanghai)!!
 
         val parsed = WebOrderPageParser.parse(ShoppingPlatform.PDD, listOf(refunded, pendingGroup, canceled), shanghai)
-        val orders = OrderCsvImporter.parse(parsed.csv, shanghai).orders
-        assertEquals(3, orders.size)
-        assertEquals(OrderStatus.REFUNDED, orders[0].status)
-        assertEquals("曜石黑 官方标配", orders[0].items.single().variant)
-        assertEquals(2, orders[0].items.single().quantity)
-        assertEquals(OrderStatus.TO_SHIP, orders[1].status)
-        assertEquals(OrderStatus.CANCELED, orders[2].status)
+        val imported = OrderCsvImporter.parse(parsed.csv, shanghai)
+        assertEquals(1, imported.orders.size)
+        assertEquals(OrderStatus.TO_SHIP, imported.orders.single().status)
+        assertEquals(listOf(OrderStatus.REFUNDED, OrderStatus.CANCELED), imported.terminalOrders.map { it.status })
+        assertEquals("曜石黑 官方标配", imported.terminalOrders.first().items.single().variant)
+        assertEquals(2, imported.terminalOrders.first().items.single().quantity)
     }
 }

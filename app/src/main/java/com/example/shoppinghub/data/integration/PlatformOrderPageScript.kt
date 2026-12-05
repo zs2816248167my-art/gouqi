@@ -1610,6 +1610,7 @@ object PlatformOrderPageScript {
           let pickupStation = '';
           let title = '';
           let etaHint = '';
+          let logisticsUrl = '';
           let events = [];
 
           const urlIdMatch = location.href.match(/(?:trade_id|tradeId|order_sn|orderSn|bizOrderId|biz_order_id|orderid|orderId|dealId|deal_id)=([A-Za-z0-9-]{6,})/i);
@@ -1786,6 +1787,23 @@ object PlatformOrderPageScript {
           const lines = detailDom.text.replace(/\u00a0/g, ' ').replace(/\r/g, '')
             .split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
           const joined = lines.join('\n');
+
+          if (/(?:^|\.)jd\.com$/i.test(location.hostname) && !/(?:logistics|express|waybill|track|trace|wuliu)/i.test(location.href)) {
+            const link = Array.from(detailDom.querySelectorAll('a[href]')).find((el) => {
+              const label = clean(el.innerText || el.textContent || el.getAttribute('aria-label') || el.title, 80);
+              const href = String(el.getAttribute('href') || '');
+              return /查看物流|物流详情|物流跟踪|配送信息|运单详情/.test(label) ||
+                /(?:logistics|express|waybill|track|trace|wuliu)/i.test(href);
+            });
+            if (link) {
+              try {
+                const target = new URL(link.getAttribute('href'), location.href);
+                if (target.protocol === 'https:' && (target.hostname === 'jd.com' || target.hostname.endsWith('.jd.com'))) {
+                  logisticsUrl = target.href;
+                }
+              } catch (_) {}
+            }
+          }
 
           if (!addr) {
             const addrDomNodes = detailDom.querySelectorAll('[class*="address"], [class*="receiver"], [class*="consignee"], [class*="shipping"]');
@@ -1968,6 +1986,7 @@ object PlatformOrderPageScript {
             pickupCode,
             pickupStation,
             etaHint,
+            logisticsUrl,
             events,
           });
         })()

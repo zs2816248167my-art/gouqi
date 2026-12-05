@@ -100,6 +100,7 @@ import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.tracking.ExpressPhoneLookup
 import com.example.shoppinghub.data.update.AppUpdate
 import com.example.shoppinghub.data.update.GithubReleaseUpdater
+import com.example.shoppinghub.ui.PickupCodeLookupUiResult
 import com.example.shoppinghub.ui.ShoppingHubViewModel
 import com.example.shoppinghub.ui.components.DynamicStatusPill
 import com.example.shoppinghub.ui.components.FloatingGlassBottomBar
@@ -109,6 +110,7 @@ import com.example.shoppinghub.ui.components.LivePulseDot
 import com.example.shoppinghub.ui.components.OrderDetailDialog
 import com.example.shoppinghub.ui.components.OrderEditorDialog
 import com.example.shoppinghub.ui.components.PhoneExpressLookupDialog
+import com.example.shoppinghub.ui.components.PickupCodeLookupDialog
 import com.example.shoppinghub.ui.components.ScreenshotImportDialog
 import com.example.shoppinghub.ui.components.linearPressScale
 import com.example.shoppinghub.ui.components.readPlainClipboard
@@ -210,6 +212,9 @@ private fun ShoppingHubApp(
     var showOrderEditor by rememberSaveable { mutableStateOf(false) }
     var showScreenshotImportDialog by rememberSaveable { mutableStateOf(false) }
     var showPhoneLookupDialog by rememberSaveable { mutableStateOf(false) }
+    var showPickupCodeDialog by rememberSaveable { mutableStateOf(false) }
+    var pickupCodeLookupLoading by remember { mutableStateOf(false) }
+    var pickupCodeLookupResult by remember { mutableStateOf<PickupCodeLookupUiResult?>(null) }
     var pendingDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var requestedNotificationPerm by rememberSaveable { mutableStateOf(false) }
 
@@ -642,6 +647,10 @@ private fun ShoppingHubApp(
                                 },
                                 onOpenSyncSettings = { selectedTab = 2 },
                                 onOpenPhoneLookup = { showPhoneLookupDialog = true },
+                                onOpenPickupCodeLookup = {
+                                    pickupCodeLookupResult = null
+                                    showPickupCodeDialog = true
+                                },
                                 onNavigateToOrders = {
                                     viewModel.navigateFilterToOrders(uiState.dashboardPlatform, uiState.dashboardStatus)
                                     selectedTab = 1
@@ -907,10 +916,12 @@ private fun ShoppingHubApp(
                 onImportOrder = { importedOrder ->
                     viewModel.importScreenshotOrder(importedOrder) { saved, merged ->
                         showScreenshotImportDialog = false
-                        val tip = if (merged) {
-                            "已将截图信息合并更新到「${saved.title}」"
-                        } else {
-                            "已从截图导入 ${saved.platform.label} 订单「${saved.title}」"
+                        val savedTitle = saved?.title.orEmpty()
+                        val savedPlatform = saved?.platform?.label.orEmpty()
+                        val tip = when {
+                            saved == null -> "已退款或已取消订单不会导入"
+                            merged -> "已将截图信息合并更新到「$savedTitle」"
+                            else -> "已从截图导入 $savedPlatform 订单「$savedTitle」"
                         }
                         scope.launch { snackbarHostState.showSnackbar(tip) }
                     }
@@ -925,9 +936,10 @@ private fun ShoppingHubApp(
                 onDismiss = { showOrderEditor = false },
                 onSave = { order ->
                     LinearHaptics.confirm(view)
-                    viewModel.saveOrder(order) {
+                    viewModel.saveOrder(order) { saved ->
                         showOrderEditor = false
-                        scope.launch { snackbarHostState.showSnackbar("订单已保存") }
+                        val tip = if (saved) "订单已保存" else "已退款或已取消订单不会导入"
+                        scope.launch { snackbarHostState.showSnackbar(tip) }
                     }
                 },
             )
@@ -963,6 +975,30 @@ private fun ShoppingHubApp(
                             userPhone = phone.ifBlank { uiState.trackingConfig.userPhone },
                         ),
                     )
+                },
+            )
+        }
+
+        if (showPickupCodeDialog) {
+            PickupCodeLookupDialog(
+                orders = uiState.shipmentLookupOrders,
+                apiConfigured = uiState.trackingConfig.isConfigured(),
+                isQuerying = pickupCodeLookupLoading,
+                result = pickupCodeLookupResult,
+                onDismiss = {
+                    if (!pickupCodeLookupLoading) showPickupCodeDialog = false
+                },
+                onQuery = { trackingNo, carrierName, orderId ->
+                    pickupCodeLookupLoading = true
+                    pickupCodeLookupResult = null
+                    viewModel.queryPickupCode(
+                        trackingNo = trackingNo,
+                        carrierName = carrierName,
+                        targetOrderId = orderId,
+                    ) { result ->
+                        pickupCodeLookupLoading = false
+                        pickupCodeLookupResult = result
+                    }
                 },
             )
         }

@@ -1,5 +1,6 @@
 package com.example.shoppinghub.data.integration
 
+import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.tracking.ExpressCarrierDetector
 import com.example.shoppinghub.data.tracking.ParcelMessageParser
@@ -61,6 +62,10 @@ object WebOrderPageParser {
     )
     private val logisticsTitlePattern = Regex(
         "(?:您的订单|订单已|包裹已|快件已|物流(?:详情|信息|轨迹|跟踪)|快递(?:详情|信息|轨迹)|查看物流|已(?:成功)?送达|已签收|正在派送|正在配送|派送中|配送中|正在运输|到达(?:转运中心|分拣中心|驿站)|揽收成功)",
+    )
+    private val logisticsAddressPattern = Regex(
+        "(?:(?:快件|包裹|快递|物流|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|" +
+            "(?:已签收|派送中|正在派送|已揽收|已发出)|(?:运单号|物流单号|快递单号|物流详情|物流信息|查看物流))",
     )
     private val quantityPattern = Regex("(?:^|\\s)(?:[x×X*]\\s*(\\d{1,3})|数量\\s*[:：]?\\s*(\\d{1,3})|共\\s*(\\d{1,3})\\s*件)")
     private val pureCodePattern = Regex("^[#A-Za-z0-9\\-_.:/\\s]+$")
@@ -174,18 +179,19 @@ object WebOrderPageParser {
         clock: Clock = Clock.system(zoneId),
     ): WebOrderParseResult {
         val rows = linkedMapOf<String, List<String>>()
-        val previews = mutableListOf<String>()
+        val terminalOrderIds = mutableSetOf<String>()
         var skipped = 0
 
         structuredOrders.forEach { order ->
             val orderId = order.orderId.trim()
-            if (orderId.length < 6 || rows.containsKey(orderId)) return@forEach
+            if (orderId.length < 6) return@forEach
 
             val title = order.title.replace(Regex("\\s+"), " ").trim().take(100)
             val amount = normalizeAmount(order.amount)
             val createdAt = parseStructuredCreatedAt(order.createdAt, zoneId, clock)
                 ?: DateTimeFormatter.ISO_INSTANT.format(clock.instant())
             val status = normalizeStatus(order.status)
+            if (rows.containsKey(orderId)) return@forEach
             if (!isValidProductTitle(title, orderId, order.trackingNo) || amount == null || status == null) {
                 skipped++
                 return@forEach
@@ -220,7 +226,7 @@ object WebOrderPageParser {
                 location,
                 if (event.isNotEmpty()) createdAt else "",
             )
-            previews += "$title · ¥$amount · $status · $orderId"
+            if (isExcludedOrderStatus(status)) terminalOrderIds += orderId
         }
 
         if (platform == ShoppingPlatform.JD) {
@@ -242,6 +248,9 @@ object WebOrderPageParser {
             val orderId = orderIdPattern.find(block)?.groupValues?.getOrNull(1)
             if (orderId == null) return@forEach
 
+            val status = normalizeStatus(block)
+            if (isExcludedOrderStatus(status)) terminalOrderIds += orderId
+
             val imageUrl = extractDomImageUrl(block)
             val trackingNo = trackingPattern.find(block)?.groupValues?.getOrNull(1).orEmpty()
             val rawDomAddress = extractDomShippingAddress(block, orderId, trackingNo)
@@ -255,6 +264,9 @@ object WebOrderPageParser {
             val structuredRow = rows[orderId]
             if (structuredRow != null) {
                 val mergedRow = structuredRow.toMutableList()
+                if (status != null && (orderId !in terminalOrderIds || isExcludedOrderStatus(status))) {
+                    mergedRow[7] = status
+                }
                 if (mergedRow[5].isBlank() && imageUrl.isNotBlank()) mergedRow[5] = imageUrl
                 if (mergedRow[11].isBlank() && shippingAddress.isNotBlank()) mergedRow[11] = shippingAddress
                 if (mergedRow != structuredRow) rows[orderId] = mergedRow
@@ -264,7 +276,6 @@ object WebOrderPageParser {
             val amount = amountPatterns.firstNotNullOfOrNull { it.find(block)?.groupValues?.getOrNull(1) }
                 ?.replace(",", "")
             val createdAt = parseCreatedAt(block, zoneId, clock)
-            val status = normalizeStatus(block)
             val carrier = carrierPattern.find(block)?.groupValues?.getOrNull(1).orEmpty().ifBlank {
                 ExpressCarrierDetector.detect(block, trackingNo)?.displayName.orEmpty()
             }
@@ -298,12 +309,14 @@ object WebOrderPageParser {
                 "",
                 "",
             )
-            previews += "$title · ¥$amount · $status · $orderId"
         }
 
         val header = "platform,orderId,title,variant,quantity,imageUrl,amount,status,createdAt,carrier,trackingNo,shippingAddress,event,location,eventAt"
         val csv = (listOf(header) + rows.values.map { row -> row.joinToString(",") { it.toCsvCell() } }).joinToString("\n")
-        return WebOrderParseResult(csv, rows.size, skipped, previews.take(5))
+        val terminalCount = terminalOrderIds.count { it in rows }
+        val previews = rows.filterKeys { it !in terminalOrderIds }.values.take(5)
+            .map { row -> "${row[2]} · ¥${row[6]} · ${row[7]} · ${row[1]}" }
+        return WebOrderParseResult(csv, rows.size - terminalCount, skipped + terminalCount, previews)
     }
 
     internal fun normalizeImageUrl(raw: String): String {
@@ -342,6 +355,7 @@ object WebOrderPageParser {
         val text = raw.replace(Regex("\\s+"), " ").trim()
         if (text.length < 6) return false
         if (invalidAddressKeywords.any(text::contains)) return false
+        if (logisticsAddressPattern.containsMatchIn(text)) return false
         val tokenHits = addressTokens.count { text.contains(it) }
         if (tokenHits >= 2) return true
         val hasAdminDivision = text.contains("省") || text.contains("市") || text.contains("区") || text.contains("县") ||
@@ -381,11 +395,17 @@ object WebOrderPageParser {
 
     private fun normalizeAmount(raw: String): String? {
         val cleaned = raw.replace(",", "")
-        return amountPatterns.firstNotNullOfOrNull { it.find(cleaned)?.groupValues?.getOrNull(1) }
-            ?: Regex("((?:\\d+)(?:\\.\\d{1,2})?)").find(cleaned)?.groupValues?.getOrNull(1)
+        amountPatterns.firstNotNullOfOrNull { it.find(cleaned)?.groupValues?.getOrNull(1) }
+            ?.let { return it }
+        return cleaned.takeIf {
+            Regex("^(?:\\d+)(?:\\.\\d{1,2})?$").matches(it)
+        }
     }
 
     private fun normalizeStatus(text: String): String? = normalizeStatusText(text)
+
+    private fun isExcludedOrderStatus(status: String?): Boolean =
+        status == OrderStatus.REFUNDED.label || status == OrderStatus.CANCELED.label
 
     internal fun extractDomShippingAddress(block: String, orderId: String, trackingNo: String): String {
         val explicit = block.lineSequence()
@@ -401,6 +421,7 @@ object WebOrderPageParser {
                     (trackingNo.isEmpty() || !line.contains(trackingNo)) &&
                     !orderIdPattern.containsMatchIn(line) &&
                     !trackingPattern.containsMatchIn(line) &&
+                    !logisticsAddressPattern.containsMatchIn(line) &&
                     !amountPatterns.any { it.containsMatchIn(line) } &&
                     !fullDatePattern.containsMatchIn(line) &&
                     addressTokens.count { line.contains(it) } >= 2
@@ -434,7 +455,10 @@ object WebOrderPageParser {
         if (explicitVariantPattern.containsMatchIn(title) || explicitCarrierPattern.containsMatchIn(title)) return false
         if (explicitImagePattern.containsMatchIn(title) || explicitAddressPattern.containsMatchIn(title)) return false
         if (carrierPattern.matches(title)) return false
-        if (orderIdPattern.containsMatchIn(title) || fullDatePattern.containsMatchIn(title) || relativeDatePattern.containsMatchIn(title)) return false
+        if (orderIdPattern.containsMatchIn(title) || fullDatePattern.containsMatchIn(title) ||
+            monthDayChinesePattern.containsMatchIn(title) || shortDateWithTimePattern.containsMatchIn(title) ||
+            relativeDatePattern.containsMatchIn(title)
+        ) return false
         if (amountPatterns.any { it.containsMatchIn(title) } || trackingPattern.containsMatchIn(title)) return false
         if (statusKeywordsForTitleFilter.any { title == it || (title.length <= 16 && title.contains(it)) }) return false
         if (ignoredTitleLines.any { title == it || (title.length <= 16 && title.contains(it)) }) return false

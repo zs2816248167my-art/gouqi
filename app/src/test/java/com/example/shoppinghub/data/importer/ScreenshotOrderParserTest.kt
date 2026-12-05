@@ -90,6 +90,37 @@ class ScreenshotOrderParserTest {
     }
 
     @Test
+    fun detectsRefundedAndCanceledScreenshotOrderStatuses() {
+        val refunded = ScreenshotOrderParser.parse(
+            lines = listOf(
+                OcrTextLine("京东自营"),
+                OcrTextLine("无线鼠标"),
+                OcrTextLine("实付款：¥99.00"),
+                OcrTextLine("订单编号：JDREFUND123456"),
+                OcrTextLine("已退款"),
+            ),
+            selectedPlatform = ShoppingPlatform.JD,
+            now = fixedNow,
+            zoneId = zone,
+        )
+        val canceled = ScreenshotOrderParser.parse(
+            lines = listOf(
+                OcrTextLine("京东商城"),
+                OcrTextLine("手机支架"),
+                OcrTextLine("实付款：¥29.00"),
+                OcrTextLine("订单编号：JDCANCEL123456"),
+                OcrTextLine("交易关闭"),
+            ),
+            selectedPlatform = ShoppingPlatform.JD,
+            now = fixedNow,
+            zoneId = zone,
+        )
+
+        assertEquals(OrderStatus.REFUNDED, refunded.status)
+        assertEquals(OrderStatus.CANCELED, canceled.status)
+    }
+
+    @Test
     fun classifiesStandaloneExpressScreenshotAsOtherInsteadOfTaobao() {
         val lines = listOf(
             OcrTextLine("顺丰速运物流详情"),

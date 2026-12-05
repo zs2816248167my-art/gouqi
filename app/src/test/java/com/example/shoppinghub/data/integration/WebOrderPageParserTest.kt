@@ -104,12 +104,13 @@ class WebOrderPageParserTest {
             fixedClock,
         )
 
-        assertEquals(2, result.parsedCount)
-        assertEquals(0, result.skippedCount)
+        assertEquals(1, result.parsedCount)
+        assertEquals(1, result.skippedCount)
         val orders = OrderCsvImporter.parse(result.csv, zone).orders
-        assertEquals(OrderStatus.REFUNDED, orders[0].status)
-        assertEquals("USB-C 3-1 扩展坞", orders[0].title)
-        assertEquals(OrderStatus.TO_PAY, orders[1].status)
+        assertEquals(1, orders.size)
+        assertEquals("机械键盘", orders.single().title)
+        assertEquals(OrderStatus.TO_PAY, orders.single().status)
+        assertEquals(listOf(OrderStatus.REFUNDED), OrderCsvImporter.parse(result.csv, zone).terminalOrders.map { it.status })
     }
 
     @Test
@@ -125,12 +126,46 @@ class WebOrderPageParserTest {
             zone,
         )
 
-        assertEquals(4, result.parsedCount)
+        assertEquals(2, result.parsedCount)
+        assertEquals(2, result.skippedCount)
         val orders = OrderCsvImporter.parse(result.csv, zone).orders
         assertEquals(OrderStatus.AFTER_SALE, orders[0].status)
-        assertEquals(OrderStatus.REFUNDED, orders[1].status)
-        assertEquals(OrderStatus.CANCELED, orders[2].status)
-        assertEquals(OrderStatus.DELIVERED, orders[3].status)
+        assertEquals(OrderStatus.DELIVERED, orders[1].status)
+        assertEquals(
+            listOf(OrderStatus.REFUNDED, OrderStatus.CANCELED),
+            OrderCsvImporter.parse(result.csv, zone).terminalOrders.map { it.status },
+        )
+    }
+
+    @Test
+    fun doesNotUseLogisticsTraceAsShippingAddress() {
+        val result = WebOrderPageParser.parse(
+            ShoppingPlatform.JD,
+            listOf(
+                "订单号：JD202611280099\n2026-11-28 09:15\n智能物流收纳箱\n" +
+                    "陕西省西安市未央区凤城八路100号，包裹已到达转运中心\n实付款 ¥49.00\n运输中",
+            ),
+            zone,
+        )
+
+        val order = OrderCsvImporter.parse(result.csv, zone).orders.single()
+        assertEquals("智能物流收纳箱", order.title)
+        assertEquals(null, order.shippingAddress)
+    }
+
+    @Test
+    fun excludesRefundedAndCanceledStructuredOrdersButKeepsAfterSaleOrders() {
+        val structured = listOf(
+            StructuredWebOrder("TB202611280101", "无线鼠标", "99.00", "已退款", "2026-11-28 09:00:00"),
+            StructuredWebOrder("TB202611280102", "手机支架", "29.00", "已取消", "2026-11-28 09:05:00"),
+            StructuredWebOrder("TB202611280103", "键盘腕托", "39.00", "售后中", "2026-11-28 09:10:00"),
+        )
+
+        val result = WebOrderPageParser.parseCombined(ShoppingPlatform.TAOBAO, structured, emptyList(), zone)
+
+        assertEquals(1, result.parsedCount)
+        assertEquals(2, result.skippedCount)
+        assertEquals(OrderStatus.AFTER_SALE, OrderCsvImporter.parse(result.csv, zone).orders.single().status)
     }
 
     @Test

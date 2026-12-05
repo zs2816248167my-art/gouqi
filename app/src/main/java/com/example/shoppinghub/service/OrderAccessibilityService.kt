@@ -92,8 +92,9 @@ class OrderAccessibilityService : AccessibilityService() {
         ) ?: return
 
         runCatching {
-            val (savedOrder, isNewlyCreated) = LocalOrderRepository.getInstance(applicationContext)
-                .upsertCapturedOrderWithMeta(captured)
+            val repository = LocalOrderRepository.getInstance(applicationContext)
+            val (savedOrder, isNewlyCreated) = repository.upsertCapturedOrderWithMeta(captured)
+            if (repository.findOrderById(savedOrder.id) == null) return@runCatching
             if (isNewlyCreated) {
                 val summary = buildSummary(captured)
                 AccessibilityCaptureStore.recordCapture(applicationContext, summary)

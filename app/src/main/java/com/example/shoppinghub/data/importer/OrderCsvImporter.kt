@@ -23,6 +23,7 @@ data class CsvImportResult(
     val skippedRows: Int,
     val errors: List<String>,
     val updatedCount: Int = 0,
+    val terminalOrders: List<Order> = emptyList(),
 )
 
 object OrderCsvImporter {
@@ -156,7 +157,12 @@ object OrderCsvImporter {
                 ),
             )
         }
-        return CsvImportResult(normalized, errors.size, errors)
+        val terminalOrders = normalized.filter { it.status.isRefundedOrCanceled }
+        val importable = normalized.filterNot { it.status.isRefundedOrCanceled }
+        terminalOrders.forEach { order ->
+            errors += "订单 ${order.id} 状态为${order.status.label}，已从新增订单中排除"
+        }
+        return CsvImportResult(importable, errors.size, errors, terminalOrders = terminalOrders)
     }
 
     private fun mergeRows(first: Order, next: Order): Order {

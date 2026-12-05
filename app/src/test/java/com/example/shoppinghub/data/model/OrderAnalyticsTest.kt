@@ -179,8 +179,10 @@ class OrderAnalyticsTest {
         assertEquals(1, metrics.canceledCount)
         // 进行中仅包含待付款/待发货/运输中/售后中，不包含已签收、已退款、已取消
         assertEquals(3, metrics.activeInProgressCount)
-        // 已取消订单不计入消费金额
-        assertEquals(103000L, metrics.totalAmountFen)
+        // 已退款和已取消订单均不计入消费金额与平均订单金额
+        assertEquals(100000L, metrics.totalAmountFen)
+        assertEquals(25000L, metrics.averageOrderAmountFen)
+        assertEquals(3, metrics.recent30DaysCount)
 
         val windowed = OrderAnalytics.applyDisplayWindow(orders, maxAgeDays = 7, maxCount = 2, now = now)
         assertEquals(listOf("ORDER-PDD-5005", "ORDER-JD-1001"), windowed.map { it.id })

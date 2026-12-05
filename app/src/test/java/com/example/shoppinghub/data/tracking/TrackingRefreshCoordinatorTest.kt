@@ -45,6 +45,19 @@ class TrackingRefreshCoordinatorTest {
     }
 
     @Test
+    fun missingPickupCodeOnActiveTrackedOrdersNeedsLookup() {
+        val missingCode = order("missing-code", OrderStatus.SHIPPING)
+        val withCode = missingCode.copy(shipment = missingCode.shipment?.copy(pickupCode = "1234"))
+        val delivered = missingCode.copy(status = OrderStatus.DELIVERED)
+        val noTrackingNumber = missingCode.copy(shipment = missingCode.shipment?.copy(trackingNo = ""))
+
+        assertTrue(TrackingRefreshPolicy.needsPickupCodeLookup(missingCode))
+        assertFalse(TrackingRefreshPolicy.needsPickupCodeLookup(withCode))
+        assertFalse(TrackingRefreshPolicy.needsPickupCodeLookup(delivered))
+        assertFalse(TrackingRefreshPolicy.needsPickupCodeLookup(noTrackingNumber))
+    }
+
+    @Test
     fun requestsRunConcurrentlyWithinThreeRequestLimit() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {

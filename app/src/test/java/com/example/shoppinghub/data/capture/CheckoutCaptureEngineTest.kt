@@ -364,4 +364,46 @@ class CheckoutCaptureEngineTest {
         assertEquals(1, expressCaptured.events.size)
         assertEquals("【黔南布依族苗族自治州】快件已发往 西安市转运中心（预计19小时内到西安市）", expressCaptured.events.single().description)
     }
+
+    @Test
+    fun doesNotTreatAddressLikeLogisticsTraceAsShippingAddress() {
+        val engine = CheckoutCaptureEngine(MutableTestClock(Instant.parse("2026-12-01T09:00:00Z")))
+
+        val captured = engine.onScreenContent(
+            packageName = "com.jingdong.app.mall",
+            className = "com.jd.mrd.mobile.orderdetail.OrderDetailActivity",
+            rawLines = listOf(
+                "订单详情",
+                "订单编号：JD2026120100123456",
+                "订单状态：运输中",
+                "无线降噪耳机保护壳",
+                "实付款：¥29.90",
+                "陕西省西安市未央区凤城八路100号，包裹已到达转运中心",
+            ),
+        )
+
+        assertNotNull(captured)
+        assertEquals("无线降噪耳机保护壳", captured!!.title)
+        assertEquals(null, captured.shippingAddress)
+    }
+
+    @Test
+    fun doesNotGuessPaidAmountFromSeveralUnlabeledPrices() {
+        val engine = CheckoutCaptureEngine(MutableTestClock(Instant.parse("2026-12-01T10:00:00Z")))
+
+        engine.onScreenContent(
+            packageName = "com.xunmeng.pinduoduo",
+            className = "com.xunmeng.pinduoduo.ui.activity.OrderConfirmActivity",
+            rawLines = listOf(
+                "确认订单",
+                "无线耳机保护壳",
+                "¥128.00",
+                "优惠券 -¥29.00",
+                "¥99.00",
+                "提交订单",
+            ),
+        )
+
+        assertEquals(0, engine.pendingCountForTest())
+    }
 }

@@ -37,6 +37,8 @@ class OrderNotificationListenerService : NotificationListenerService() {
                 executor.execute {
                     runCatching {
                         LocalOrderRepository.getInstance(applicationContext).upsertCapturedOrder(capturedOrder)
+                        BackgroundOrderSyncManager.getInstance(applicationContext)
+                            .onOrderNotificationCaptured(capturedOrder.platform)
                         val price = if (capturedOrder.totalAmountFen > 0L) " ¥${capturedOrder.totalAmountFen.toYuan()}" else ""
                         AccessibilityCaptureStore.recordCapture(
                             applicationContext,

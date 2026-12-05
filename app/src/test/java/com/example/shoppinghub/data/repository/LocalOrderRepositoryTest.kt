@@ -1,6 +1,7 @@
 package com.example.shoppinghub.data.repository
 
 import com.example.shoppinghub.data.capture.CapturedCheckoutOrder
+import com.example.shoppinghub.data.capture.CheckoutCaptureEngine
 import com.example.shoppinghub.data.integration.PlatformSnapshotEvidence
 import com.example.shoppinghub.data.model.Order
 import com.example.shoppinghub.data.model.OrderItem
@@ -17,11 +18,144 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.time.Clock
 import java.time.Instant
+import java.time.ZoneOffset
 
 class LocalOrderRepositoryTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun doesNotPersistRefundedOrCanceledRowsFromCsvImport() = runBlocking {
+        var persisted = emptyList<Order>()
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "terminal_import.json"),
+            asyncPreload = false,
+            readOrdersOverride = { persisted },
+            writeOrdersOverride = { persisted = it },
+        )
+        val csv = """platform,orderId,title,amount,status,createdAt
+京东,JD-REFUND,无线鼠标,99.00,已退款,2026-12-01
+京东,JD-CANCEL,手机支架,29.00,已取消,2026-12-01
+京东,JD-ACTIVE,键盘腕托,39.00,运输中,2026-12-01
+"""
+
+        val result = repository.importCsv(csv)
+
+        assertEquals(listOf("ORDER-JD-JD-ACTIVE"), result.orders.map { it.id })
+        assertEquals(listOf("ORDER-JD-JD-ACTIVE"), repository.snapshotOrders().map { it.id })
+        assertEquals(2, result.skippedRows)
+    }
+
+    @Test
+    fun screenshotSaveRejectsNewRefundedOrCanceledOrdersButUpdatesExistingOrders() {
+        var persisted = emptyList<Order>()
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "screenshot_terminal.json"),
+            asyncPreload = false,
+            readOrdersOverride = { persisted },
+            writeOrdersOverride = { persisted = it },
+        )
+        val refunded = detailSyncOrder("SCREENSHOT-REFUND", OrderStatus.REFUNDED).copy(
+            id = "ORDER-PDD-SCREENSHOT-REFUND",
+        )
+        val canceled = detailSyncOrder("SCREENSHOT-CANCEL", OrderStatus.CANCELED).copy(
+            id = "ORDER-PDD-SCREENSHOT-CANCEL",
+        )
+
+        assertEquals(false, repository.saveOrder(refunded))
+        assertEquals(false, repository.saveOrder(canceled))
+        assertEquals(emptyList<Order>(), repository.snapshotOrders())
+        assertEquals(emptyList<Order>(), persisted)
+
+        val existing = detailSyncOrder("SCREENSHOT-EXISTING")
+        assertEquals(true, repository.saveOrder(existing))
+        assertEquals(true, repository.saveOrder(existing.copy(status = OrderStatus.REFUNDED)))
+        assertEquals(OrderStatus.REFUNDED, repository.findOrderById(existing.id)?.status)
+    }
+
+    @Test
+    fun accessibilityCaptureRejectsNewTerminalOrdersAndUpdatesMatchingExistingOrder() {
+        var persisted = emptyList<Order>()
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "accessibility_terminal.json"),
+            asyncPreload = false,
+            readOrdersOverride = { persisted },
+            writeOrdersOverride = { persisted = it },
+        )
+        val engine = CheckoutCaptureEngine(
+            Clock.fixed(Instant.parse("2026-12-05T08:00:00Z"), ZoneOffset.UTC),
+        )
+        val capturedOrders = listOf(
+            "JDREFUND123456" to ("已退款" to OrderStatus.REFUNDED),
+            "JDCANCEL123456" to ("交易关闭" to OrderStatus.CANCELED),
+        ).map { (number, status) ->
+            val captured = engine.onScreenContent(
+                packageName = "com.jingdong.app.mall",
+                className = "com.jd.order.OrderDetailActivity",
+                rawLines = listOf(
+                    "京东订单详情",
+                    "订单编号：$number",
+                    "商品名称：无线鼠标",
+                    "实付款：¥99.00",
+                    status.first,
+                ),
+            )
+            assertEquals(status.second, captured?.status)
+            requireNotNull(captured)
+        }
+
+        capturedOrders.forEach { captured ->
+            val (_, newlyCreated) = repository.upsertCapturedOrderWithMeta(captured)
+            assertEquals(false, newlyCreated)
+        }
+        assertEquals(emptyList<Order>(), repository.snapshotOrders())
+        assertEquals(emptyList<Order>(), persisted)
+
+        val refunded = capturedOrders.first()
+        val existing = Order(
+            id = "ORDER-JD-${refunded.orderNumber}",
+            platform = ShoppingPlatform.JD,
+            title = "无线鼠标",
+            items = listOf(OrderItem("无线鼠标")),
+            totalAmountFen = 9900L,
+            status = OrderStatus.TO_SHIP,
+            createdAt = Instant.parse("2026-12-05T07:00:00Z"),
+        )
+        repository.saveOrder(existing)
+        val (_, newlyCreated) = repository.upsertCapturedOrderWithMeta(refunded)
+
+        assertEquals(false, newlyCreated)
+        assertEquals(OrderStatus.REFUNDED, repository.findOrderById(existing.id)?.status)
+        assertEquals(listOf(OrderStatus.REFUNDED), repository.snapshotOrders().map { it.status })
+    }
+
+    @Test
+    fun updatesExistingOrderToRefundedWithoutAddingItAsANewImport() = runBlocking {
+        var persisted = emptyList<Order>()
+        val repository = LocalOrderRepository(
+            storageFile = File(tempFolder.root, "terminal_transition.json"),
+            asyncPreload = false,
+            readOrdersOverride = { persisted },
+            writeOrdersOverride = { persisted = it },
+        )
+        val activeCsv = """platform,orderId,title,amount,status,createdAt
+京东,JD-REFUND-TRANSITION,无线鼠标,99.00,运输中,2026-12-01
+"""
+        val refundedCsv = """platform,orderId,title,amount,status,createdAt
+京东,JD-REFUND-TRANSITION,无线鼠标,99.00,已退款,2026-12-01
+"""
+        val existing = repository.importCsv(activeCsv).orders.single()
+
+        val terminalResult = repository.importCsv(refundedCsv)
+        val stored = repository.observeOrders().first().single()
+
+        assertEquals(emptyList<Order>(), terminalResult.orders)
+        assertEquals(1, terminalResult.updatedCount)
+        assertEquals(existing.id, stored.id)
+        assertEquals(OrderStatus.REFUNDED, stored.status)
+    }
 
     @Test
     fun completeAccountSnapshotRemovesOnlyItsPreviouslySyncedOrders() = runBlocking {

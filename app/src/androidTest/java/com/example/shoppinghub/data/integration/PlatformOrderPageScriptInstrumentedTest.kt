@@ -23,6 +23,29 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(AndroidJUnit4::class)
 class PlatformOrderPageScriptInstrumentedTest {
     @Test
+    fun jdDetailExposesViewLogisticsTargetWithoutTreatingTraceAsAddress() {
+        val orderNumber = "JD2026120500012345"
+        val html = """
+            <html><body><main class="order-detail" data-order-id="$orderNumber">
+              <div>订单号：$orderNumber</div>
+              <div>商品名称：智能物流收纳箱</div>
+              <div>实付款 ¥49.00</div><div>运输中</div>
+              <div>陕西省西安市未央区凤城八路100号，包裹已到达转运中心</div>
+              <a href="/order/track?orderId=$orderNumber">查看物流</a>
+            </main></body></html>
+        """.trimIndent()
+
+        val payload = evaluate(
+            html = html,
+            baseUrl = "https://details.jd.com/normal/item.action?orderid=$orderNumber",
+            script = PlatformOrderPageScript.EXTRACT_ACTIVE_DETAIL_PAGE_SCRIPT,
+        )
+
+        assertEquals("https://details.jd.com/order/track?orderId=$orderNumber", payload.optString("logisticsUrl"))
+        assertEquals("", payload.optString("shippingAddress"))
+    }
+
+    @Test
     fun completeOrderScopeRequiresExplicitAllTabAndLastPageEvidence() {
         listOf(ShoppingPlatform.TAOBAO, ShoppingPlatform.PDD).forEach { platform ->
             val payload = evaluate(

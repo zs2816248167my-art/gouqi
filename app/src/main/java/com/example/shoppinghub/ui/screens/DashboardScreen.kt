@@ -75,6 +75,7 @@ fun DashboardScreen(
     onConnectPlatform: (ShoppingPlatform) -> Unit = {},
     onOpenSyncSettings: () -> Unit = {},
     onOpenPhoneLookup: () -> Unit = {},
+    onOpenPickupCodeLookup: () -> Unit = {},
     onNavigateToOrders: () -> Unit = {},
     onMarkPickedUp: (Order) -> Unit,
     onCopied: (String) -> Unit,
@@ -230,6 +231,7 @@ fun DashboardScreen(
                             onConnectPlatform = onConnectPlatform,
                             onOpenSyncSettings = onOpenSyncSettings,
                             onOpenPhoneLookup = onOpenPhoneLookup,
+                            onOpenPickupCodeLookup = onOpenPickupCodeLookup,
                             modifier = Modifier.weight(1f).fillMaxHeight(),
                         )
                     }
@@ -262,6 +264,7 @@ fun DashboardScreen(
                         onConnectPlatform = onConnectPlatform,
                         onOpenSyncSettings = onOpenSyncSettings,
                         onOpenPhoneLookup = onOpenPhoneLookup,
+                        onOpenPickupCodeLookup = onOpenPickupCodeLookup,
                     )
                 }
             }

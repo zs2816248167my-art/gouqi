@@ -39,6 +39,17 @@ object SyncPolicy {
         return nowMillis - lastSyncAt >= intervalMs.coerceAtLeast(1_000L)
     }
 
+    fun isNotificationSyncDue(
+        isConnected: Boolean,
+        needsRelogin: Boolean,
+        lastNotificationSyncAt: Long,
+        nowMillis: Long,
+    ): Boolean {
+        if (!isConnected || needsRelogin) return false
+        return lastNotificationSyncAt <= 0L ||
+            nowMillis - lastNotificationSyncAt >= NOTIFICATION_SYNC_DEBOUNCE_MS
+    }
+
     fun shouldConfirmAuthFailure(consecutiveFailures: Int): Boolean =
         consecutiveFailures >= AUTH_FAILURE_CONFIRM_TICKS
 

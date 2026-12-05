@@ -9,6 +9,23 @@ import java.time.ZoneId
 
 class OrderCsvImporterTest {
     @Test
+    fun skipsRefundedAndCanceledOrdersWhileKeepingOrdersInAfterSale() {
+        val csv = """platform,orderId,title,amount,status,createdAt
+京东,JD-REFUND,无线鼠标,99.00,已退款,2026-12-01
+京东,JD-CANCEL,手机支架,29.00,已取消,2026-12-01
+京东,JD-AFTERSALE,键盘腕托,39.00,售后中,2026-12-01
+"""
+
+        val result = OrderCsvImporter.parse(csv, ZoneId.of("Asia/Shanghai"))
+
+        assertEquals(1, result.orders.size)
+        assertEquals(2, result.skippedRows)
+        assertEquals(OrderStatus.AFTER_SALE, result.orders.single().status)
+        assertEquals(listOf(OrderStatus.REFUNDED, OrderStatus.CANCELED), result.terminalOrders.map { it.status })
+        assertTrue(result.errors.all { it.contains("已退款") || it.contains("已取消") })
+    }
+
+    @Test
     fun preservesPendingPickupOnRoundTripAndUsesLatestTraceToClearHistoricalCode() {
         val csv = """platform,orderId,title,amount,status,createdAt,carrier,trackingNo,pickupCode,pickupStation,event,eventAt
 淘宝,TB-PICKUP,待领取商品,19.90,待签收,2026-12-01,中通快递,ZT123456789012,,阳光花园菜鸟驿站,包裹已到达阳光花园菜鸟驿站,2026-12-01 10:00:00

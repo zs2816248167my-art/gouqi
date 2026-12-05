@@ -111,7 +111,7 @@ object OrderAnalytics {
         val pendingPickupOrders = mutableListOf<Order>()
 
         orders.forEach { order ->
-            val countAmount = order.status != OrderStatus.CANCELED
+            val countAmount = !order.status.isRefundedOrCanceled
             if (countAmount) {
                 totalAmountFen += order.totalAmountFen
                 if (order.createdAt >= cutoff30) {
@@ -161,7 +161,7 @@ object OrderAnalytics {
         pendingPickupOrders.sortByDescending(Order::createdAt)
 
         val totalCount = orders.size
-        val validSpendCount = (totalCount - canceledCount).coerceAtLeast(0)
+        val validSpendCount = orders.count { !it.status.isRefundedOrCanceled }
         val averageOrderAmountFen = if (validSpendCount > 0) totalAmountFen / validSpendCount else 0L
         val activeInProgressCount = toPayCount + toShipCount + shippingCount + pendingPickupStatusCount + afterSaleCount
         val fulfillmentRate = if (totalCount > 0) deliveredCount.toFloat() / totalCount.toFloat() else 0f

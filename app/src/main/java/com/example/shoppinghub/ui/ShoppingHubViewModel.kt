@@ -42,6 +42,7 @@ import kotlin.coroutines.resume
 
 data class ShoppingHubUiState(
     val orders: List<Order> = emptyList(),
+    val shipmentLookupOrders: List<Order> = emptyList(),
     val totalStoredOrderCount: Int = 0,
     val metrics: DashboardMetrics = OrderAnalytics.computeDashboardMetrics(emptyList()),
     val dashboardViewMetrics: DashboardMetrics = OrderAnalytics.computeDashboardMetrics(emptyList()),
@@ -74,6 +75,17 @@ data class ShoppingHubUiState(
     val accessibilityCaptureCount: Int = 0,
     val trackingConfig: ExpressTrackingConfig = ExpressTrackingConfig(),
     val enrichingOrderIds: Set<String> = emptySet(),
+)
+
+data class PickupCodeLookupUiResult(
+    val success: Boolean,
+    val message: String,
+    val carrierName: String = "",
+    val trackingNo: String = "",
+    val pickupCode: String? = null,
+    val pickupStation: String? = null,
+    val latestEvent: String? = null,
+    val linkedOrderTitle: String? = null,
 )
 
 private data class FilterState(
@@ -152,6 +164,7 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
         val ordersFilteredAmountFen = ordersFiltered.sumOf { it.totalAmountFen }
         ShoppingHubUiState(
             orders = visibleOrders,
+            shipmentLookupOrders = orders.filter { !it.isDemo && !it.shipment?.trackingNo.isNullOrBlank() },
             totalStoredOrderCount = orders.count { it.status != OrderStatus.CANCELED },
             metrics = metrics,
             dashboardViewMetrics = dashboardViewMetrics,
@@ -418,6 +431,79 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    /** 按单号查询取件码；若指定订单或能按单号匹配订单，则把查询结果合并回商品物流信息。 */
+    fun queryPickupCode(
+        trackingNo: String,
+        carrierName: String = "",
+        targetOrderId: String? = null,
+        onResult: (PickupCodeLookupUiResult) -> Unit,
+    ) {
+        val cleanTracking = trackingNo.trim()
+        if (cleanTracking.length < 6) {
+            onResult(PickupCodeLookupUiResult(false, "请输入有效的运单号", trackingNo = cleanTracking))
+            return
+        }
+        val config = localSettingsState.value.trackingConfig
+        if (!config.isConfigured()) {
+            onResult(PickupCodeLookupUiResult(false, "请先在设置中配置快递100或快递鸟 API", trackingNo = cleanTracking))
+            return
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ExpressTrackingClient.query(config, carrierName.trim(), cleanTracking)
+                }.getOrElse { error ->
+                    ExpressQueryResult(false, errorMessage = error.message ?: "取件码查询失败")
+                }
+            }
+            val shipment = result.shipment
+            if (!result.success || shipment == null) {
+                onResult(
+                    PickupCodeLookupUiResult(
+                        success = false,
+                        message = result.errorMessage ?: "取件码查询失败",
+                        carrierName = carrierName.trim(),
+                        trackingNo = cleanTracking,
+                    ),
+                )
+                return@launch
+            }
+
+            val linked = withContext(Dispatchers.IO) {
+                val candidate = targetOrderId?.let(repository::findOrderById)
+                    ?: repository.snapshotOrders().firstOrNull {
+                        it.shipment?.trackingNo.equals(cleanTracking, ignoreCase = true)
+                    }
+                val matchingCandidate = candidate?.takeIf {
+                    it.shipment?.trackingNo.equals(cleanTracking, ignoreCase = true)
+                }
+                val saved = matchingCandidate?.let {
+                    repository.updateOrderShipment(it.id, shipment, result.suggestedStatus)
+                } == true
+                matchingCandidate to saved
+            }
+            val pickupCode = shipment.pickupCode
+            val message = when {
+                pickupCode.isNullOrBlank() && linked.second -> "查询成功，但轨迹中暂未包含取件码；已更新商品物流"
+                pickupCode.isNullOrBlank() -> "查询成功，但轨迹中暂未包含取件码"
+                linked.second -> "已获取取件码并写回商品信息"
+                else -> "已获取取件码"
+            }
+            onResult(
+                PickupCodeLookupUiResult(
+                    success = true,
+                    message = message,
+                    carrierName = shipment.displayCarrier ?: carrierName.trim(),
+                    trackingNo = shipment.trackingNo.ifBlank { cleanTracking },
+                    pickupCode = pickupCode,
+                    pickupStation = shipment.pickupStation,
+                    latestEvent = shipment.events.firstOrNull()?.description,
+                    linkedOrderTitle = linked.first?.title?.takeIf { linked.second },
+                ),
+            )
+        }
+    }
+
     private suspend fun enrichOrder(order: Order, force: Boolean): Pair<Boolean, String>? {
         if (order.isDemo || order.status == OrderStatus.CANCELED) return null
         if (order.id in enrichingOrderIdsFlow.value) return null
@@ -474,15 +560,16 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
                 return false
             }
 
-            // 有单号时先走实时接口，结果立即落盘，详情网页只补仍缺失的信息。
-            val missing = repository.getOrderMissingInfo(currentOrder)
-            if (force || missing.needLogistics || TrackingRefreshPolicy.needsTrackingRefresh(currentOrder)) {
+            // 缺少取件码时先让已连接平台补查，仍缺少时再用轨迹 API 兜底。
+            val missingPickupCode = TrackingRefreshPolicy.needsPickupCodeLookup(currentOrder)
+            if (force || (TrackingRefreshPolicy.needsTrackingRefresh(currentOrder) && !missingPickupCode)) {
                 apiUpdated = refreshApi(currentOrder)
             }
             currentOrder = withContext(Dispatchers.IO) { repository.findOrderById(order.id) } ?: return null
             val remaining = repository.getOrderMissingInfo(currentOrder)
-            val needsPickup = currentOrder.status == OrderStatus.PENDING_PICKUP &&
-                (currentOrder.shipment?.pickupCode.isNullOrBlank() || currentOrder.shipment?.pickupStation.isNullOrBlank())
+            val needsPickupCode = TrackingRefreshPolicy.needsPickupCodeLookup(currentOrder)
+            val needsPickup = needsPickupCode ||
+                (currentOrder.status == OrderStatus.PENDING_PICKUP && currentOrder.shipment?.pickupStation.isNullOrBlank())
             val needsLogistics = force || TrackingRefreshPolicy.needsTrackingRefresh(currentOrder) || remaining.needLogistics
             if (canQueryPlatform && (remaining.needAddress || remaining.needImage || needsPickup || (!apiUpdated && needsLogistics))) {
                 val webResult = suspendCancellableCoroutine<Pair<Boolean, String>> { continuation ->
@@ -498,7 +585,12 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
                 if (!apiUpdated) message = webResult.second
                 currentOrder = withContext(Dispatchers.IO) { repository.findOrderById(order.id) } ?: return null
                 // 网页超时不再禁止接口兜底；网页新补出的单号也能立即查询。
-                if (!apiUpdated && needsLogistics) refreshApi(currentOrder)
+                if (!apiUpdated && (needsLogistics || TrackingRefreshPolicy.needsPickupCodeLookup(currentOrder))) {
+                    if (refreshApi(currentOrder)) updated = true
+                }
+            }
+            if (!apiUpdated && TrackingRefreshPolicy.needsPickupCodeLookup(currentOrder)) {
+                if (refreshApi(currentOrder)) updated = true
             }
             return updated to message
         } catch (error: Exception) {
@@ -550,19 +642,19 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
         repository.exportCsv(includeDemo = includeDemo)
     }
 
-    fun saveOrder(order: Order, onComplete: () -> Unit) {
+    fun saveOrder(order: Order, onComplete: (Boolean) -> Unit) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { repository.saveOrder(order) }
-            onComplete()
+            val saved = withContext(Dispatchers.IO) { repository.saveOrder(order) }
+            onComplete(saved)
         }
     }
 
     /** 导入截图识别出的订单：若本机已有同订单号或同运单号订单则自动合并补全，并按需刷新快递轨迹 */
-    fun importScreenshotOrder(order: Order, onComplete: (Order, Boolean) -> Unit) {
+    fun importScreenshotOrder(order: Order, onComplete: (Order?, Boolean) -> Unit) {
         viewModelScope.launch {
             val (savedOrder, mergedExisting) = withContext(Dispatchers.IO) {
                 repository.ensureLoaded()
-                val currentOrders = uiState.value.orders
+                val currentOrders = repository.snapshotOrders()
                 val orderNo = order.displayOrderNumber()
                 val trackNo = order.shipment?.trackingNo.orEmpty().trim()
                 val existing = currentOrders.firstOrNull { candidate ->
@@ -610,21 +702,24 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
                         title = if (existing.title.contains("包裹")) order.title else existing.title,
                         items = mergedItems,
                         totalAmountFen = if (existing.totalAmountFen > 0L) existing.totalAmountFen else order.totalAmountFen,
-                        status = if (existing.status == OrderStatus.DELIVERED) OrderStatus.DELIVERED else order.status,
+                        status = when {
+                            order.status.isRefundedOrCanceled -> order.status
+                            existing.status.isRefundedOrCanceled -> existing.status
+                            existing.status == OrderStatus.DELIVERED -> OrderStatus.DELIVERED
+                            else -> order.status
+                        },
                         shipment = mergedShipment,
                         shippingAddress = existing.shippingAddress ?: order.shippingAddress,
                         isDemo = false,
                     )
-                    repository.saveOrder(merged)
-                    merged to true
+                    if (repository.saveOrder(merged)) merged to true else null to false
                 } else {
-                    repository.saveOrder(order)
-                    order to false
+                    if (repository.saveOrder(order)) order to false else null to false
                 }
             }
             onComplete(savedOrder, mergedExisting)
-            val trackingNo = savedOrder.shipment?.trackingNo.orEmpty().trim()
-            if (trackingNo.isNotBlank() && localSettingsState.value.trackingConfig.isConfigured()) {
+            val trackingNo = savedOrder?.shipment?.trackingNo.orEmpty().trim()
+            if (savedOrder != null && trackingNo.isNotBlank() && localSettingsState.value.trackingConfig.isConfigured()) {
                 autoEnrichOrder(savedOrder, force = false)
             }
         }

@@ -117,6 +117,28 @@ class LocalOrderRepository internal constructor(
         val result = OrderCsvImporter.parse(csv)
         val current = orders.value.associateByTo(linkedMapOf()) { it.id }
         var updatedCount = 0
+        var terminalUpdated = false
+        result.terminalOrders.forEach { incoming ->
+            val existing = current[incoming.id] ?: return@forEach
+            if (existing.platform != incoming.platform) return@forEach
+            if (fromWebSync) {
+                if (incoming.id in localOnlyOrderIds) return@forEach
+                val incomingAccount = syncAccountKey?.takeIf(String::isNotBlank)
+                val existingAccount = platformOrderAccounts[incoming.id].orEmpty()
+                if (incomingAccount != null && existingAccount.isNotBlank() && existingAccount != incomingAccount) {
+                    return@forEach
+                }
+            }
+            val updatedExisting = existing.copy(
+                status = incoming.status,
+                shipment = existing.shipment?.copy(state = incoming.status.label),
+            )
+            if (updatedExisting != existing) {
+                current[incoming.id] = updatedExisting
+                updatedCount++
+                terminalUpdated = true
+            }
+        }
         result.orders.forEach { incoming ->
             // 用户主动导入或平台再次明确返回订单，允许恢复此前删除的记录。
             deletedPlatformOrderIds.remove(incoming.id)
@@ -259,7 +281,7 @@ class LocalOrderRepository internal constructor(
             }
         }
         val updated = current.values.map(::resolveOrderShipment).sortedByDescending(Order::createdAt)
-        if (result.orders.isNotEmpty()) {
+        if (result.orders.isNotEmpty() || terminalUpdated) {
             orders.value = updated
             saveOrders(updated)
         }
@@ -272,9 +294,11 @@ class LocalOrderRepository internal constructor(
         OrderCsvImporter.export(target)
     }
 
-    fun saveOrder(order: Order) = synchronized(lock) {
+    fun saveOrder(order: Order): Boolean = synchronized(lock) {
         ensureLoadedLocked()
         val existing = orders.value.firstOrNull { it.id == order.id }
+        if (existing == null && order.status.isRefundedOrCanceled) return@synchronized false
+
         // 编辑已归属账号的平台订单时保留来源，确保后续仍能跟随平台删除。
         if (existing?.platform != order.platform || platformOrderAccounts[order.id].isNullOrBlank()) {
             localOnlyOrderIds += order.id
@@ -288,6 +312,7 @@ class LocalOrderRepository internal constructor(
             .sortedByDescending(Order::createdAt)
         orders.value = updated
         saveOrders(updated)
+        true
     }
 
     fun updateOrderStatus(
@@ -408,6 +433,19 @@ class LocalOrderRepository internal constructor(
             if (recentTemp != null) {
                 baseOrder = recentTemp
             }
+        }
+
+        if (baseOrder == null && captured.status.isRefundedOrCanceled) {
+            return@synchronized Order(
+                id = targetId,
+                platform = captured.platform,
+                title = captured.title,
+                items = captured.items,
+                totalAmountFen = captured.totalAmountFen,
+                status = captured.status,
+                createdAt = captured.createdAt,
+                shippingAddress = captured.shippingAddress,
+            ) to false
         }
 
         val isNewlyCreated = baseOrder == null
