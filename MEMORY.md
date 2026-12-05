@@ -64,4 +64,6 @@
 - 2026-12-05：发布前代码审查发现京东物流链接提取对 `NodeList.find` 的调用不兼容；改用项目既有的 `Array.from(...).find(...)`，对应 Android WebView 仪器测试通过。
 - 2026-12-05：`testDebugUnitTest` 141 项通过，`connectedDebugAndroidTest` 36 项通过，`assembleRelease` 成功；`git diff --check` 通过，高置信度密钥特征扫描 0 命中。
 - 发布工作流将校验 GitHub Secrets 中的固定正式签名证书，并创建带 `gouqi-v0.1.10-android.apk` 的 Release；本地未配置正式签名时，`assembleRelease` 使用项目现有的 Debug 签名回退，仅用于构建验证。
-- 当前待办：提交并推送 `main`，等待 GitHub Actions 完成，再核验 Release、APK 和工作流状态。
+- 2026-12-05 05:34 UTC（香港时间 13:34）：提交 `e63e7abd8497ab2cb39a1f952a40d9ad79caed92` 已推送到 `main`；GitHub Actions run `47484164602` 全部步骤成功，包含固定签名证书校验、云端单测与正式 APK 构建、Release 上传。
+- 已发布 GitHub Release：<https://github.com/zs2816248167my-art/gouqi/releases/tag/v0.1.10>，版本标签指向发布代码提交 `e63e7abd8497ab2cb39a1f952a40d9ad79caed92`。
+- 正式安装包：`gouqi-v0.1.10-android.apk`；GitHub 资产 SHA-256：`2d14a314f340443a34b685aef5bb655210052f4b7b6d82ea3ef483ed91e91bd9`。
