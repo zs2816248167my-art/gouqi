@@ -139,5 +139,16 @@
 - 修正品牌开机动画仪器测试：Android 17 AVD 上系统无障碍快照无法稳定覆盖短暂动画；测试改为等待自然完成回调、向右上角“跳过”按钮注入真实触摸，并保留滚轮数字无障碍语义断言。
 - 发布说明涵盖订单解析/物流补全、终态过滤与统计、物流刷新状态、首页和动效改进；README 示例 APK 同步到 `v0.1.11`。
 - 验证（已实测通过）：`testDebugUnitTest` 146 项全部通过；Android Studio AVD `MusicPlus_API37` 上 `connectedDebugAndroidTest` 40 项全部通过（0 失败、0 跳过）。
-- 当前阶段：本地发布元数据已更新，尚待 Release 构建、APK 签名核验、推送 `main` 并确认 GitHub Actions 创建正式 Release。
+- 发布结果：已构建并核验 Release APK，已推送至 GitHub `main`（`cab72ec`、`16234be`），GitHub Actions 运行 `48306531552` 于 2026-12-09 成功完成，并已创建正式版 `v0.1.11`（非草稿、非预发布）。
 - GitHub Actions 首次运行 `48303874812` 在“运行单测并构建正式 APK”步骤失败；签名 Secrets 与证书检查通过。匿名页面/API 不提供完整私有运行日志（API 返回 403），为下一次 CI 在失败时增加经过筛选的 Gradle 根因摘要，便于继续定位；首次失败运行未创建 Release。
+
+
+## 2026-12-09 发布取消请求（Codex）
+
+- 用户提出取消时，GitHub Actions `48306531552` 已完成且结论为 `success`；`v0.1.11` 正式 Release 已公开，无法再取消该运行。
+- 未删除 Release、标签或回滚已推送提交；若用户要求撤下正式版，需先确认撤下范围。
+
+## 2026-12-09 v0.1.12 同步与发布（Antigravity）
+
+- 用户确认将本地更新同步到 GitHub 并递增发布新版本 `v0.1.12`（`versionCode = 13`）。
+- 同步更新 `app/build.gradle.kts`、`README.md` 示例安装包名、`.github/workflows/release.yml` 发布说明及 `MEMORY.md`，推送 `main` 触发 GitHub Actions 自动构建正式签名 APK 并创建 Release。
