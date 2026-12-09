@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -593,6 +594,51 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
         assertEquals("京东物流", updated.shipment?.company)
         assertEquals("JDX888999000", updated.shipment?.trackingNo)
         assertEquals("青轴", updated.items.single().variant)
+    }
+
+    @Test
+    fun replacesInvalidJdTraceAddressAndPreservesRepeatedFullTimelineEvents() = runBlocking {
+        val storageFile = File(tempFolder.root, "jd_trace_patch.json")
+        var persistedOrders = listOf(
+            Order(
+                id = "ORDER-JD-JD2026120500012345",
+                platform = ShoppingPlatform.JD,
+                title = "智能物流收纳箱",
+                items = listOf(OrderItem("智能物流收纳箱")),
+                totalAmountFen = 4900,
+                status = OrderStatus.SHIPPING,
+                createdAt = Instant.parse("2026-12-03T13:26:00Z"),
+                shippingAddress = "您的订单已送达至北京市海淀区中关村大街1号（张先生）",
+                shipment = Shipment("京东物流", "", "运输中"),
+            ),
+        )
+        val repository = LocalOrderRepository(
+            storageFile = storageFile,
+            asyncPreload = false,
+            readOrdersOverride = { persistedOrders },
+            writeOrdersOverride = { persistedOrders = it },
+        )
+        assertTrue(repository.getOrderMissingInfo(persistedOrders.single()).needAddress)
+        val repeatedDescription = "您的订单正在派送中，请保持电话畅通"
+        val firstEvent = ShipmentEvent(repeatedDescription, occurredAt = Instant.parse("2026-12-04T00:55:54Z"))
+        val secondEvent = ShipmentEvent(repeatedDescription, occurredAt = Instant.parse("2026-12-03T23:55:28Z"))
+
+        val patchedCount = repository.applyDetailPatches(
+            platform = ShoppingPlatform.JD,
+            patches = listOf(
+                OrderDetailPatch(
+                    orderNumber = "JD2026120500012345",
+                    shippingAddress = "广东省深圳市南山区科技路88号（李先生 138****1234）",
+                    carrier = "京东物流",
+                    events = listOf(firstEvent, secondEvent),
+                ),
+            ),
+        )
+
+        assertEquals(1, patchedCount)
+        val updated = repository.observeOrders().first().single()
+        assertEquals("广东省深圳市南山区科技路88号（李先生 138****1234）", updated.shippingAddress)
+        assertEquals(2, updated.shipment?.events?.size)
     }
 
     @Test

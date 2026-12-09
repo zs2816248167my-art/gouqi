@@ -1,6 +1,7 @@
 package com.example.shoppinghub.ui.components
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
@@ -25,6 +26,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -54,14 +56,20 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,36 +82,156 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.toYuan
+import com.example.shoppinghub.ui.theme.LinearColors
 import com.example.shoppinghub.ui.theme.LinearHaptics
 import com.example.shoppinghub.ui.theme.LinearTheme
 import com.example.shoppinghub.ui.theme.LinearTokens
 import com.example.shoppinghub.ui.theme.TabularNumberStyle
 import com.example.shoppinghub.ui.theme.appleGlassBorder
+import dev.chrisbanes.haze.HazeDefaults
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.hazeChild
 import kotlinx.coroutines.delay
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 
 private val IntegerGroupingFormatter = DecimalFormat("#,##0", DecimalFormatSymbols(Locale.US))
+
+/**
+ * 统一 Apple Liquid Glass 背景模糊修饰符：
+ * 当提供 [hazeState] 时叠加 Haze 实时背景磨砂与玻璃质感；独立预览或无源时平滑回退为 [fallbackColor]。
+ */
+fun Modifier.liquidGlassSurface(
+    hazeState: HazeState?,
+    colors: LinearColors,
+    shape: Shape = RectangleShape,
+    fallbackColor: Color = colors.glassBg,
+    blurRadius: Dp = 22.dp,
+): Modifier {
+    if (hazeState == null) {
+        return this
+            .clip(shape)
+            .background(fallbackColor)
+    }
+    val tintColor = colors.glassBg.copy(alpha = if (colors.isDark) 0.72f else 0.78f)
+    val style = HazeDefaults.style(
+        backgroundColor = colors.canvasBg,
+        tint = HazeTint(tintColor),
+        blurRadius = blurRadius,
+        noiseFactor = 0.06f,
+    )
+    return this
+        .clip(shape)
+        .hazeChild(
+            state = hazeState,
+            style = style,
+        )
+}
+
+/**
+ * 液态玻璃质感下拉刷新容器：顶部拉出胶囊流光同步环，触发刷新时联动触觉反馈。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LinearPullToRefreshBox(
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val colors = LinearTheme.colors
+    val view = LocalView.current
+    val pullState = rememberPullToRefreshState()
+
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = {
+            LinearHaptics.confirm(view)
+            onRefresh()
+        },
+        state = pullState,
+        modifier = modifier,
+        indicator = {
+            val fraction = pullState.distanceFraction.coerceIn(0f, 1.35f)
+            if (fraction > 0.02f || isRefreshing) {
+                val scale = if (isRefreshing) 1f else (0.65f + 0.35f * fraction.coerceAtMost(1f))
+                val alpha = if (isRefreshing) 1f else fraction.coerceIn(0f, 1f)
+                val translateY = if (isRefreshing) 14.dp else (fraction.coerceAtMost(1.2f) * 26f - 10f).dp
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 6.dp)
+                        .graphicsLayer {
+                            translationY = translateY.toPx()
+                            scaleX = scale
+                            scaleY = scale
+                            this.alpha = alpha
+                        }
+                        .shadow(10.dp, CircleShape, ambientColor = colors.accent.copy(alpha = 0.25f))
+                        .clip(CircleShape)
+                        .background(colors.glassBg)
+                        .border(appleGlassBorder(colors, accentBorder = colors.accentBright.copy(alpha = 0.45f)), CircleShape)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (isRefreshing) {
+                        SpinningSyncIcon(isSpinning = true, tint = colors.accentBright, size = 14.dp)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Sync,
+                            contentDescription = null,
+                            tint = if (fraction >= 1f) colors.mint else colors.accentBright,
+                            modifier = Modifier
+                                .size(14.dp)
+                                .graphicsLayer { rotationZ = fraction * 220f },
+                        )
+                    }
+                    Text(
+                        text = when {
+                            isRefreshing -> "正在同步…"
+                            fraction >= 1f -> "松手立即刷新"
+                            else -> "下拉同步订单"
+                        },
+                        color = colors.ink,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+        },
+        content = content,
+    )
+}
 
 /**
  * 物理弹簧按压缩放修饰符：按下时微缩并顺滑回弹。
@@ -271,7 +399,80 @@ fun AppleIconBadge(
 }
 
 /**
- * 金额滚动数字文本，使用等宽数字排版并保持最终分值精度无误差。
+ * Apple Wallet 风格逐位数字滚轮内部行：按从右向左槽位对齐，仅对变化数位执行方向感知垂直滚动。
+ */
+@Composable
+private fun RollingNumericText(
+    formattedText: String,
+    numericValue: Long,
+    color: Color,
+    style: TextStyle,
+    modifier: Modifier = Modifier,
+    letterSpacing: TextUnit = TextUnit.Unspecified,
+) {
+    var previousValue by remember { mutableLongStateOf(numericValue) }
+    val isIncreasing = remember(numericValue) {
+        val inc = numericValue >= previousValue
+        previousValue = numericValue
+        inc
+    }
+    val resolvedStyle = style.merge(TabularNumberStyle).let { merged ->
+        if (letterSpacing != TextUnit.Unspecified) merged.copy(letterSpacing = letterSpacing) else merged
+    }
+
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val totalLen = formattedText.length
+        for (i in formattedText.indices) {
+            val ch = formattedText[i]
+            val slotKey = totalLen - 1 - i
+            key(slotKey) {
+                if (ch.isDigit()) {
+                    AnimatedContent(
+                        targetState = ch,
+                        transitionSpec = {
+                            val enterOffset: (Int) -> Int = { h ->
+                                if (isIncreasing) (h * 0.72f).roundToInt() else -(h * 0.72f).roundToInt()
+                            }
+                            val exitOffset: (Int) -> Int = { h ->
+                                if (isIncreasing) -(h * 0.72f).roundToInt() else (h * 0.72f).roundToInt()
+                            }
+                            (slideInVertically(
+                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+                                initialOffsetY = enterOffset,
+                            ) + fadeIn(tween(170))) togetherWith (slideOutVertically(
+                                animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+                                targetOffsetY = exitOffset,
+                            ) + fadeOut(tween(130))) using SizeTransform(clip = true)
+                        },
+                        label = "digitSlot_$slotKey",
+                    ) { targetDigit ->
+                        Text(
+                            text = targetDigit.toString(),
+                            color = color,
+                            style = resolvedStyle,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = ch.toString(),
+                        color = color,
+                        style = resolvedStyle,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 金额逐位滚轮数字文本，使用等宽数字排版并保持最终分值精度无误差。
  */
 @Composable
 fun AnimatedCurrencyText(
@@ -282,28 +483,35 @@ fun AnimatedCurrencyText(
     style: TextStyle = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Bold),
     maxLines: Int = 1,
 ) {
-    val animatedFen by animateFloatAsState(
-        targetValue = amountFen.toFloat(),
-        animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing),
-        label = "animatedCurrency",
-    )
-    val displayFen = if (abs(animatedFen - amountFen.toFloat()) < 0.8f) {
-        amountFen
-    } else {
-        animatedFen.roundToLong()
+    val yuanText = remember(amountFen) { amountFen.toYuan() }
+    val fullText = "$prefix$yuanText"
+    Row(
+        modifier = modifier.clearAndSetSemantics {
+            text = AnnotatedString(fullText)
+            contentDescription = fullText
+        },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (prefix.isNotEmpty()) {
+            Text(
+                text = prefix,
+                color = color,
+                style = style.merge(TabularNumberStyle),
+                maxLines = maxLines,
+                softWrap = false,
+            )
+        }
+        RollingNumericText(
+            formattedText = yuanText,
+            numericValue = amountFen,
+            color = color,
+            style = style,
+        )
     }
-    Text(
-        text = "$prefix${displayFen.toYuan()}",
-        color = color,
-        style = style.merge(TabularNumberStyle),
-        maxLines = maxLines,
-        overflow = TextOverflow.Ellipsis,
-        modifier = modifier,
-    )
 }
 
 /**
- * Apple Wallet 风格大小字号分离滚动金额：整数千分位大字号紧字距 + 小数部分精致微缩半透明。
+ * Apple Wallet 风格大小字号分离逐位滚轮金额：整数千分位大字号紧字距 + 小数部分精致微缩半透明。
  */
 @Composable
 fun AnimatedSplitCurrencyText(
@@ -314,52 +522,53 @@ fun AnimatedSplitCurrencyText(
     fractionFontSize: TextUnit = 22.sp,
     fontWeight: FontWeight = FontWeight.Bold,
 ) {
-    val animatedFen by animateFloatAsState(
-        targetValue = amountFen.toFloat(),
-        animationSpec = tween(durationMillis = 560, easing = FastOutSlowInEasing),
-        label = "animatedSplitCurrency",
-    )
-    val displayFen = if (abs(animatedFen - amountFen.toFloat()) < 0.8f) {
-        amountFen
-    } else {
-        animatedFen.roundToLong()
-    }
-    val sign = if (displayFen < 0) "-" else ""
-    val absFen = abs(displayFen)
-    val integerPart = IntegerGroupingFormatter.format(absFen / 100L)
-    val fractionPart = ".%02d".format(Locale.US, absFen % 100L)
+    val sign = if (amountFen < 0) "-" else ""
+    val absFen = abs(amountFen)
+    val integerPart = remember(absFen) { IntegerGroupingFormatter.format(absFen / 100L) }
+    val fractionPart = remember(absFen) { ".%02d".format(Locale.US, absFen % 100L) }
+    val fullText = "$sign$integerPart$fractionPart"
 
     Row(
-        modifier = modifier,
+        modifier = modifier.clearAndSetSemantics {
+            text = AnnotatedString(fullText)
+            contentDescription = fullText
+        },
         verticalAlignment = Alignment.Bottom,
     ) {
-        Text(
-            text = "$sign$integerPart",
+        if (sign.isNotEmpty()) {
+            Text(
+                text = sign,
+                color = color,
+                fontSize = integerFontSize,
+                fontWeight = fontWeight,
+                letterSpacing = (-0.8).sp,
+                style = TabularNumberStyle,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.alignByBaseline(),
+            )
+        }
+        RollingNumericText(
+            formattedText = integerPart,
+            numericValue = amountFen / 100L,
             color = color,
-            fontSize = integerFontSize,
-            fontWeight = fontWeight,
+            style = TextStyle(fontSize = integerFontSize, fontWeight = fontWeight),
             letterSpacing = (-0.8).sp,
-            style = TabularNumberStyle,
-            maxLines = 1,
-            softWrap = false,
             modifier = Modifier.alignByBaseline(),
         )
-        Text(
-            text = fractionPart,
+        RollingNumericText(
+            formattedText = fractionPart,
+            numericValue = amountFen,
             color = color.copy(alpha = 0.72f),
-            fontSize = fractionFontSize,
-            fontWeight = FontWeight.SemiBold,
+            style = TextStyle(fontSize = fractionFontSize, fontWeight = FontWeight.SemiBold),
             letterSpacing = (-0.2).sp,
-            style = TabularNumberStyle,
-            maxLines = 1,
-            softWrap = false,
             modifier = Modifier.alignByBaseline(),
         )
     }
 }
 
 /**
- * 整数滚动计数文本。
+ * 整数逐位滚轮计数文本。
  */
 @Composable
 fun AnimatedCountText(
@@ -370,23 +579,31 @@ fun AnimatedCountText(
     style: TextStyle = TextStyle(fontSize = 24.sp, fontWeight = FontWeight.Bold),
     maxLines: Int = 1,
 ) {
-    val animatedCount by animateFloatAsState(
-        targetValue = count.toFloat(),
-        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
-        label = "animatedCount",
-    )
-    val displayCount = if (abs(animatedCount - count.toFloat()) < 0.4f) {
-        count
-    } else {
-        animatedCount.roundToInt()
+    val countText = count.toString()
+    val fullText = "$countText$suffix"
+    Row(
+        modifier = modifier.clearAndSetSemantics {
+            text = AnnotatedString(fullText)
+            contentDescription = fullText
+        },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RollingNumericText(
+            formattedText = countText,
+            numericValue = count.toLong(),
+            color = color,
+            style = style,
+        )
+        if (suffix.isNotEmpty()) {
+            Text(
+                text = suffix,
+                color = color,
+                style = style.merge(TabularNumberStyle),
+                maxLines = maxLines,
+                softWrap = false,
+            )
+        }
     }
-    Text(
-        text = "$displayCount$suffix",
-        color = color,
-        style = style.merge(TabularNumberStyle),
-        maxLines = maxLines,
-        modifier = modifier,
-    )
 }
 
 /**
@@ -1050,7 +1267,8 @@ data class LinearNavTabSpec(
 )
 
 /**
- * Apple Liquid Glass 悬浮胶囊底栏：底部留白悬浮、斜向玻璃镜面描边与流体滑动高亮胶囊。
+ * Apple Liquid Glass 悬浮胶囊底栏：
+ * 支持 Haze 实时背景毛玻璃折射、斜向玻璃镜面描边，以及按住胶囊横向拖拽跟手切换 Tab。
  */
 @Composable
 fun FloatingGlassBottomBar(
@@ -1058,10 +1276,14 @@ fun FloatingGlassBottomBar(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    hazeState: HazeState? = null,
 ) {
     val colors = LinearTheme.colors
     val view = LocalView.current
+    val density = LocalDensity.current
     val dockShape = RoundedCornerShape(30.dp)
+    val currentSelectedIndex by rememberUpdatedState(selectedIndex)
+    val currentOnSelect by rememberUpdatedState(onSelect)
 
     Box(
         modifier = modifier
@@ -1078,8 +1300,14 @@ fun FloatingGlassBottomBar(
                     shape = dockShape,
                     ambientColor = Color.Black.copy(alpha = if (colors.isDark) 0.55f else 0.16f),
                     spotColor = Color.Black.copy(alpha = if (colors.isDark) 0.55f else 0.16f),
+                )
+                .liquidGlassSurface(
+                    hazeState = hazeState,
+                    colors = colors,
+                    shape = dockShape,
+                    fallbackColor = colors.glassBg,
                 ),
-            color = colors.glassBg,
+            color = Color.Transparent,
             border = appleGlassBorder(colors),
             shape = dockShape,
         ) {
@@ -1090,24 +1318,33 @@ fun FloatingGlassBottomBar(
                     .padding(horizontal = 6.dp, vertical = 5.dp),
             ) {
                 val tabWidth = maxWidth / tabs.size.coerceAtLeast(1)
-                val indicatorOffset by animateDpAsState(
-                    targetValue = tabWidth * selectedIndex,
-                    animationSpec = spring(dampingRatio = 0.72f, stiffness = 390f),
-                    label = "glassDockIndicator",
+                val tabWidthPx = with(density) { tabWidth.toPx() }.coerceAtLeast(1f)
+                val maxOffsetPx = (tabWidthPx * (tabs.size - 1).coerceAtLeast(0)).coerceAtLeast(0f)
+                var dragOffsetPx by remember { mutableStateOf<Float?>(null) }
+
+                val targetIndicatorPx = dragOffsetPx ?: (tabWidthPx * selectedIndex)
+                val animatedIndicatorPx by animateFloatAsState(
+                    targetValue = targetIndicatorPx,
+                    animationSpec = if (dragOffsetPx != null) {
+                        spring(dampingRatio = 0.92f, stiffness = 1200f)
+                    } else {
+                        spring(dampingRatio = 0.72f, stiffness = 390f)
+                    },
+                    label = "glassDockIndicatorPx",
                 )
 
                 // 液态玻璃流体滑动选中胶囊
                 Box(
                     modifier = Modifier
-                        .offset(x = indicatorOffset)
+                        .offset { IntOffset(animatedIndicatorPx.roundToInt(), 0) }
                         .width(tabWidth)
                         .fillMaxHeight()
                         .clip(CircleShape)
                         .background(
                             Brush.verticalGradient(
                                 listOf(
-                                    colors.accentBright.copy(alpha = if (colors.isDark) 0.24f else 0.16f),
-                                    colors.accent.copy(alpha = if (colors.isDark) 0.14f else 0.09f),
+                                    colors.accentBright.copy(alpha = if (colors.isDark) 0.26f else 0.18f),
+                                    colors.accent.copy(alpha = if (colors.isDark) 0.15f else 0.10f),
                                 ),
                             ),
                         )
@@ -1115,15 +1352,49 @@ fun FloatingGlassBottomBar(
                             width = 1.dp,
                             brush = Brush.verticalGradient(
                                 listOf(
-                                    Color.White.copy(alpha = if (colors.isDark) 0.26f else 0.55f),
-                                    colors.accentBright.copy(alpha = 0.24f),
+                                    Color.White.copy(alpha = if (colors.isDark) 0.28f else 0.58f),
+                                    colors.accentBright.copy(alpha = 0.26f),
                                 ),
                             ),
                             shape = CircleShape,
                         ),
                 )
 
-                Row(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(tabs.size, tabWidthPx) {
+                            if (tabs.size <= 1) return@pointerInput
+                            detectHorizontalDragGestures(
+                                onDragStart = { startOffset ->
+                                    val initialPx = (startOffset.x - tabWidthPx / 2f).coerceIn(0f, maxOffsetPx)
+                                    dragOffsetPx = initialPx
+                                    val hovered = ((initialPx + tabWidthPx / 2f) / tabWidthPx)
+                                        .toInt()
+                                        .coerceIn(0, tabs.lastIndex)
+                                    if (hovered != currentSelectedIndex) {
+                                        LinearHaptics.tick(view)
+                                        currentOnSelect(hovered)
+                                    }
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val currentPx = dragOffsetPx ?: (tabWidthPx * currentSelectedIndex)
+                                    val nextPx = (currentPx + dragAmount).coerceIn(0f, maxOffsetPx)
+                                    dragOffsetPx = nextPx
+                                    val hovered = ((nextPx + tabWidthPx / 2f) / tabWidthPx)
+                                        .toInt()
+                                        .coerceIn(0, tabs.lastIndex)
+                                    if (hovered != currentSelectedIndex) {
+                                        LinearHaptics.tick(view)
+                                        currentOnSelect(hovered)
+                                    }
+                                },
+                                onDragEnd = { dragOffsetPx = null },
+                                onDragCancel = { dragOffsetPx = null },
+                            )
+                        },
+                ) {
                     tabs.forEachIndexed { index, spec ->
                         val isSelected = index == selectedIndex
                         val interactionSource = remember { MutableInteractionSource() }
@@ -1180,7 +1451,14 @@ fun LinearFloatingBottomBar(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
-) = FloatingGlassBottomBar(tabs = tabs, selectedIndex = selectedIndex, onSelect = onSelect, modifier = modifier)
+    hazeState: HazeState? = null,
+) = FloatingGlassBottomBar(
+    tabs = tabs,
+    selectedIndex = selectedIndex,
+    onSelect = onSelect,
+    modifier = modifier,
+    hazeState = hazeState,
+)
 
 /**
  * 宽屏模式 Linear × Apple 玻璃侧边导航栏：带发光指示竖条、快速新建按钮与触觉反馈。

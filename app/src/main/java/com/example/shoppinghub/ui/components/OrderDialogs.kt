@@ -1,5 +1,15 @@
 package com.example.shoppinghub.ui.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -42,7 +52,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -69,6 +82,7 @@ import com.example.shoppinghub.ui.theme.TabularNumberStyle
 import com.example.shoppinghub.ui.theme.appleGlassBorder
 import com.example.shoppinghub.ui.theme.platformColor
 import com.example.shoppinghub.ui.theme.statusColor
+import kotlinx.coroutines.delay
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -350,8 +364,44 @@ fun OrderDetailDialog(
                             val sortedEvents = remember(events) {
                                 events.sortedByDescending { it.occurredAt }
                             }
+                            val isActiveTransit = !order.status.isTerminal && sortedEvents.size >= 2
+                            val flowPhase = if (isActiveTransit) {
+                                val flowTransition = rememberInfiniteTransition(label = "logisticsFlow")
+                                val phase by flowTransition.animateFloat(
+                                    initialValue = 1f,
+                                    targetValue = 0f,
+                                    animationSpec = infiniteRepeatable(
+                                        animation = tween(durationMillis = 1500, easing = LinearEasing),
+                                        repeatMode = RepeatMode.Restart,
+                                    ),
+                                    label = "logisticsFlowPhase",
+                                )
+                                phase
+                            } else {
+                                0f
+                            }
                             sortedEvents.forEachIndexed { index, event ->
-                                Row(verticalAlignment = Alignment.Top) {
+                                val nodeReveal = remember(order.id, index) {
+                                    Animatable(if (index >= 10) 1f else 0f)
+                                }
+                                LaunchedEffect(order.id, index) {
+                                    if (index < 10) {
+                                        val delayMs = index * 32L
+                                        if (delayMs > 0L) delay(delayMs)
+                                        nodeReveal.animateTo(
+                                            targetValue = 1f,
+                                            animationSpec = spring(dampingRatio = 0.80f, stiffness = 380f),
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.graphicsLayer {
+                                        val v = nodeReveal.value.coerceIn(0f, 1f)
+                                        alpha = v
+                                        translationY = (1f - v) * 10.dp.toPx()
+                                    },
+                                    verticalAlignment = Alignment.Top,
+                                ) {
                                     Column(
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         modifier = Modifier.width(16.dp),
@@ -368,12 +418,43 @@ fun OrderDetailDialog(
                                             )
                                         }
                                         if (index < sortedEvents.lastIndex) {
-                                            Box(
-                                                Modifier
-                                                    .width(1.dp)
-                                                    .height(28.dp)
-                                                    .background(colors.borderStrong),
-                                            )
+                                            if (index == 0 && isActiveTransit) {
+                                                Canvas(
+                                                    modifier = Modifier
+                                                        .width(8.dp)
+                                                        .height(28.dp),
+                                                ) {
+                                                    val xMid = size.width / 2f
+                                                    drawLine(
+                                                        color = colors.borderStrong,
+                                                        start = Offset(xMid, 0f),
+                                                        end = Offset(xMid, size.height),
+                                                        strokeWidth = 1.dp.toPx(),
+                                                    )
+                                                    val particleY = size.height * flowPhase
+                                                    drawCircle(
+                                                        brush = Brush.radialGradient(
+                                                            colors = listOf(colors.accentBright, Color.Transparent),
+                                                            center = Offset(xMid, particleY),
+                                                            radius = 4.dp.toPx(),
+                                                        ),
+                                                        radius = 4.dp.toPx(),
+                                                        center = Offset(xMid, particleY),
+                                                    )
+                                                    drawCircle(
+                                                        color = colors.accentBright,
+                                                        radius = 1.6.dp.toPx(),
+                                                        center = Offset(xMid, particleY),
+                                                    )
+                                                }
+                                            } else {
+                                                Box(
+                                                    Modifier
+                                                        .width(1.dp)
+                                                        .height(28.dp)
+                                                        .background(colors.borderStrong),
+                                                )
+                                            }
                                         }
                                     }
                                     Spacer(Modifier.width(8.dp))

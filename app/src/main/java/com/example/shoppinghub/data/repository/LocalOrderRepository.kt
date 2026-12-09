@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.shoppinghub.data.capture.CapturedCheckoutOrder
 import com.example.shoppinghub.data.importer.CsvImportResult
 import com.example.shoppinghub.data.importer.OrderCsvImporter
+import com.example.shoppinghub.data.integration.WebOrderPageParser
 import com.example.shoppinghub.data.integration.WebSyncPayloadDecoder
 import com.example.shoppinghub.data.integration.PlatformSnapshotEvidence
 import com.example.shoppinghub.data.model.Order
@@ -82,6 +83,7 @@ class LocalOrderRepository internal constructor(
 
     private val lock = Any()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
     private var loaded = false
     private val orders = MutableStateFlow<List<Order>>(emptyList())
     // 与订单写入同一份存储，避免进程中断后归属与订单内容不一致。空账号表示待重新认领的旧同步记录。
@@ -107,6 +109,9 @@ class LocalOrderRepository internal constructor(
     fun ensureLoaded() = synchronized(lock) {
         ensureLoadedLocked()
     }
+
+    /** 无锁只读检查仓储是否已完成首次磁盘加载，供冷启动屏决定是否结束等待。 */
+    fun isInitialLoaded(): Boolean = loaded
 
     fun importCsv(
         csv: String,
@@ -748,7 +753,7 @@ class LocalOrderRepository internal constructor(
     }
 
     fun getOrderMissingInfo(order: Order): OrderMissingInfo {
-        val missingAddress = order.shippingAddress.isNullOrBlank()
+        val missingAddress = !WebOrderPageParser.isValidShippingAddress(order.shippingAddress.orEmpty())
         val canHaveLogistics = order.status != OrderStatus.TO_PAY &&
             order.status != OrderStatus.CANCELED &&
             order.status != OrderStatus.TO_SHIP
@@ -875,10 +880,12 @@ class LocalOrderRepository internal constructor(
             val patchTitle = patch.title?.trim()?.takeIf { it.length >= 2 }?.take(100)
             val newTitle = if (isPlaceholderTitle && patchTitle != null) patchTitle else existing.title
 
-            val newAddress = if (existing.shippingAddress.isNullOrBlank() && !patch.shippingAddress.isNullOrBlank()) {
-                patch.shippingAddress.trim().take(120)
-            } else {
-                existing.shippingAddress
+            val patchAddress = patch.shippingAddress?.trim()?.takeIf(WebOrderPageParser::isValidShippingAddress)?.take(120)
+            val newAddress = when {
+                patchAddress == null -> existing.shippingAddress
+                existing.shippingAddress.isNullOrBlank() ||
+                    !WebOrderPageParser.isValidShippingAddress(existing.shippingAddress) -> patchAddress
+                else -> existing.shippingAddress
             }
 
             val patchTracking = patch.trackingNo?.trim()?.takeIf { it.isNotBlank() }
@@ -938,7 +945,7 @@ class LocalOrderRepository internal constructor(
                     val resolvedStation = selectMoreSpecificStation(currentShipment.pickupStation, patchPickupStation)
                     val mergedEvents = if (effectivePatchEvents.isNotEmpty()) {
                         (effectivePatchEvents + currentShipment.events)
-                            .distinctBy { it.description.trim() }
+                            .distinctBy { it.description.trim() to it.occurredAt }
                             .sortedByDescending(ShipmentEvent::occurredAt)
                     } else {
                         currentShipment.events

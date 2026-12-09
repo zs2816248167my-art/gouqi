@@ -6,4 +6,10 @@
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:navigationBarColor">#08090A</item>
     </style>
+
+    <style name="Theme.ShoppingHub.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#08090A</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/Theme.ShoppingHub</item>
+    </style>
 </resources>

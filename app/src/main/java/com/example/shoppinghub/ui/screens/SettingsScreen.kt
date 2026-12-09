@@ -112,7 +112,10 @@ fun SettingsScreen(
     isDownloadingUpdate: Boolean = false,
     downloadProgressPercent: Int? = null,
     isUpdateDownloaded: Boolean = false,
+    splashAnimEnabled: Boolean = true,
     bottomOverlayPadding: Dp = 16.dp,
+    onToggleSplashAnim: (Boolean) -> Unit = {},
+    onReplaySplashAnim: () -> Unit = {},
     onImport: () -> Unit,
     onImportScreenshot: () -> Unit = {},
     onExportOrders: () -> Unit,
@@ -794,6 +797,43 @@ fun SettingsScreen(
             }
         }
 
+        val appearanceAndMotionPanel: @Composable (Modifier) -> Unit = { panelModifier ->
+            DashboardPanel(
+                title = "界面动效与开机动画",
+                subtitle = "Liquid Glass 毛玻璃、数字滚轮与冷启动品牌动效",
+                action = {
+                    Switch(
+                        checked = splashAnimEnabled,
+                        onCheckedChange = { enabled ->
+                            LinearHaptics.tick(view)
+                            onToggleSplashAnim(enabled)
+                        },
+                        colors = switchColors,
+                    )
+                },
+                modifier = panelModifier,
+            ) {
+                Text(
+                    text = if (splashAnimEnabled) {
+                        "已开启冷启动品牌动画：打开应用时将描绘购物袋矢量路径并掠过流光进入首页（支持点击跳过）。"
+                    } else {
+                        "已关闭冷启动品牌动画：冷启动后将直接进入概览首页。"
+                    },
+                    color = colors.mutedInk,
+                    fontSize = 12.sp,
+                )
+                LinearGhostButton(
+                    onClick = {
+                        LinearHaptics.confirm(view)
+                        onReplaySplashAnim()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("重播开机动画", color = colors.accentBright, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
         val updatePanel: @Composable (Modifier) -> Unit = { panelModifier ->
             DashboardPanel(
                 title = "软件更新",
@@ -887,6 +927,7 @@ fun SettingsScreen(
                     instantCapturePanel(Modifier.fillMaxWidth())
                     notificationPanel(Modifier.fillMaxWidth())
                     trackingAndDataPanel(Modifier.fillMaxWidth())
+                    appearanceAndMotionPanel(Modifier.fillMaxWidth())
                     updatePanel(Modifier.fillMaxWidth())
                 }
             }
@@ -896,6 +937,7 @@ fun SettingsScreen(
             syncMatrixPanel(Modifier.fillMaxWidth())
             notificationPanel(Modifier.fillMaxWidth())
             trackingAndDataPanel(Modifier.fillMaxWidth())
+            appearanceAndMotionPanel(Modifier.fillMaxWidth())
             updatePanel(Modifier.fillMaxWidth())
         }
     }

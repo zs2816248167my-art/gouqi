@@ -67,3 +67,76 @@
 - 2026-12-05 05:34 UTC（香港时间 13:34）：提交 `e63e7abd8497ab2cb39a1f952a40d9ad79caed92` 已推送到 `main`；GitHub Actions run `47484164602` 全部步骤成功，包含固定签名证书校验、云端单测与正式 APK 构建、Release 上传。
 - 已发布 GitHub Release：<https://github.com/zs2816248167my-art/gouqi/releases/tag/v0.1.10>，版本标签指向发布代码提交 `e63e7abd8497ab2cb39a1f952a40d9ad79caed92`。
 - 正式安装包：`gouqi-v0.1.10-android.apk`；GitHub 资产 SHA-256：`2d14a314f340443a34b685aef5bb655210052f4b7b6d82ea3ef483ed91e91bd9`。
+
+## 2026-12-05 京东订单轨迹导入修复
+
+- 用户确认按多文件计划修复，并明确要求保留“登录后自动识别同步”；补充说明京东订单详情右侧有独立滚动轨迹栏，需滚动并累计所有节点。附件只作为现象依据。
+- 根因：详情页读取仍误走订单列表通用扫描；“您的订单已送达至……”没有被地址过滤识别为物流文本；详情提取器不能识别“订单轨迹”按钮/data-href；日期星期与独立时分秒无法配对；详情轮询会在轨迹滚动完成前结束；旧错误地址被认为非空且不同时间的同描述事件被去重。
+- 修复内容：
+  - `PlatformOrderPageScript.kt`：轨迹文本不再进入地址字段；识别“订单轨迹”按钮和 `data-href`；京东详情按右侧可滚动物流容器分段下滚，累计虚拟/延迟加载节点，内容稳定后才报告完成；解析含星期日期及后续独立时分秒。
+  - `PlatformAutoSyncWebView.kt`：登录后的既有自动同步流程继续保留；京东详情补抓会持续轮询到轨迹完成，给详情页滚动留出对应轮询和超时预算。
+  - `PlatformWebActivity.kt`、`MainActivity.kt`：京东详情页手动“读取”走同一轨迹提取器，将详情补丁随 Activity 结果带回，并在 CSV 导入后应用，避免导入时覆盖修正结果。
+  - `WebOrderPageParser.kt`、`LocalOrderRepository.kt`：识别并拒绝送达/派送等轨迹句作为地址；旧无效地址可由有效地址替换；同描述但发生时间不同的物流事件均保留；无效地址订单可进入后台详情补抓。
+  - 回归测试覆盖轨迹滚动/延迟加载、星期日期、独立时分秒、地址误判及修正、重复描述事件。
+- 验证：`testDebugUnitTest` 143 项通过；Android Studio AVD `MusicPlus_API37` 上 `connectedDebugAndroidTest` 37 项通过；`assembleDebug` 成功；`git diff --check` 通过（只有 Git 的 LF/CRLF 工作区提示）。
+- 遗留限制：仪器测试使用本地 WebView fixture；未使用真实京东账号页面验证。京东页面结构若变化，后续仍需按实际页面调整解析。
+
+- 2026-12-05：按用户要求在 Android Studio AVD MusicPlus_API37 中打开应用。原模拟器由无窗口模式运行，已保留同一 AVD 数据并切换为可见窗口启动；重新安装 Debug APK 后，MainActivity 确认为前台 Activity。
+
+## 2026-12-05 截图 OCR 物流轨迹识别与时间修复
+
+- 用户确认修复截图自动识别中的京东物流轨迹：附件作为轨迹样例，不包含额外执行指令。
+- 根因：截图 OCR 解析器未覆盖“订单已离开/已到达/已送达至/进入仓库准备出库”等文案；多行轨迹只向相邻一行找时间；无有效时间时使用导入时刻；重复描述先于时间去重；缺少年份的日期始终使用当前年份。
+- 修复：识别京东订单轨迹文案；把事件描述行与最多四行内的时间节点关联并合并续行；只导入可解析的来源时间，不再为无时间轨迹伪造“现在”；按描述和实际时间去重，按时间倒序保留最新 15 条；跨年时将明显位于未来的无年份日期归为上一年。
+- 回归用例覆盖截图同类文案、多行描述、重复节点、缺失时间及跨年日期。新用例先复现失败，修复后通过。
+- 验证：`testDebugUnitTest` 146 项通过；`assembleDebug` 成功；Android Studio AVD `MusicPlus_API37`（API 37）`connectedDebugAndroidTest` 37 项通过；`git diff --check` 通过（Git 仅提示 LF/CRLF 转换）。
+- 遗留限制：回归用例使用从附件整理的 OCR 文本行模拟解析输入；未在真实京东页面或 Android OCR 引擎上重新采集验证。
+
+
+## 2026-12-07 UI 动态效果与开机动画升级（方案 B · Antigravity）
+
+- 按用户确认的方案 B（Liquid Glass 完全体 + 品牌开机动画 + 物理交互升级）完成多文件 UI 动效改造，保留全部既有未提交改动，未升级 Kotlin (`2.0.21`) / AGP (`8.7.3`) / `compose-bom` (`2024.12.01`) 版本。
+- 核心实现：
+  - **依赖与冷启动无缝衔接**：`app/build.gradle.kts` 新增 `androidx.core:core-splashscreen:1.0.1` 与 `dev.chrisbanes.haze:haze:1.1.1`；`themes.xml` 新增 `Theme.ShoppingHub.Starting` 并绑定至 `MainActivity`；`LocalOrderRepository.isInitialLoaded()` 供 `installSplashScreen` 无锁等待首帧数据就绪后平滑淡出移交。
+  - **品牌开机动画**：新增 `BrandSplashOverlay.kt`，使用 `Canvas` + `PathMeasure` 一笔画描绘“购齐”购物袋轮廓与提手、滑入订单横条、弹跳翡翠绿对勾徽章并掠过 135° 斜向镜面流光后轻盈收敛进入首页，支持点击任意处或右上角“跳过”胶囊立即跳过；`LinearThemePrefs` 与 `SettingsScreen` 新增“开机品牌动画”偏好开关与“重播开机动画”入口。
+  - **Liquid Glass 毛玻璃与壳层交互**：`LinearMotion.kt` 封装 `Modifier.liquidGlassSurface` 与 `LinearPullToRefreshBox`，`FloatingGlassBottomBar` 接入 `HazeState` 实时背景模糊并支持按住横向拖拽跟手切换 Tab；`MainActivity.kt` 接入全局 `HazeState`、Tab 空间视差缩放过渡及深/浅色主题切换“圆形扩散揭示（Circular Reveal）”转场。
+  - **逐位滚轮数字、手势与图表轨迹**：`AnimatedCurrencyText`/`AnimatedSplitCurrencyText`/`AnimatedCountText` 升级为方向感知逐位滚轮（保留完整无障碍语义）；`DashboardScreen`/`DashboardWidgets` 接入下拉刷新、Hero 滚动视差与周期扫光、`PriorityPickupBoard` 左右弹性滑动标已取/复制取件码、`PlatformDonutChartPanel` 圆环扇区直接点击筛选与径向微弹；`OrdersScreen`/`OrderComponents` 接入下拉刷新、搜索栏聚焦微扩、列表弹性重排与右滑快捷复制；`OrderDialogs` 物流节点错峰上浮入场并在运输中最新线段加入循环流动脉冲粒子。
+- 新增测试：`app/src/androidTest/java/com/example/shoppinghub/ui/components/BrandSplashAndMotionUiInstrumentedTest.kt`（验证开机动画自动完成与跳过回调、逐位滚轮数字更新后的连续语义文本）。
+- 验证（已实测通过）：
+  - `testDebugUnitTest` 146 项全部通过（0 失败、0 跳过）；
+  - `assembleDebug` 编译与打包成功（0 警告 0 错误）；
+  - Android Studio AVD `MusicPlus_API37`（`emulator-5554`）上 `connectedDebugAndroidTest` 40 项全部通过（原有 37 项 + 新增 3 项，0 失败、0 跳过）；
+  - `installDebug` 安装后冷启动 `MainActivity`（`LaunchState: COLD`、`TotalTime: 1379ms`），前台确认正常且 `logcat AndroidRuntime:E` 无崩溃异常。
+- 遗留说明：动效视觉质感（如 135° 流光速度、毛玻璃强度等主观体验）已通过冷启动和仪器测试验证运行稳定，后续可根据实际手感继续微调参数。
+
+
+## 2026-12-07 Antigravity 修改代码审查
+
+- Codex 审查当前工作区全部未提交改动；其中包含 12 月 5 日京东轨迹与 OCR 改动，以及 12 月 7 日 UI 动效/开机动画改动。
+- 发现待修复项：Dashboard 与 Orders 的下拉刷新把 isRefreshing 仅绑定到平台同步状态；回调还会单独启动物流刷新任务，而该任务不写入此状态。无已连接平台或平台同步先结束时，物流刷新仍在运行但刷新指示器会提前消失。位置：MainActivity.kt 约 749、810 行；物流任务在 ShoppingHubViewModel.kt 的 trackingRefreshJob。
+- 本轮未修改业务代码、未重跑构建或测试；git diff --check 已执行通过（仅有仓库 LF/CRLF 提示）。既有测试通过记录见上方历史条目，未在本轮独立复验。
+
+
+## 2026-12-07 Antigravity 审查问题修复（Codex）
+
+- 修复 Dashboard 与 Orders 下拉刷新期间物流刷新任务提前结束指示的问题。
+- `ShoppingHubViewModel` 新增只读 `isTrackingRefreshing` 状态流；物流刷新任务启动时置为进行中，并在正常结束、无待刷新包裹或协程取消时通过 `finally` 复位。已有物流任务正在运行时保留其进行中状态。
+- `MainActivity` 收集物流刷新状态，并将其与平台同步状态合并后传给 Dashboard 和 Orders。
+- 验证（已实测通过）：`assembleDebug` 成功；Android Studio AVD `MusicPlus_API37`（Android 17 / API 37）上 `connectedDebugAndroidTest` 40 项全部通过（0 失败、0 跳过）；`git diff --check` 通过。Git 提示工作区文件 LF/CRLF 转换，不影响检查结果。
+- 未单独新增针对该状态流的测试；本次运行了现有 40 项仪器测试。
+
+
+## 2026-12-07 模拟器功能按钮与 GitHub 版本对照（Codex）
+
+- 用户反馈模拟器首页缺少多个功能按钮。复查发现当时打开的是旧应用包 `com.example.shoppinghub`；当前项目 APK 的 applicationId 为 `io.github.zs2816248167myart.gouqi`，因此旧包界面少显示了截图导入和主题切换等入口。
+- 对照 GitHub `main`（提交 `56cc456185aa7ebc7bc6447fc47ef656b7931970`）中的 `MainActivity.kt`，已上传版本本身包含剪贴板识别、截图导入、CSV 导入、主题切换和新增订单入口。当前工作区对应 APK 也包含这些入口，没有发现 Antigravity 删除这些按钮的证据。
+- 已在 `MusicPlus_API37` 安装并启动正确 applicationId 的 APK，停止旧包；ADB 前台 Activity 确认为 `io.github.zs2816248167myart.gouqi/com.example.shoppinghub.MainActivity`，无障碍层级确认五个顶部入口均存在。模拟器保留在正确应用首页。
+- 本次仅修正模拟器中打开的应用实例，未改业务代码；此前 Antigravity 工作区未提交修改继续保留。
+
+## 2026-12-09 v0.1.11 发布准备（Codex）
+
+- 对照 GitHub 仓库确认远端 `main` 最新提交为 `56cc456185aa7ebc7bc6447fc47ef656b7931970`，最新正式版为 `v0.1.10`；本次目标版本为 `v0.1.11` / `versionCode 12`。
+- 修正品牌开机动画仪器测试：Android 17 AVD 上系统无障碍快照无法稳定覆盖短暂动画；测试改为等待自然完成回调、向右上角“跳过”按钮注入真实触摸，并保留滚轮数字无障碍语义断言。
+- 发布说明涵盖订单解析/物流补全、终态过滤与统计、物流刷新状态、首页和动效改进；README 示例 APK 同步到 `v0.1.11`。
+- 验证（已实测通过）：`testDebugUnitTest` 146 项全部通过；Android Studio AVD `MusicPlus_API37` 上 `connectedDebugAndroidTest` 40 项全部通过（0 失败、0 跳过）。
+- 当前阶段：本地发布元数据已更新，尚待 Release 构建、APK 签名核验、推送 `main` 并确认 GitHub Actions 创建正式 Release。

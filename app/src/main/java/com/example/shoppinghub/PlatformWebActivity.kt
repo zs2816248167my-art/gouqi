@@ -489,15 +489,38 @@ class PlatformWebActivity : ComponentActivity() {
             return
         }
 
+        val detailUri = Uri.parse(webView.url.orEmpty())
+        val jdDetailOrderNumber = if (platform == ShoppingPlatform.JD &&
+            detailUri.host.orEmpty().endsWith("jd.com") && detailUri.path.orEmpty().contains("item.action")
+        ) {
+            detailUri.getQueryParameter("orderid") ?: detailUri.getQueryParameter("orderId")
+        } else {
+            null
+        }
         webView.evaluateJavascript(PlatformOrderPageScript.scanScriptFor(platform, autoScroll = false)) { encoded ->
             val payload = WebSyncPayloadDecoder.parsePayload(encoded)
-            if (payload == null) {
+            if (payload == null && jdDetailOrderNumber == null) {
                 Toast.makeText(this, "暂未提取到页面内容，请等待页面加载完成", Toast.LENGTH_SHORT).show()
                 return@evaluateJavascript
             }
 
-            val parsed = WebSyncPayloadDecoder.parseImmediateOrders(platform, payload, ZoneId.systemDefault())
-            if (parsed.parsedCount == 0) {
+            val parsed = payload?.let {
+                WebSyncPayloadDecoder.parseImmediateOrders(platform, it, ZoneId.systemDefault())
+            }
+            if (jdDetailOrderNumber != null) {
+                readJdDetailForResult(
+                    orderNumber = jdDetailOrderNumber,
+                    csv = parsed?.csv?.takeIf { parsed.parsedCount > 0 },
+                    immediateCount = parsed?.parsedCount ?: 0,
+                    attempt = 0,
+                )
+                return@evaluateJavascript
+            }
+            val orderResult = parsed ?: run {
+                Toast.makeText(this, "暂未提取到页面内容，请等待页面加载完成", Toast.LENGTH_SHORT).show()
+                return@evaluateJavascript
+            }
+            if (orderResult.parsedCount == 0) {
                 AlertDialog.Builder(this)
                     .setTitle("没有识别到可导入订单")
                     .setMessage("请确认当前已登录并打开${platform.label}订单列表页；若已登录，后台也会继续自动同步。")
@@ -505,7 +528,45 @@ class PlatformWebActivity : ComponentActivity() {
                     .show()
                 return@evaluateJavascript
             }
-            finishConnected(parsed.csv, parsed.parsedCount)
+            finishConnected(orderResult.csv, orderResult.parsedCount)
+        }
+    }
+
+    private fun readJdDetailForResult(orderNumber: String, csv: String?, immediateCount: Int, attempt: Int) {
+        if (isFinishing || isDestroyed || !::webView.isInitialized) return
+        pageStatus.text = "正在读取京东订单详情与完整物流轨迹…"
+        webView.evaluateJavascript(PlatformOrderPageScript.EXTRACT_ACTIVE_DETAIL_PAGE_SCRIPT) { encoded ->
+            if (isFinishing || isDestroyed) return@evaluateJavascript
+            val json = WebSyncPayloadDecoder.parsePayload(encoded)
+            val timelineComplete = json?.optBoolean("timelineComplete", false) ?: false
+            if (!timelineComplete && attempt + 1 < JD_DETAIL_READ_MAX_POLLS) {
+                scanHandler.postDelayed(
+                    { readJdDetailForResult(orderNumber, csv, immediateCount, attempt + 1) },
+                    JD_DETAIL_READ_INTERVAL_MS,
+                )
+                return@evaluateJavascript
+            }
+            val patch = json?.let { WebSyncPayloadDecoder.parseDetailPatch(it, fallbackOrderNumber = orderNumber) }
+                ?.takeIf { it.orderNumber == orderNumber }
+            val hasUsefulPatch = patch != null && (
+                !patch.shippingAddress.isNullOrBlank() || !patch.imageUrl.isNullOrBlank() ||
+                    !patch.variant.isNullOrBlank() || !patch.trackingNo.isNullOrBlank() ||
+                    patch.events.isNotEmpty() || !patch.etaHint.isNullOrBlank() ||
+                    !patch.pickupCode.isNullOrBlank()
+                )
+            if (immediateCount == 0 && !hasUsefulPatch) {
+                AlertDialog.Builder(this)
+                    .setTitle("没有识别到可导入订单")
+                    .setMessage("京东详情页暂未提取到订单或物流信息；登录后的后台仍会继续自动同步。")
+                    .setPositiveButton("返回网页", null)
+                    .show()
+                return@evaluateJavascript
+            }
+            finishConnected(
+                csv = csv,
+                immediateCount = immediateCount,
+                detailPatchJson = json?.takeIf { hasUsefulPatch }?.toString(),
+            )
         }
     }
 
@@ -645,7 +706,7 @@ class PlatformWebActivity : ComponentActivity() {
         scheduleScan()
     }
 
-    private fun finishConnected(csv: String?, immediateCount: Int) {
+    private fun finishConnected(csv: String?, immediateCount: Int, detailPatchJson: String? = null) {
         scanActive = false
         scanHandler.removeCallbacks(scanRunnable)
         runCatching { CookieManager.getInstance().flush() }
@@ -653,7 +714,7 @@ class PlatformWebActivity : ComponentActivity() {
         // 在 setResult 与 finish() 之前立即释放交互锁，防止 ActivityResult 与 ON_RESUME 早于 onDestroy 导致首次全量同步被吞
         BackgroundOrderSyncManager.getInstance(applicationContext)
             .releaseInteractiveLogin(loginSessionToken, resumeDueSyncs = false)
-        setConnectedResult(csv)
+        setConnectedResult(csv, detailPatchJson)
         val message = if (immediateCount > 0) {
             "${platform.label}已连接（先导入 $immediateCount 笔），进入软件时将自动扫描同步"
         } else {
@@ -663,20 +724,22 @@ class PlatformWebActivity : ComponentActivity() {
         finish()
     }
 
-    private fun setConnectedResult(csv: String? = null) {
+    private fun setConnectedResult(csv: String? = null, detailPatchJson: String? = null) {
         setResult(
             Activity.RESULT_OK,
             Intent().apply {
                 putExtra(EXTRA_CONNECTED_PLATFORM, platform.name)
                 if (platform == ShoppingPlatform.PDD) putExtra(EXTRA_PDD_SESSION_CONNECTED, true)
                 if (!csv.isNullOrBlank()) putExtra(EXTRA_CSV, csv)
+                if (!detailPatchJson.isNullOrBlank()) putExtra(EXTRA_DETAIL_PATCH_JSON, detailPatchJson)
             },
         )
     }
 
     private fun schedulePlatformLogisticsExtraction(attempt: Int) {
         if (!platformLogisticsInspect || inspectExtracted || isFinishing || isDestroyed) return
-        if (attempt >= INSPECT_EXTRACT_MAX_ATTEMPTS) return
+        val maxAttempts = if (platform == ShoppingPlatform.JD) JD_TIMELINE_INSPECT_MAX_ATTEMPTS else INSPECT_EXTRACT_MAX_ATTEMPTS
+        if (attempt >= maxAttempts) return
         inspectExtractRunnable?.let { scanHandler.removeCallbacks(it) }
         val runnable = Runnable {
             if (!platformLogisticsInspect || inspectExtracted || isFinishing || isDestroyed || !::webView.isInitialized) {
@@ -686,6 +749,11 @@ class PlatformWebActivity : ComponentActivity() {
             webView.evaluateJavascript(PlatformOrderPageScript.EXTRACT_ACTIVE_DETAIL_PAGE_SCRIPT) { encoded ->
                 if (!platformLogisticsInspect || inspectExtracted || isFinishing || isDestroyed) return@evaluateJavascript
                 val json = WebSyncPayloadDecoder.parsePayload(encoded)
+                val timelineComplete = json?.optBoolean("timelineComplete", platform != ShoppingPlatform.JD) ?: false
+                if (platform == ShoppingPlatform.JD && !timelineComplete && attempt + 1 < JD_TIMELINE_INSPECT_MAX_ATTEMPTS) {
+                    schedulePlatformLogisticsExtraction(attempt + 1)
+                    return@evaluateJavascript
+                }
                 val patch = json?.let { WebSyncPayloadDecoder.parseDetailPatch(it, fallbackOrderNumber = orderNo) }
                 val hasUseful = patch != null && (
                     !patch.shippingAddress.isNullOrBlank() ||
@@ -976,6 +1044,7 @@ class PlatformWebActivity : ComponentActivity() {
         const val EXTRA_CSV = "com.example.shoppinghub.extra.WEB_ORDER_CSV"
         const val EXTRA_PDD_SESSION_CONNECTED = "com.example.shoppinghub.extra.PDD_SESSION_CONNECTED"
         const val EXTRA_CONNECTED_PLATFORM = "com.example.shoppinghub.extra.CONNECTED_PLATFORM"
+        const val EXTRA_DETAIL_PATCH_JSON = "com.example.shoppinghub.extra.DETAIL_PATCH_JSON"
         private const val EXTRA_PLATFORM = "com.example.shoppinghub.extra.PLATFORM"
         private const val EXTRA_OVERRIDE_URL = "com.example.shoppinghub.extra.OVERRIDE_URL"
         private const val EXTRA_INSPECT_ONLY = "com.example.shoppinghub.extra.INSPECT_ONLY"
@@ -994,6 +1063,9 @@ class PlatformWebActivity : ComponentActivity() {
         private const val EVAL_CALLBACK_TIMEOUT_MS = 6_000L
         private const val INSPECT_EXTRACT_INTERVAL_MS = 1_000L
         private const val INSPECT_EXTRACT_MAX_ATTEMPTS = 8
+        private const val JD_DETAIL_READ_INTERVAL_MS = 300L
+        private const val JD_DETAIL_READ_MAX_POLLS = 48
+        private const val JD_TIMELINE_INSPECT_MAX_ATTEMPTS = 48
         private const val PHONE_EXTRACT_INTERVAL_MS = 2_500L
 
         private val INSPECT_TIME_FORMATTERS = listOf(

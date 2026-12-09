@@ -82,7 +82,12 @@ object ScreenshotOrderParser {
     private val fullDatePattern = Regex("(20\\d{2})[-/.年](\\d{1,2})[-/.月](\\d{1,2})日?(?:\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?)?")
     private val shortDatePattern = Regex("(?<!\\d)(\\d{1,2})[-/.](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
     private val traceTimeRegex = Regex("((?:20\\d{2}[-/])?\\d{1,2}[-/]\\d{1,2}\\s+\\d{1,2}:\\d{2}(?::\\d{2})?|(?:今天|昨天)\\s+\\d{1,2}:\\d{2}(?::\\d{2})?)")
-    private val traceActionHint = Regex("(?:快件|包裹|快递|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:已签收|派送中|正在派送|已揽收|已发出|已入库|已暂存)")
+    private val traceActionHint = Regex(
+        "(?:您的订单|订单).{0,48}(?:已送达|送达至|已签收|正在派送|派送中|配送中|正在运输|已发往|发往|已到达|到达|已离开|离开|揽收|转运|进入|出库)|" +
+            "(?:快件|包裹|快递|物流|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运|送达)|" +
+            "(?:已签收|派送中|正在派送|已揽收|已发出|已入库|已暂存|已出库)",
+    )
+    private val bracketTraceStatusPattern = Regex("【[^】]*(?:已签收|签收|派送|运输|到达|离开|揽收|转运|发往|送达|投递|入库|出库)[^】]*】")
 
     private val quantityPattern = Regex("(?:^|\\s)(?:[x×X*]\\s*(\\d{1,3})|数量\\s*[:：]?\\s*(\\d{1,3})|共\\s*(\\d{1,3})\\s*件)")
     private val explicitVariantPattern = Regex("^(?:规格|商品规格|颜色分类|已选|型号|款式)\\s*[:：]\\s*(.+)$")
@@ -414,25 +419,51 @@ object ScreenshotOrderParser {
 
     private fun extractShipmentEvents(lines: List<String>, now: Instant, zoneId: ZoneId): List<ShipmentEvent> {
         val result = mutableListOf<ShipmentEvent>()
-        val seen = hashSetOf<String>()
+        val seen = hashSetOf<Pair<String, Instant>>()
         for (i in lines.indices) {
             val line = lines[i].trim()
-            if (line.length < 6 || line.length > 180) continue
-            if (!traceActionHint.containsMatchIn(line) && !(line.startsWith("【") && line.contains("】"))) continue
-            val desc = line.replace(Regex("^(?:运输中|派送中|已签收)\\s+"), "").trim()
-            if (desc.length < 6 || !seen.add(desc)) continue
-            val timeStr = traceTimeRegex.find(line)?.groupValues?.getOrNull(1)
-                ?: lines.getOrNull(i + 1)?.let { traceTimeRegex.find(it)?.groupValues?.getOrNull(1) }
-                ?: lines.getOrNull(i - 1)?.let { traceTimeRegex.find(it)?.groupValues?.getOrNull(1) }
-                ?: ""
-            val occurredAt = if (timeStr.isNotBlank()) parseTraceTime(timeStr, now, zoneId) else now
+            if (line.length < 6 || line.length > 180 || !isTraceEventLine(line)) continue
+
+            val descriptionParts = mutableListOf(line)
+            var timeStr = findTraceTimestamp(line)
+            var nextIndex = i + 1
+            while (timeStr == null && nextIndex < lines.size && nextIndex <= i + 4) {
+                val nextLine = lines[nextIndex].trim()
+                val nextTime = findTraceTimestamp(nextLine)
+                if (nextTime != null) {
+                    timeStr = nextTime
+                    break
+                }
+                if (isTraceEventLine(nextLine)) break
+                if (nextLine.isNotBlank()) descriptionParts += nextLine
+                nextIndex++
+            }
+
+            if (timeStr == null && i > 0) {
+                val previousTime = findTraceTimestamp(lines[i - 1].trim())
+                val previousEventNearTime = (maxOf(0, i - 4) until i - 1).any { index ->
+                    isTraceEventLine(lines[index].trim())
+                }
+                if (!previousEventNearTime) timeStr = previousTime
+            }
+            val occurredAt = timeStr?.let { parseTraceTime(it, now, zoneId) } ?: continue
+            val desc = descriptionParts.joinToString(" ") { part ->
+                findTraceTimestamp(part)?.let { timestamp -> part.replace(timestamp, "").trim() } ?: part
+            }.replace(Regex("\\s+"), " ")
+                .replace(Regex("(?<=\\p{IsHan})\\s+(?=[\\p{IsHan}，。！？、；：（）【】《》])"), "").trim()
+            if (desc.length < 6 || !seen.add(desc to occurredAt)) continue
             result += ShipmentEvent(description = desc, location = null, occurredAt = occurredAt)
-            if (result.size >= 15) break
         }
-        return result.sortedByDescending(ShipmentEvent::occurredAt)
+        return result.sortedByDescending(ShipmentEvent::occurredAt).take(15)
     }
 
-    private fun parseTraceTime(raw: String, now: Instant, zoneId: ZoneId): Instant {
+    private fun isTraceEventLine(line: String): Boolean =
+        traceActionHint.containsMatchIn(line) || bracketTraceStatusPattern.containsMatchIn(line)
+
+    private fun findTraceTimestamp(line: String): String? =
+        traceTimeRegex.find(line.substringBefore("预计"))?.groupValues?.getOrNull(1)
+
+    private fun parseTraceTime(raw: String, now: Instant, zoneId: ZoneId): Instant? {
         val text = raw.trim()
         for (fmt in listOf(
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"),
@@ -444,25 +475,26 @@ object ScreenshotOrderParser {
         }
         Regex("(今天|昨天)\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?").find(text)?.let { m ->
             runCatching {
-                val base = LocalDate.now(zoneId)
-                val d = if (m.groupValues[1] == "昨天") base.minusDays(1) else base
+                val base = now.atZone(zoneId).toLocalDate()
+                val date = if (m.groupValues[1] == "昨天") base.minusDays(1) else base
                 return LocalDateTime.of(
-                    d,
+                    date,
                     LocalTime.of(m.groupValues[2].toInt(), m.groupValues[3].toInt(), m.groupValues[4].toIntOrNull() ?: 0),
                 ).atZone(zoneId).toInstant()
             }
         }
         shortDatePattern.find(text)?.let { m ->
             runCatching {
-                val base = LocalDate.now(zoneId)
-                val d = LocalDate.of(base.year, m.groupValues[1].toInt(), m.groupValues[2].toInt())
+                val base = now.atZone(zoneId).toLocalDate()
+                val candidate = LocalDate.of(base.year, m.groupValues[1].toInt(), m.groupValues[2].toInt())
+                val date = if (candidate.isAfter(base.plusDays(1))) candidate.minusYears(1) else candidate
                 return LocalDateTime.of(
-                    d,
+                    date,
                     LocalTime.of(m.groupValues[3].toInt(), m.groupValues[4].toInt(), m.groupValues[5].toIntOrNull() ?: 0),
                 ).atZone(zoneId).toInstant()
             }
         }
-        return now
+        return null
     }
 
     private fun detectOrderStatus(

@@ -154,8 +154,8 @@ object PlatformOrderPageScript {
           const recommendationAttrs = /recommend|suggest|guess|related|similar|feed|猜你喜欢|为你推荐/i;
           const productHref = /(?:^|\/)(?:goods\d*\.html(?:[?#]|$)|goods\/|item\.htm(?:[?#]|$)|product\/|sku\/)|[?&](?:goods_id|goodsId|skuId)=|\/\/item\.jd\.com\/\d+\.html/i;
           const orderLabel = /(?:订单号|订单编号|交易单号|运单号|物流单号|快递单号)\s*[:：]?/;
-          const traceAction = /(?:快件|包裹|快递|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:已签收|派送中|正在派送|已揽收|已发出)/;
-          const traceTime = /(?:20\d{2}[-/])?\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}|(?:今天|昨天)\s+\d{1,2}:\d{2}/;
+          const traceAction = /(?:快件|包裹|快递|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:您的订单|订单).{0,24}(?:已送达|送达至|已签收|正在派送|派送中|配送中|发往|已发往|已到达)|(?:已签收|派送中|正在派送|配送中|已揽收|已发出)/;
+          const traceTime = /(?:20\d{2}[-/]\d{1,2}[-/]\d{1,2})(?:\/?周[一二三四五六日天])?\s+\d{1,2}:\d{2}(?::\d{2})?|(?:今天|昨天)\s+\d{1,2}:\d{2}(?::\d{2})?/;
           const textOf = (el) => String(el?.innerText || el?.textContent || '').trim();
           const orderAttrs = '[data-order-id], [data-order-sn], [data-orderid]';
           const orderProductAttrs = '[class*="order-product"], [class*="orderProduct"], [class*="order-goods"], [class*="orderGoods"]';
@@ -289,7 +289,7 @@ object PlatformOrderPageScript {
               const s = clean(raw, 120);
               if (s.length < 6) return false;
               if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照|运费险|隐私保护/.test(s)) return false;
-              if (/(?:快件|包裹|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:已签收|派送中|正在派送|已揽收|已发出)|(?:运单号|物流单号|快递单号)\s*[:：]?/.test(s)) return false;
+              if (/(?:快件|包裹|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:您的订单|订单).{0,24}(?:已送达|送达至|已签收|正在派送|派送中|配送中|发往|已发往|已到达)|(?:已签收|派送中|正在派送|配送中|已揽收|已发出)|(?:运单号|物流单号|快递单号)\s*[:：]?/.test(s)) return false;
               const tokens = ['省', '市', '区', '县', '镇', '乡', '村', '路', '街', '道', '巷', '弄', '号', '栋', '楼', '单元', '室', '园', '苑', '小区', '广场', '大厦', '座', '层'];
               const hits = tokens.filter((t) => s.includes(t)).length;
               if (hits >= 2) return true;
@@ -815,7 +815,7 @@ object PlatformOrderPageScript {
             const s = clean(raw, 120);
             if (s.length < 6) return false;
             if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照|运费险|隐私保护/.test(s)) return false;
-            if (/(?:快件|包裹|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:已签收|派送中|正在派送|已揽收|已发出)|(?:运单号|物流单号|快递单号)\s*[:：]?/.test(s)) return false;
+            if (/(?:快件|包裹|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:您的订单|订单).{0,24}(?:已送达|送达至|已签收|正在派送|派送中|配送中|发往|已发往|已到达)|(?:已签收|派送中|正在派送|配送中|已揽收|已发出)|(?:运单号|物流单号|快递单号)\s*[:：]?/.test(s)) return false;
             const tokens = ['省', '市', '区', '县', '镇', '乡', '村', '路', '街', '道', '巷', '弄', '号', '栋', '楼', '单元', '室', '园', '苑', '小区', '广场', '大厦', '座', '层'];
             const hits = tokens.filter((t) => s.includes(t)).length;
             if (hits >= 2) return true;
@@ -1232,7 +1232,7 @@ object PlatformOrderPageScript {
                 const s = clean(raw, 120);
                 if (s.length < 6) return false;
                 if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照|运费险|隐私保护/.test(s)) return false;
-                if (/(?:快件|包裹|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:已签收|派送中|正在派送|已揽收|已发出)|(?:运单号|物流单号|快递单号)\s*[:：]?/.test(s)) return false;
+                if (/(?:快件|包裹|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:您的订单|订单).{0,24}(?:已送达|送达至|已签收|正在派送|派送中|配送中|发往|已发往|已到达)|(?:已签收|派送中|正在派送|配送中|已揽收|已发出)|(?:运单号|物流单号|快递单号)\s*[:：]?/.test(s)) return false;
                 const tokens = ['省', '市', '区', '县', '镇', '乡', '村', '路', '街', '道', '巷', '弄', '号', '栋', '楼', '单元', '室', '园', '苑', '小区', '广场', '大厦', '座', '层'];
                 const hits = tokens.filter((t) => s.includes(t)).length;
                 if (hits >= 2) return true;
@@ -1592,7 +1592,7 @@ object PlatformOrderPageScript {
             const s = clean(raw, 120);
             if (s.length < 6) return false;
             if (/退货地址|寄件地址|商家地址|售后地址|卖家地址|发票抬头|营业执照|运费险|隐私保护/.test(s)) return false;
-            if (/(?:快件|包裹|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:已签收|派送中|正在派送|已揽收|已发出)|(?:运单号|物流单号|快递单号)\s*[:：]?/.test(s)) return false;
+            if (/(?:快件|包裹|邮件).*(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运)|(?:您的订单|订单).{0,24}(?:已送达|送达至|已签收|正在派送|派送中|配送中|发往|已发往|已到达)|(?:已签收|派送中|正在派送|配送中|已揽收|已发出)|(?:运单号|物流单号|快递单号)\s*[:：]?/.test(s)) return false;
             const tokens = ['省', '市', '区', '县', '镇', '乡', '村', '路', '街', '道', '巷', '弄', '号', '栋', '楼', '单元', '室', '园', '苑', '小区', '广场', '大厦', '座', '层'];
             const hits = tokens.filter((t) => s.includes(t)).length;
             if (hits >= 2) return true;
@@ -1787,17 +1787,112 @@ object PlatformOrderPageScript {
           const lines = detailDom.text.replace(/\u00a0/g, ' ').replace(/\r/g, '')
             .split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
           const joined = lines.join('\n');
+          const jdDetailPage = /(?:^|\.)jd\.com$/i.test(location.hostname);
+          let timelineComplete = !jdDetailPage;
+          if (jdDetailPage) {
+            const timelineStore = window.__shoppingHubJdTimelineStates || (window.__shoppingHubJdTimelineStates = {});
+            const stateKey = urlOrderId || location.pathname + location.search;
+            let state = timelineStore[stateKey];
+            if (!state) {
+              state = { events: new Map(), lastSignature: '', stablePasses: 0, complete: false };
+              timelineStore[stateKey] = state;
+            }
+            if (!(state.events instanceof Map)) state.events = new Map();
+            const tracePattern = /(?:您的订单|订单).{0,32}(?:已送达|送达至|已签收|正在派送|派送中|配送中|正在运输|发往|已发往|已到达|揽收|转运|出库)|(?:快件|包裹|快递|物流|邮件).{0,32}(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运|送达)|(?:已签收|派送中|正在派送|配送中|运输中|已揽收|已发出)/;
+            const dateTimePattern = /((?:20\d{2})[-/]\d{1,2}[-/]\d{1,2})(?:\/?周[一二三四五六日天])?\s*(\d{1,2}:\d{2}(?::\d{2})?)/;
+            const clockPattern = /^(\d{1,2}:\d{2}(?::\d{2})?)$/;
+            const normalizeDate = (raw) => raw.replace(/[/.]/g, '-').replace(/^(\d{4})-(\d{1})-(\d{1})$/, '$1-0$2-0$3')
+              .replace(/^(\d{4})-(\d{1,2})-(\d{1})$/, '$1-$2-0$3').replace(/^(\d{4})-(\d{1})-(\d{1,2})$/, '$1-0$2-$3');
+            const addTimelineEvent = (raw) => {
+              const context = clean(raw?.context || raw?.description, 160);
+              const time = clean(raw?.time, 48);
+              if (context.length < 4 || !time) return;
+              const key = context + String.fromCharCode(0) + time;
+              if (!state.events.has(key)) state.events.set(key, { time, context, location: clean(raw?.location, 100) });
+            };
+            for (const event of events || []) addTimelineEvent(event);
+
+            const nodes = detailDom.querySelectorAll('*');
+            const scrollableNodes = nodes.map((el) => {
+              let style;
+              try { style = getComputedStyle(el); } catch (_) { return null; }
+              if (!/(?:auto|scroll|overlay)/.test(style.overflowY || '') || el.clientHeight < 36 ||
+                  el.scrollHeight <= el.clientHeight + 4) return null;
+              const rect = el.getBoundingClientRect();
+              if (rect.width < 80 || rect.height < 36) return null;
+              const text = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+              if (!text || (!tracePattern.test(text) && !/订单轨迹|物流轨迹|物流详情|物流信息/.test(text))) return null;
+              const traceHits = (text.match(/(?:您的订单|订单).{0,32}(?:已送达|送达至|已签收|正在派送|派送中|配送中|正在运输|发往|已发往|已到达|揽收|转运|出库)|(?:快件|包裹|快递|物流|邮件).{0,32}(?:发往|到达|离开|揽收|签收|派送|投递|暂存|存入|发出|转运|送达)|(?:已签收|派送中|正在派送|配送中|运输中|已揽收|已发出)/g) || []).length;
+              const classHint = /track|trace|timeline|logistics|express|waybill/i.test(String(el.className || '')) ? 10 : 0;
+              const labelHint = /订单轨迹|物流轨迹|物流详情|物流信息/.test(text) ? 8 : 0;
+              const rightHint = rect.right >= window.innerWidth * 0.62 ? 3 : 0;
+              const score = classHint + labelHint + Math.min(traceHits, 6) * 2 + rightHint - Math.min(text.length, 5000) / 1000;
+              return { el, text, score };
+            }).filter(Boolean).sort((a, b) => b.score - a.score);
+            const timelineScroller = scrollableNodes[0]?.el || null;
+            const timelineText = timelineScroller
+              ? String(timelineScroller.innerText || timelineScroller.textContent || '')
+              : joined;
+            const timelineLines = timelineText.replace(/\u00a0/g, ' ').replace(/\r/g, '')
+              .split('\n').map((line) => line.replace(/\s+/g, ' ').trim()).filter(Boolean);
+            let activeDate = '';
+            let activeClock = '';
+            const eventDetailPattern = /(?:您的订单|订单|快件|包裹|快递|物流|邮件).{0,32}(?:已送达|送达至|已签收|正在派送|派送中|配送中|正在运输|发往|已发往|已到达|揽收|转运|出库|到达|离开|投递|暂存|存入|发出)|(?:已签收|派送中|正在派送|配送中|运输中|已揽收|已发出)/;
+            const shortStatusPattern = /^(?:已签收|签收成功|派送中|正在派送|运输中|配送中|已揽收|已发出|等待揽收|已出库)[。！!]?$/;
+            for (let i = 0; i < timelineLines.length; i++) {
+              const line = timelineLines[i];
+              const fullTime = line.match(dateTimePattern);
+              if (fullTime) {
+                activeDate = normalizeDate(fullTime[1]);
+                activeClock = fullTime[2];
+              } else {
+                const clock = line.match(clockPattern);
+                if (clock) activeClock = clock[1];
+              }
+              if (line.length < 6 || line.length > 240 || !eventDetailPattern.test(line)) continue;
+              const prevLine = timelineLines[i - 1] || '';
+              const nextLine = timelineLines[i + 1] || '';
+              if (shortStatusPattern.test(line) && (eventDetailPattern.test(prevLine) || eventDetailPattern.test(nextLine))) continue;
+              const description = clean(line.replace(/^(?:运输中|派送中)\s+/, ''), 160);
+              if (description.length < 6) continue;
+              let time = '';
+              if (fullTime) {
+                time = activeDate + ' ' + activeClock;
+              } else if (activeDate && activeClock) {
+                time = activeDate + ' ' + activeClock;
+              } else if (activeClock) {
+                time = '今天 ' + activeClock;
+              }
+              if (time) addTimelineEvent({ time, context: description });
+            }
+
+            events = Array.from(state.events.values());
+            const scrollTop = timelineScroller ? timelineScroller.scrollTop : 0;
+            const maxScroll = timelineScroller ? Math.max(0, timelineScroller.scrollHeight - timelineScroller.clientHeight) : 0;
+            const signature = timelineText + '|' + scrollTop + '|' + maxScroll;
+            if (timelineScroller && scrollTop < maxScroll - 2) {
+              timelineScroller.scrollTop = Math.min(maxScroll, scrollTop + Math.max(48, timelineScroller.clientHeight * 0.82));
+              state.stablePasses = 0;
+              state.complete = false;
+            } else {
+              state.stablePasses = signature === state.lastSignature ? state.stablePasses + 1 : 0;
+              state.complete = state.stablePasses >= 3;
+            }
+            state.lastSignature = signature;
+            timelineComplete = state.complete;
+          }
 
           if (/(?:^|\.)jd\.com$/i.test(location.hostname) && !/(?:logistics|express|waybill|track|trace|wuliu)/i.test(location.href)) {
-            const link = Array.from(detailDom.querySelectorAll('a[href]')).find((el) => {
+            const link = Array.from(detailDom.querySelectorAll('a[href], button, [role="button"], [data-href], [data-url]')).find((el) => {
               const label = clean(el.innerText || el.textContent || el.getAttribute('aria-label') || el.title, 80);
-              const href = String(el.getAttribute('href') || '');
-              return /查看物流|物流详情|物流跟踪|配送信息|运单详情/.test(label) ||
+              const href = String(el.getAttribute('href') || el.getAttribute('data-href') || el.getAttribute('data-url') || '');
+              return /查看物流|物流详情|物流跟踪|物流轨迹|订单轨迹|配送信息|运单详情/.test(label) ||
                 /(?:logistics|express|waybill|track|trace|wuliu)/i.test(href);
             });
             if (link) {
               try {
-                const target = new URL(link.getAttribute('href'), location.href);
+                const href = link.getAttribute('href') || link.getAttribute('data-href') || link.getAttribute('data-url');
+                const target = new URL(href, location.href);
                 if (target.protocol === 'https:' && (target.hostname === 'jd.com' || target.hostname.endsWith('.jd.com'))) {
                   logisticsUrl = target.href;
                 }
@@ -1927,7 +2022,7 @@ object PlatformOrderPageScript {
             const mEta = joined.match(/(?:承诺|预计)[^\n，。]{2,18}(?:送达|到达|内到[^\s>›]{0,8})/);
             if (mEta) etaHint = clean(mEta[0], 40);
           }
-          if (!events || events.length === 0) {
+          if (!jdDetailPage && (!events || events.length === 0)) {
             const seenEvents = new Set();
             const extractedEvents = [];
             const timeRegex = /((?:20\d{2}[-/])?\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?|(?:今天|昨天)\s+\d{1,2}:\d{2}(?::\d{2})?)/;
@@ -1988,6 +2083,7 @@ object PlatformOrderPageScript {
             etaHint,
             logisticsUrl,
             events,
+            timelineComplete,
           });
         })()
     """.trimIndent()

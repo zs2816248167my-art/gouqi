@@ -22,6 +22,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -34,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -43,7 +46,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPasteSearch
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.LocalShipping
@@ -62,22 +67,30 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.shoppinghub.data.integration.PlatformSessionStore
@@ -92,7 +105,15 @@ import com.example.shoppinghub.ui.theme.LinearTokens
 import com.example.shoppinghub.ui.theme.TabularNumberStyle
 import com.example.shoppinghub.ui.theme.platformColor
 import com.example.shoppinghub.ui.theme.statusColor
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /** 统一 Linear × Apple 仪表盘面板容器，提供斜向镜面玻璃描边与温润圆角。 */
 @Composable
@@ -263,6 +284,18 @@ fun SpendingHeroBanner(
         ),
         label = "heroDrift",
     )
+    // 135° Apple Wallet 镜面流光掠过：切换维度即刻触发，并柔和周期重播
+    val sweepAnim = remember { Animatable(0f) }
+    LaunchedEffect(orderMaxAgeDays, selectedPlatform) {
+        while (true) {
+            sweepAnim.snapTo(0f)
+            sweepAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 920, easing = FastOutSlowInEasing),
+            )
+            delay(6500L)
+        }
+    }
 
     val badgeInteraction = remember { MutableInteractionSource() }
     val heroStart = Color(0xFF0C0E16)
@@ -353,6 +386,23 @@ fun SpendingHeroBanner(
                         end = Offset(size.width * 0.6f, size.height * 0.48f),
                     ),
                 )
+
+                // 周期性 135° 斜向镜面扫光
+                val sweepP = sweepAnim.value
+                if (sweepP in 0.01f..0.99f) {
+                    val xStart = -size.width * 0.35f + sweepP * (size.width * 1.7f)
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                Color.White.copy(alpha = 0.09f),
+                                Color.Transparent,
+                            ),
+                            start = Offset(xStart, 0f),
+                            end = Offset(xStart + size.width * 0.36f, size.height * 0.72f),
+                        ),
+                    )
+                }
             }
 
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(15.dp)) {
@@ -709,79 +759,188 @@ fun PriorityPickupBoard(
                     ?: "暂未获取取件地址"
                 val rowInteraction = remember(order.id) { MutableInteractionSource() }
                 val pickupInteraction = remember(order.id) { MutableInteractionSource() }
+                val density = LocalDensity.current
+                val maxDragPx = with(density) { 82.dp.toPx() }
+                val triggerThresholdPx = with(density) { 54.dp.toPx() }
+                val dragOffsetX = remember(order.id) { Animatable(0f) }
+                val rowScope = rememberCoroutineScope()
+                var thresholdHapticFired by remember(order.id) { mutableStateOf(false) }
 
-                Row(
+                val currentOffset = dragOffsetX.value
+                val swipeProgress = (abs(currentOffset) / triggerThresholdPx).coerceIn(0f, 1f)
+                val isSwipingRight = currentOffset > 2f
+                val isSwipingLeft = currentOffset < -2f && code != null
+
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .linearPressScale(interactionSource = rowInteraction, pressedScale = 0.985f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(colors.pickupItemBg)
-                        .border(1.dp, colors.pickupBorder.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
-                        .clickable(
-                            interactionSource = rowInteraction,
-                            indication = null,
-                        ) {
-                            LinearHaptics.tick(view)
-                            onOrderClick(order)
-                        }
-                        .padding(horizontal = 10.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .clip(RoundedCornerShape(14.dp)),
                 ) {
-                    ProductThumbnail(
-                        imageUrl = order.items.firstOrNull()?.imageUrl,
-                        title = order.title,
-                        platform = order.platform,
-                        size = 44.dp,
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            code ?: "暂未获取取件码",
-                            color = colors.amber,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = if (code == null) 13.sp else 18.sp,
-                            style = TabularNumberStyle,
-                        )
-                        Text(
-                            order.title,
-                            color = colors.secondaryInk,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            "取件地址：$station",
-                            color = colors.secondaryInk,
-                            fontSize = 12.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    // 滑动快捷底层操作槽
+                    if (isSwipingRight || isSwipingLeft) {
+                        Row(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .background(
+                                    if (isSwipingRight) {
+                                        colors.mint.copy(alpha = 0.16f + 0.12f * swipeProgress)
+                                    } else {
+                                        colors.amber.copy(alpha = 0.16f + 0.12f * swipeProgress)
+                                    },
+                                )
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = if (isSwipingRight) Arrangement.Start else Arrangement.End,
+                        ) {
+                            if (isSwipingRight) {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = null,
+                                    tint = colors.mint,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = if (swipeProgress >= 1f) "松手标为已取" else "右滑已取件",
+                                    color = colors.mint,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            } else {
+                                Text(
+                                    text = if (swipeProgress >= 1f) "松手复制取件码" else "左滑复制",
+                                    color = colors.amber,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Icon(
+                                    imageVector = Icons.Filled.ContentCopy,
+                                    contentDescription = null,
+                                    tint = colors.amber,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
                     }
-                    if (code != null) {
-                        CopyActionButton(
-                            onCopy = {
-                                context.copyPlainText(code)
-                                onCopied("已复制取件码 $code")
-                            },
-                        )
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Box(
+
+                    Row(
                         modifier = Modifier
-                            .linearPressScale(interactionSource = pickupInteraction, pressedScale = 0.93f)
-                            .clip(CircleShape)
-                            .background(colors.mint.copy(alpha = 0.14f))
-                            .border(1.dp, colors.mint.copy(alpha = 0.30f), CircleShape)
+                            .fillMaxWidth()
+                            .offset { IntOffset(dragOffsetX.value.roundToInt(), 0) }
+                            .pointerInput(order.id, code) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = { thresholdHapticFired = false },
+                                    onHorizontalDrag = { change, dragAmount ->
+                                        change.consume()
+                                        val minBound = if (code != null) -maxDragPx else 0f
+                                        val next = (dragOffsetX.value + dragAmount).coerceIn(minBound, maxDragPx)
+                                        rowScope.launch { dragOffsetX.snapTo(next) }
+                                        val pastThreshold = abs(next) >= triggerThresholdPx
+                                        if (pastThreshold && !thresholdHapticFired) {
+                                            thresholdHapticFired = true
+                                            LinearHaptics.tick(view)
+                                        } else if (!pastThreshold) {
+                                            thresholdHapticFired = false
+                                        }
+                                    },
+                                    onDragEnd = {
+                                        val finalOffset = dragOffsetX.value
+                                        if (finalOffset >= triggerThresholdPx) {
+                                            LinearHaptics.confirm(view)
+                                            onMarkPickedUp(order)
+                                        } else if (finalOffset <= -triggerThresholdPx && code != null) {
+                                            LinearHaptics.confirm(view)
+                                            context.copyPlainText(code)
+                                            onCopied("已复制取件码 $code")
+                                        }
+                                        rowScope.launch {
+                                            dragOffsetX.animateTo(
+                                                targetValue = 0f,
+                                                animationSpec = LinearTokens.SpringBouncy,
+                                            )
+                                        }
+                                    },
+                                    onDragCancel = {
+                                        rowScope.launch {
+                                            dragOffsetX.animateTo(
+                                                targetValue = 0f,
+                                                animationSpec = LinearTokens.SpringBouncy,
+                                            )
+                                        }
+                                    },
+                                )
+                            }
+                            .linearPressScale(interactionSource = rowInteraction, pressedScale = 0.985f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(colors.pickupItemBg)
+                            .border(1.dp, colors.pickupBorder.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
                             .clickable(
-                                interactionSource = pickupInteraction,
+                                interactionSource = rowInteraction,
                                 indication = null,
                             ) {
-                                LinearHaptics.confirm(view)
-                                onMarkPickedUp(order)
+                                LinearHaptics.tick(view)
+                                onOrderClick(order)
                             }
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("已取", color = colors.mint, fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
+                        ProductThumbnail(
+                            imageUrl = order.items.firstOrNull()?.imageUrl,
+                            title = order.title,
+                            platform = order.platform,
+                            size = 44.dp,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                code ?: "暂未获取取件码",
+                                color = colors.amber,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = if (code == null) 13.sp else 18.sp,
+                                style = TabularNumberStyle,
+                            )
+                            Text(
+                                order.title,
+                                color = colors.secondaryInk,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "取件地址：$station",
+                                color = colors.secondaryInk,
+                                fontSize = 12.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (code != null) {
+                            CopyActionButton(
+                                onCopy = {
+                                    context.copyPlainText(code)
+                                    onCopied("已复制取件码 $code")
+                                },
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .linearPressScale(interactionSource = pickupInteraction, pressedScale = 0.93f)
+                                .clip(CircleShape)
+                                .background(colors.mint.copy(alpha = 0.14f))
+                                .border(1.dp, colors.mint.copy(alpha = 0.30f), CircleShape)
+                                .clickable(
+                                    interactionSource = pickupInteraction,
+                                    indication = null,
+                                ) {
+                                    LinearHaptics.confirm(view)
+                                    onMarkPickedUp(order)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text("已取", color = colors.mint, fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
+                        }
                     }
                 }
             }
@@ -843,13 +1002,21 @@ fun PlatformDonutChartPanel(
         )
         item.platform to widthDp
     }
+    val segmentPopOffsets = activeBreakdowns.associate { item ->
+        val popPx by animateFloatAsState(
+            targetValue = if (selectedPlatform == item.platform) 1f else 0f,
+            animationSpec = spring(dampingRatio = 0.62f, stiffness = 420f),
+            label = "donutPop_${item.platform.name}",
+        )
+        item.platform to popPx
+    }
     val segmentColors = activeBreakdowns.associate { item ->
         item.platform to platformColor(item.platform, colors.isDark)
     }
 
     DashboardPanel(
         title = "平台消费占比",
-        subtitle = "点击图例快速筛选对应平台",
+        subtitle = "点击扇区或图例快速筛选平台",
         action = {
             if (selectedPlatform != null) {
                 TextButton(onClick = {
@@ -868,11 +1035,43 @@ fun PlatformDonutChartPanel(
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Box(
-                modifier = Modifier.size(120.dp),
+                modifier = Modifier.size(124.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 val trackColor = colors.divider
-                Canvas(Modifier.fillMaxSize().padding(8.dp)) {
+                Canvas(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(10.dp)
+                        .pointerInput(activeBreakdowns, selectedPlatform) {
+                            if (activeBreakdowns.isEmpty()) return@pointerInput
+                            detectTapGestures { tap ->
+                                val cx = size.width / 2f
+                                val cy = size.height / 2f
+                                val dx = tap.x - cx
+                                val dy = tap.y - cy
+                                val dist = hypot(dx, dy)
+                                val minDim = minOf(size.width, size.height).toFloat()
+                                val outerR = minDim / 2f + 10.dp.toPx()
+                                val innerR = (minDim / 2f - 24.dp.toPx()).coerceAtLeast(8f)
+                                if (dist in innerR..outerR) {
+                                    // 以 -90°（12 点钟方向）为起点顺时针归一化角度 [0, 360)
+                                    val rawDeg = (atan2(dy.toDouble(), dx.toDouble()) * 180.0 / PI).toFloat()
+                                    val normalized = ((rawDeg + 90f) % 360f + 360f) % 360f
+                                    var acc = 0f
+                                    for (item in activeBreakdowns) {
+                                        val span = item.shareRatio * 360f
+                                        if (normalized in acc..(acc + span)) {
+                                            LinearHaptics.tick(view)
+                                            onPlatformSelected(if (selectedPlatform == item.platform) null else item.platform)
+                                            break
+                                        }
+                                        acc += span
+                                    }
+                                }
+                            }
+                        },
+                ) {
                     val defaultStroke = Stroke(width = 13.dp.toPx(), cap = StrokeCap.Butt)
                     if (activeBreakdowns.isEmpty()) {
                         drawArc(
@@ -886,17 +1085,24 @@ fun PlatformDonutChartPanel(
                         var startAngle = -90f
                         val gapAngle = if (activeBreakdowns.size > 1) 3.5f else 0f
                         val progress = sweepProgress.value
+                        val popDistancePx = 3.5.dp.toPx()
                         activeBreakdowns.forEach { item ->
                             val fullSlice = item.shareRatio * 360f
                             val sweep = ((fullSlice - gapAngle) * progress).coerceAtLeast(1.5f)
                             val baseColor = segmentColors[item.platform] ?: Color.Gray
                             val alpha = segmentAlphas[item.platform] ?: 1f
                             val strokeWidthPx = (segmentWidths[item.platform] ?: 13.dp).toPx()
+                            val popRatio = segmentPopOffsets[item.platform] ?: 0f
+                            val midAngleRad = ((startAngle + sweep / 2f) * PI / 180.0)
+                            val shiftX = (cos(midAngleRad) * popDistancePx * popRatio).toFloat()
+                            val shiftY = (sin(midAngleRad) * popDistancePx * popRatio).toFloat()
                             drawArc(
                                 color = baseColor.copy(alpha = alpha),
                                 startAngle = startAngle,
                                 sweepAngle = sweep,
                                 useCenter = false,
+                                topLeft = Offset(shiftX, shiftY),
+                                size = Size(size.width, size.height),
                                 style = Stroke(width = strokeWidthPx, cap = StrokeCap.Round),
                             )
                             startAngle += fullSlice * progress

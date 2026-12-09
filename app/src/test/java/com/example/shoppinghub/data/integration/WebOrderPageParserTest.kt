@@ -398,6 +398,13 @@ x2
     }
 
     @Test
+    fun rejectsJdDeliveryAndTrackingSentencesAsShippingAddresses() {
+        assertTrue(!WebOrderPageParser.isValidShippingAddress("您的订单已送达至北京市海淀区中关村大街1号（张先生）"))
+        assertTrue(!WebOrderPageParser.isValidShippingAddress("您的订单正在派送至上海市浦东新区张江路88号"))
+        assertTrue(WebOrderPageParser.isValidShippingAddress("广东省深圳市南山区科技路88号（李先生 138****1234）"))
+    }
+
+    @Test
     fun parsesJdRelativeBucketImageAndDomFallbackImageLine() {
         assertEquals(
             "https://img10.360buyimg.com/n0/jfs/t1/123/456/789.jpg",

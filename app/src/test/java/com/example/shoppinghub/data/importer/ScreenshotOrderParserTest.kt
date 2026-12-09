@@ -90,6 +90,88 @@ class ScreenshotOrderParserTest {
     }
 
     @Test
+    fun recognizesJdTimelinePhrasesAndSortsByActualTraceTimes() {
+        val importedAt = Instant.parse("2026-12-06T04:00:00Z")
+        val repeatedArrival = "您的订单已到达【合肥散货分拣中心】"
+        val lines = listOf(
+            OcrTextLine("京东物流 JD0272377681340"),
+            OcrTextLine("您的订单已离开【合肥散货分拣中心】，正在发往下一"),
+            OcrTextLine("站【合肥庐江站】的路上"),
+            OcrTextLine("（预计12月4日09:00-15:00送达）"),
+            OcrTextLine("12-05 23:55"),
+            OcrTextLine(repeatedArrival),
+            OcrTextLine("12-05 22:45"),
+            OcrTextLine("您的订单已离开【合肥双凤接货仓】，正在发往下一站【合肥散货分拣中心】的路上"),
+            OcrTextLine("12-05 22:10"),
+            OcrTextLine("您的订单已到达【合肥双凤接货仓】"),
+            OcrTextLine("12-05 22:10"),
+            OcrTextLine(repeatedArrival),
+            OcrTextLine("12-04 22:45"),
+            OcrTextLine("您的快件已揽收完成。"),
+            OcrTextLine("12-05 22:10"),
+            OcrTextLine("您的订单已送达至【皖江家园门卫室】。如有疑问您可以联系配送员确认。"),
+            OcrTextLine("12-05 10:37"),
+            OcrTextLine("您的订单正在派送中，请准备签收（快递员：周鹏，电话：19355566443）"),
+            OcrTextLine("12-05 08:55"),
+            OcrTextLine("您的订单已到达【合肥庐江站】，营业部电话：13075568013"),
+            OcrTextLine("12-05 07:51"),
+            OcrTextLine("您的订单已经进入京东合肥仓库准备出库"),
+            OcrTextLine("12-03 21:26"),
+        )
+
+        val parsed = ScreenshotOrderParser.parse(
+            lines = lines,
+            selectedPlatform = null,
+            now = importedAt,
+            zoneId = zone,
+        )
+
+        assertEquals(ShoppingPlatform.JD, parsed.platform)
+        assertEquals("JD0272377681340", parsed.trackingNo)
+        assertEquals(10, parsed.events.size)
+        assertEquals("您的订单已离开【合肥散货分拣中心】，正在发往下一站【合肥庐江站】的路上（预计12月4日09:00-15:00送达）", parsed.events.first().description)
+        assertEquals(Instant.parse("2026-12-05T15:55:00Z"), parsed.events.first().occurredAt)
+        assertEquals(Instant.parse("2026-12-03T13:26:00Z"), parsed.events.last().occurredAt)
+        assertEquals(2, parsed.events.count { it.description == repeatedArrival })
+        assertTrue(parsed.events.none { it.occurredAt == importedAt })
+    }
+
+    @Test
+    fun skipsLogisticsEventsWhenOcrHasNoUsableTimestamp() {
+        val importedAt = Instant.parse("2026-12-06T04:00:00Z")
+        val parsed = ScreenshotOrderParser.parse(
+            lines = listOf(
+                OcrTextLine("京东物流 JD0272377681340"),
+                OcrTextLine("物流节点"),
+                OcrTextLine("快件已揽收完成。"),
+                OcrTextLine("客服热线 950616"),
+            ),
+            selectedPlatform = ShoppingPlatform.JD,
+            now = importedAt,
+            zoneId = zone,
+        )
+
+        assertTrue(parsed.events.isEmpty())
+    }
+
+    @Test
+    fun mapsYearlessJdTraceTimeToPreviousYearAfterNewYear() {
+        val importedAt = Instant.parse("2027-01-02T04:00:00Z")
+        val parsed = ScreenshotOrderParser.parse(
+            lines = listOf(
+                OcrTextLine("您的订单已到达【合肥庐江站】"),
+                OcrTextLine("12-31 23:55"),
+            ),
+            selectedPlatform = ShoppingPlatform.JD,
+            now = importedAt,
+            zoneId = zone,
+        )
+
+        assertEquals(1, parsed.events.size)
+        assertEquals(Instant.parse("2026-12-31T15:55:00Z"), parsed.events.single().occurredAt)
+    }
+
+    @Test
     fun detectsRefundedAndCanceledScreenshotOrderStatuses() {
         val refunded = ScreenshotOrderParser.parse(
             lines = listOf(

@@ -238,6 +238,7 @@ object LinearHaptics {
 object LinearThemePrefs {
     private const val PREFS_NAME = "shoppinghub_ui_prefs"
     private const val KEY_IS_DARK_THEME = "is_dark_theme"
+    private const val KEY_SPLASH_ANIM_ENABLED = "is_splash_anim_enabled"
 
     fun isDarkTheme(context: Context): Boolean {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -247,5 +248,15 @@ object LinearThemePrefs {
     fun setDarkTheme(context: Context, isDark: Boolean) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(KEY_IS_DARK_THEME, isDark).apply()
+    }
+
+    fun isSplashAnimEnabled(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_SPLASH_ANIM_ENABLED, true)
+    }
+
+    fun setSplashAnimEnabled(context: Context, enabled: Boolean) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_SPLASH_ANIM_ENABLED, enabled).apply()
     }
 }

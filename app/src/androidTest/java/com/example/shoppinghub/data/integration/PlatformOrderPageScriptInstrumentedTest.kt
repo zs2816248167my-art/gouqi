@@ -46,6 +46,66 @@ class PlatformOrderPageScriptInstrumentedTest {
     }
 
     @Test
+    fun jdDetailImportsFullTimelineAndKeepsDeliveryTraceOutOfAddress() {
+        val orderNumber = "JD2026120500012345"
+        val html = """
+            <html><head><style>
+              .track-list { height: 140px; overflow-y: auto; }
+              .trace-item { height: 74px; overflow: hidden; }
+            </style><script>
+              window.fixturePage = 0;
+              window.fixturePages = [
+                '<div class="trace-item"><div>2026-12-03/周四 23:55:28</div><div>运输中</div><div>您的订单已从分拣中心发往下一站</div></div>'
+              ];
+              window.addEventListener('DOMContentLoaded', () => {
+                const list = document.querySelector('.track-list');
+                list.addEventListener('scroll', () => {
+                  if (list.scrollTop + list.clientHeight >= list.scrollHeight - 2 && window.fixturePage < window.fixturePages.length) {
+                    const page = window.fixturePages[window.fixturePage++];
+                    setTimeout(() => list.insertAdjacentHTML('beforeend', page), 40);
+                  }
+                });
+              });
+            </script></head><body><main class="order-detail" data-order-id="$orderNumber">
+              <div>订单号：$orderNumber</div>
+              <div>商品名称：智能物流收纳箱</div>
+              <div>实付款 ¥49.00</div><div>运输中</div>
+              <button data-href="/orderTrack/orderTrace.action?orderId=$orderNumber">订单轨迹 &gt;</button>
+              <section class="track-list">
+                <div class="trace-item"><div>2026-12-04/周五 10:37:15</div><div>已签收</div><div>您的订单已送达至北京市海淀区中关村大街1号（张先生）</div></div>
+                <div class="trace-item"><div>08:55:54</div><div>派送中</div><div>您的订单正在派送中，请保持电话畅通</div></div>
+              </section>
+              <div>收货地址：广东省深圳市南山区科技路88号（李先生 138****1234）</div>
+            </main></body></html>
+        """.trimIndent()
+
+        val payload = evaluate(
+            html = html,
+            baseUrl = "https://details.jd.com/normal/item.action?orderid=$orderNumber",
+            script = PlatformOrderPageScript.EXTRACT_ACTIVE_DETAIL_PAGE_SCRIPT,
+            resultScript = """
+                (() => {
+                  const payload = JSON.parse(${PlatformOrderPageScript.EXTRACT_ACTIVE_DETAIL_PAGE_SCRIPT});
+                  return JSON.stringify(payload.timelineComplete ? payload : {waiting: true});
+                })()
+            """.trimIndent(),
+        )
+
+        assertEquals(
+            "https://details.jd.com/orderTrack/orderTrace.action?orderId=$orderNumber",
+            payload.optString("logisticsUrl"),
+        )
+        assertEquals("广东省深圳市南山区科技路88号（李先生 138****1234）", payload.optString("shippingAddress"))
+        assertTrue("滚动到底且内容稳定后才完成：$payload", payload.getBoolean("timelineComplete"))
+        val events = payload.getJSONArray("events")
+        assertEquals("已累计滚动区域中的所有节点：$payload", 3, events.length())
+        assertEquals("2026-12-04 10:37:15", events.getJSONObject(0).getString("time"))
+        assertEquals("2026-12-04 08:55:54", events.getJSONObject(1).getString("time"))
+        assertTrue(events.getJSONObject(0).getString("context").contains("订单已送达"))
+        assertTrue(events.getJSONObject(2).getString("context").contains("发往下一站"))
+    }
+
+    @Test
     fun completeOrderScopeRequiresExplicitAllTabAndLastPageEvidence() {
         listOf(ShoppingPlatform.TAOBAO, ShoppingPlatform.PDD).forEach { platform ->
             val payload = evaluate(

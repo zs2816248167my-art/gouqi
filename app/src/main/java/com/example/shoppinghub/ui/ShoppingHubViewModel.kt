@@ -29,6 +29,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -120,6 +121,8 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
     private val lastAutoEnrichAtMs = mutableMapOf<String, Long>()
     private val trackingRequests = TrackingRequestCoordinator<ExpressQueryResult>(viewModelScope)
     private var trackingRefreshJob: Job? = null
+    private val _isTrackingRefreshing = MutableStateFlow(false)
+    val isTrackingRefreshing: StateFlow<Boolean> = _isTrackingRefreshing.asStateFlow()
     private var lastResumeTrackingAtMs = 0L
 
     val uiState: StateFlow<ShoppingHubUiState> = combine(
@@ -618,19 +621,24 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
             onResult?.invoke("正在刷新物流，请稍候")
             return
         }
+        _isTrackingRefreshing.value = true
         trackingRefreshJob = viewModelScope.launch {
-            // 直接读取已加载仓储，冷启动时界面中的 orders 可能仍是空列表。
-            val targets = withContext(Dispatchers.IO) { TrackingRefreshPolicy.selectTargets(repository.snapshotOrders()) }
-            if (targets.isEmpty()) {
-                onResult?.invoke("当前没有需要刷新物流的包裹")
-                return@launch
+            try {
+                // 直接读取已加载仓储，冷启动时界面中的 orders 可能仍是空列表。
+                val targets = withContext(Dispatchers.IO) { TrackingRefreshPolicy.selectTargets(repository.snapshotOrders()) }
+                if (targets.isEmpty()) {
+                    onResult?.invoke("当前没有需要刷新物流的包裹")
+                    return@launch
+                }
+                val results = targets.map { order -> async { enrichOrder(order, force) } }.awaitAll().filterNotNull()
+                val succeeded = results.count { it.first }
+                val failed = results.size - succeeded
+                val failure = results.firstOrNull { !it.first }?.second?.takeUnless { it == "OPEN_WEB_FALLBACK" }
+                val suffix = if (failed > 0) "，未更新 $failed 笔${failure?.let { "（$it）" }.orEmpty()}" else ""
+                onResult?.invoke("物流刷新完成：成功 $succeeded 笔$suffix")
+            } finally {
+                _isTrackingRefreshing.value = false
             }
-            val results = targets.map { order -> async { enrichOrder(order, force) } }.awaitAll().filterNotNull()
-            val succeeded = results.count { it.first }
-            val failed = results.size - succeeded
-            val failure = results.firstOrNull { !it.first }?.second?.takeUnless { it == "OPEN_WEB_FALLBACK" }
-            val suffix = if (failed > 0) "，未更新 $failed 笔${failure?.let { "（$it）" }.orEmpty()}" else ""
-            onResult?.invoke("物流刷新完成：成功 $succeeded 笔$suffix")
         }
     }
 

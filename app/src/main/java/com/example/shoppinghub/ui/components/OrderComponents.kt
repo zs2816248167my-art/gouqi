@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -14,6 +15,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +32,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.LocalShipping
@@ -38,15 +42,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.shoppinghub.data.model.Order
@@ -59,8 +67,10 @@ import com.example.shoppinghub.ui.theme.LinearTokens
 import com.example.shoppinghub.ui.theme.TabularNumberStyle
 import com.example.shoppinghub.ui.theme.platformColor
 import com.example.shoppinghub.ui.theme.statusColor
+import kotlinx.coroutines.launch
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
 
 private val CompactDateFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
 
@@ -178,13 +188,99 @@ fun OrderCard(
         animationSpec = LinearTokens.SpringBouncy,
         label = "expandArrow",
     )
+    val density = LocalDensity.current
+    val swipeMaxPx = with(density) { 78.dp.toPx() }
+    val swipeTriggerPx = with(density) { 52.dp.toPx() }
+    val swipeOffsetX = remember(order.id) { Animatable(0f) }
+    val swipeScope = rememberCoroutineScope()
+    var swipeThresholdFired by remember(order.id) { mutableStateOf(false) }
 
-    LinearCard(
-        modifier = modifier,
-        shape = RoundedCornerShape(LinearTokens.CardRadius),
-        accentBorder = if (expanded) colors.accentBright.copy(alpha = 0.55f) else null,
-        onClick = { onClick(order) },
+    val quickCopyPayload = remember(order) {
+        val pickup = order.shipment?.pickupCode?.takeIf(String::isNotBlank)
+        val tracking = order.shipment?.trackingNo?.takeIf(String::isNotBlank)
+        when {
+            pickup != null -> Triple("取件码", pickup, "已复制取件码 $pickup")
+            tracking != null -> Triple("运单号", tracking, "已复制运单号")
+            else -> Triple("订单号", order.displayOrderNumber(), "已复制订单号")
+        }
+    }
+    val swipeProgress = (swipeOffsetX.value / swipeTriggerPx).coerceIn(0f, 1f)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(LinearTokens.CardRadius)),
     ) {
+        if (swipeOffsetX.value > 2f) {
+            Row(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(colors.accent.copy(alpha = 0.14f + 0.12f * swipeProgress))
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.ContentCopy,
+                    contentDescription = null,
+                    tint = colors.accentBright,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (swipeProgress >= 1f) {
+                        "松手复制${quickCopyPayload.first}"
+                    } else {
+                        "右滑复制${quickCopyPayload.first}"
+                    },
+                    color = colors.accentBright,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
+        LinearCard(
+            modifier = Modifier
+                .offset { IntOffset(swipeOffsetX.value.roundToInt(), 0) }
+                .pointerInput(order.id, quickCopyPayload) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { swipeThresholdFired = false },
+                        onHorizontalDrag = { change, dragAmount ->
+                            if (swipeOffsetX.value > 0f || dragAmount > 0f) {
+                                change.consume()
+                                val next = (swipeOffsetX.value + dragAmount).coerceIn(0f, swipeMaxPx)
+                                swipeScope.launch { swipeOffsetX.snapTo(next) }
+                                val reached = next >= swipeTriggerPx
+                                if (reached && !swipeThresholdFired) {
+                                    swipeThresholdFired = true
+                                    LinearHaptics.tick(view)
+                                } else if (!reached) {
+                                    swipeThresholdFired = false
+                                }
+                            }
+                        },
+                        onDragEnd = {
+                            if (swipeOffsetX.value >= swipeTriggerPx) {
+                                LinearHaptics.confirm(view)
+                                context.copyPlainText(quickCopyPayload.second)
+                                onCopied(quickCopyPayload.third)
+                            }
+                            swipeScope.launch {
+                                swipeOffsetX.animateTo(0f, LinearTokens.SpringBouncy)
+                            }
+                        },
+                        onDragCancel = {
+                            swipeScope.launch {
+                                swipeOffsetX.animateTo(0f, LinearTokens.SpringBouncy)
+                            }
+                        },
+                    )
+                },
+            shape = RoundedCornerShape(LinearTokens.CardRadius),
+            accentBorder = if (expanded) colors.accentBright.copy(alpha = 0.55f) else null,
+            glowColor = if (expanded) colors.accentBright else null,
+            onClick = { onClick(order) },
+        ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
@@ -416,6 +512,7 @@ fun OrderCard(
                 }
             }
         }
+    }
     }
 }
 

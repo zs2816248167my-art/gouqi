@@ -1,5 +1,7 @@
 package com.example.shoppinghub.ui.screens
 
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,13 +17,18 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -38,6 +45,7 @@ import com.example.shoppinghub.ui.components.EmptyOrders
 import com.example.shoppinghub.ui.components.FulfillmentAndQuickControlPanel
 import com.example.shoppinghub.ui.components.LinearCard
 import com.example.shoppinghub.ui.components.LinearGhostButton
+import com.example.shoppinghub.ui.components.LinearPullToRefreshBox
 import com.example.shoppinghub.ui.components.OrderCard
 import com.example.shoppinghub.ui.components.PlatformDonutChartPanel
 import com.example.shoppinghub.ui.components.PriorityPickupBoard
@@ -63,10 +71,12 @@ fun DashboardScreen(
     backgroundSyncEnabled: Boolean = true,
     orderMaxAgeDays: Int = PlatformSessionStore.DEFAULT_ORDER_MAX_AGE_DAYS,
     userPhone: String = "",
+    isRefreshing: Boolean = false,
     bottomOverlayPadding: Dp = 16.dp,
     onPlatformSelected: (ShoppingPlatform?) -> Unit,
     onStatusSelected: (OrderStatus?) -> Unit,
     onSelectOrderMaxAgeDays: (Int) -> Unit = {},
+    onRefresh: () -> Unit = {},
     onImport: () -> Unit,
     onImportScreenshot: () -> Unit = {},
     onCaptureClipboard: () -> Unit,
@@ -88,6 +98,17 @@ fun DashboardScreen(
     val isMedium = screenWidthDp >= 600
     val previewOrders = remember(filteredOrders) { filteredOrders.take(DASHBOARD_PREVIEW_LIMIT) }
     val previewRows = remember(previewOrders) { previewOrders.chunked(2) }
+    val listState = rememberLazyListState()
+    val parallaxMaxPx = with(LocalDensity.current) { 180.dp.toPx() }
+    val heroScrollProgress by remember(parallaxMaxPx) {
+        derivedStateOf {
+            if (listState.firstVisibleItemIndex == 0) {
+                (listState.firstVisibleItemScrollOffset / parallaxMaxPx).coerceIn(0f, 1f)
+            } else {
+                1f
+            }
+        }
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
         Column(
@@ -114,10 +135,16 @@ fun DashboardScreen(
                 .background(colors.border),
         )
 
-        LazyColumn(
+        LinearPullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = onRefresh,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
+        ) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
                 start = 16.dp,
                 top = 12.dp,
@@ -144,7 +171,15 @@ fun DashboardScreen(
                                 onPlatformSelected(null)
                                 onStatusSelected(null)
                             },
-                            modifier = Modifier.weight(1.1f).fillMaxHeight(),
+                            modifier = Modifier
+                                .weight(1.1f)
+                                .fillMaxHeight()
+                                .graphicsLayer {
+                                    val p = heroScrollProgress
+                                    scaleX = 1f - 0.02f * p
+                                    scaleY = 1f - 0.02f * p
+                                    alpha = 1f - 0.10f * p
+                                },
                         )
                         BentoKpiGrid(
                             metrics = viewMetrics,
@@ -171,6 +206,13 @@ fun DashboardScreen(
                         onResetFilters = {
                             onPlatformSelected(null)
                             onStatusSelected(null)
+                        },
+                        modifier = Modifier.graphicsLayer {
+                            val p = heroScrollProgress
+                            scaleX = 1f - 0.025f * p
+                            scaleY = 1f - 0.025f * p
+                            translationY = -6.dp.toPx() * p
+                            alpha = 1f - 0.14f * p
                         },
                     )
                 }
@@ -338,7 +380,11 @@ fun DashboardScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .animateItem(),
+                        .animateItem(
+                            fadeInSpec = tween(220),
+                            placementSpec = spring(dampingRatio = 0.78f, stiffness = 380f),
+                            fadeOutSpec = tween(160),
+                        ),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     rowOrders.forEach { order ->
@@ -360,7 +406,11 @@ fun DashboardScreen(
                     order = order,
                     onClick = onOrderClick,
                     onCopied = onCopied,
-                    modifier = Modifier.animateItem(),
+                    modifier = Modifier.animateItem(
+                        fadeInSpec = tween(220),
+                        placementSpec = spring(dampingRatio = 0.78f, stiffness = 380f),
+                        fadeOutSpec = tween(160),
+                    ),
                 )
             }
         }
@@ -379,6 +429,7 @@ fun DashboardScreen(
                     }
                 }
             }
+        }
         }
         }
     }

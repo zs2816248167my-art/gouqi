@@ -1194,7 +1194,13 @@ class PlatformAutoSyncWebView(
             }
         }
         detailNavStepTimeoutRunnable = stepTimeout
-        handler.postDelayed(stepTimeout, if (singleEnrichMode) SINGLE_DETAIL_NAV_STEP_TIMEOUT_MS else DETAIL_NAV_STEP_TIMEOUT_MS)
+        val stepTimeoutMs = when {
+            platform == ShoppingPlatform.JD && nextTask.needLogistics && nextTask.isSingleLookup -> JD_SINGLE_DETAIL_NAV_STEP_TIMEOUT_MS
+            platform == ShoppingPlatform.JD && nextTask.needLogistics -> JD_DETAIL_NAV_STEP_TIMEOUT_MS
+            singleEnrichMode -> SINGLE_DETAIL_NAV_STEP_TIMEOUT_MS
+            else -> DETAIL_NAV_STEP_TIMEOUT_MS
+        }
+        handler.postDelayed(stepTimeout, stepTimeoutMs)
         loadUrl(nextTask.url)
     }
 
@@ -1215,9 +1221,20 @@ class PlatformAutoSyncWebView(
                 val imgUrl = json?.optString("imageUrl").orEmpty().trim()
                 val etaHint = json?.optString("etaHint").orEmpty().trim()
                 val logisticsUrl = json?.optString("logisticsUrl").orEmpty().trim()
+                val timelineComplete = json?.optBoolean("timelineComplete", platform != ShoppingPlatform.JD) ?: false
+                val maxPolls = when {
+                    platform == ShoppingPlatform.JD && task.needLogistics && task.isSingleLookup -> JD_SINGLE_DETAIL_NAV_MAX_POLLS
+                    platform == ShoppingPlatform.JD && task.needLogistics -> JD_DETAIL_NAV_MAX_POLLS
+                    singleEnrichMode -> SINGLE_DETAIL_NAV_MAX_POLLS
+                    else -> DETAIL_NAV_MAX_POLLS
+                }
                 val patch = json?.let { WebSyncPayloadDecoder.parseDetailPatch(it, fallbackOrderNumber = orderId) }
                     ?.takeIf { it.orderNumber == orderId }
-                if (platform == ShoppingPlatform.JD && task.needLogistics && !task.logisticsNavigationAttempted &&
+                if (platform == ShoppingPlatform.JD && task.needLogistics && !timelineComplete && attempt + 1 < maxPolls) {
+                    scheduleDetailNavPoll(attempt + 1, expectedGen)
+                    return@evaluateJavascript
+                }
+                if (platform == ShoppingPlatform.JD && task.needLogistics && timelineComplete && !task.logisticsNavigationAttempted &&
                     (track.isEmpty() || patch?.events.isNullOrEmpty())
                 ) {
                     val logisticsUri = android.net.Uri.parse(logisticsUrl)
@@ -1237,10 +1254,8 @@ class PlatformAutoSyncWebView(
                 }
 
                 val satisfied = patch != null && (!task.needAddress || addr.isNotEmpty()) &&
-                    (!task.needLogistics || (track.isNotEmpty() && patch.events.isNotEmpty())) &&
+                    (!task.needLogistics || (track.isNotEmpty() && patch.events.isNotEmpty() && timelineComplete)) &&
                     (!task.needImage || imgUrl.isNotEmpty())
-
-                val maxPolls = if (singleEnrichMode) SINGLE_DETAIL_NAV_MAX_POLLS else DETAIL_NAV_MAX_POLLS
                 if (!satisfied && attempt + 1 < maxPolls) {
                     scheduleDetailNavPoll(attempt + 1, expectedGen)
                     return@evaluateJavascript
@@ -1269,7 +1284,8 @@ class PlatformAutoSyncWebView(
             }
         }
         detailNavPollRunnable = runnable
-        handler.postDelayed(runnable, DETAIL_NAV_POLL_MS)
+        val pollDelay = if (platform == ShoppingPlatform.JD && task.needLogistics) JD_DETAIL_NAV_POLL_MS else DETAIL_NAV_POLL_MS
+        handler.postDelayed(runnable, pollDelay)
     }
 
     private fun skipCurrentDetailNavOrder() {
@@ -1518,6 +1534,11 @@ class PlatformAutoSyncWebView(
         const val DETAIL_NAV_MAX_POLLS = 10
         const val DETAIL_NAV_STEP_TIMEOUT_MS = 15_000L
         const val SINGLE_DETAIL_NAV_MAX_POLLS = 6
+        const val JD_DETAIL_NAV_POLL_MS = 300L
+        const val JD_DETAIL_NAV_MAX_POLLS = 42
+        const val JD_SINGLE_DETAIL_NAV_MAX_POLLS = 26
+        const val JD_DETAIL_NAV_STEP_TIMEOUT_MS = 18_000L
+        const val JD_SINGLE_DETAIL_NAV_STEP_TIMEOUT_MS = 12_000L
         const val SINGLE_DETAIL_NAV_STEP_TIMEOUT_MS = 9_000L
     }
 }

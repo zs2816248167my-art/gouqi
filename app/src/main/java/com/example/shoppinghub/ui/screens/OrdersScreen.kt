@@ -1,6 +1,9 @@
 package com.example.shoppinghub.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -9,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -64,6 +69,7 @@ import com.example.shoppinghub.ui.components.AnimatedCountText
 import com.example.shoppinghub.ui.components.AnimatedCurrencyText
 import com.example.shoppinghub.ui.components.EmptyOrders
 import com.example.shoppinghub.ui.components.LinearCard
+import com.example.shoppinghub.ui.components.LinearPullToRefreshBox
 import com.example.shoppinghub.ui.components.OrderCard
 import com.example.shoppinghub.ui.components.PlatformFilterRow
 import com.example.shoppinghub.ui.components.StatusFilterRow
@@ -81,12 +87,14 @@ fun OrdersScreen(
     selectedPlatform: ShoppingPlatform?,
     selectedStatus: OrderStatus?,
     sortOption: OrderSortOption,
+    isRefreshing: Boolean = false,
     bottomOverlayPadding: Dp = 16.dp,
     onSearchQueryChange: (String) -> Unit,
     onPlatformSelected: (ShoppingPlatform?) -> Unit,
     onStatusSelected: (OrderStatus?) -> Unit,
     onSortChanged: (OrderSortOption) -> Unit,
     onResetFilters: () -> Unit,
+    onRefresh: () -> Unit = {},
     onImport: () -> Unit,
     onImportScreenshot: (() -> Unit)? = null,
     onCopied: (String) -> Unit,
@@ -99,10 +107,22 @@ fun OrdersScreen(
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
     val columns = if (screenWidthDp >= 700) 2 else 1
     val hasActiveFilter = searchQuery.isNotBlank() || selectedPlatform != null || selectedStatus != null
+    val searchInteractionSource = remember { MutableInteractionSource() }
+    val isSearchFocused by searchInteractionSource.collectIsFocusedAsState()
+    val searchScale by animateFloatAsState(
+        targetValue = if (isSearchFocused) 1.008f else 1f,
+        animationSpec = LinearTokens.SpringBouncy,
+        label = "searchFocusScale",
+    )
 
+    LinearPullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = modifier.fillMaxSize(),
+    ) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(columns),
-        modifier = modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = 16.dp,
             top = 14.dp,
@@ -120,10 +140,11 @@ fun OrdersScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        // iOS Spotlight 风格全圆角胶囊搜索栏
+                        // iOS Spotlight 风格全圆角胶囊搜索栏（聚焦带微光扩张感）
                         OutlinedTextField(
                             value = searchQuery,
                             onValueChange = onSearchQueryChange,
+                            interactionSource = searchInteractionSource,
                             placeholder = {
                                 Text(
                                     "搜索商品、订单号、运单号、取件码或规格",
@@ -164,7 +185,12 @@ fun OrdersScreen(
                             ),
                             shape = CircleShape,
                             singleLine = true,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .graphicsLayer {
+                                    scaleX = searchScale
+                                    scaleY = searchScale
+                                },
                         )
                         Box {
                             val sortSource = remember { MutableInteractionSource() }
@@ -274,9 +300,14 @@ fun OrdersScreen(
                     order = order,
                     onClick = onOrderClick,
                     onCopied = onCopied,
-                    modifier = Modifier.animateItem(),
+                    modifier = Modifier.animateItem(
+                        fadeInSpec = tween(220),
+                        placementSpec = spring(dampingRatio = 0.78f, stiffness = 380f),
+                        fadeOutSpec = tween(160),
+                    ),
                 )
             }
         }
+    }
     }
 }

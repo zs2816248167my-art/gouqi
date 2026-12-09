@@ -1,6 +1,7 @@
 package com.example.shoppinghub
 
 import android.Manifest
+import android.animation.ObjectAnimator
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -9,7 +10,10 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.View
+import android.view.animation.AccelerateDecelerateInterpolator
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -17,6 +21,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -25,6 +31,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -77,31 +84,48 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.animation.doOnEnd
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.shoppinghub.data.importer.OrderCsvImporter
+import com.example.shoppinghub.data.integration.WebSyncPayloadDecoder
 import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.ShoppingPlatform
+import com.example.shoppinghub.data.repository.LocalOrderRepository
 import com.example.shoppinghub.data.tracking.ExpressPhoneLookup
 import com.example.shoppinghub.data.update.AppUpdate
 import com.example.shoppinghub.data.update.GithubReleaseUpdater
 import com.example.shoppinghub.ui.PickupCodeLookupUiResult
 import com.example.shoppinghub.ui.ShoppingHubViewModel
+import com.example.shoppinghub.ui.components.BrandSplashOverlay
 import com.example.shoppinghub.ui.components.DynamicStatusPill
 import com.example.shoppinghub.ui.components.FloatingGlassBottomBar
 import com.example.shoppinghub.ui.components.LinearNavTabSpec
@@ -113,6 +137,7 @@ import com.example.shoppinghub.ui.components.PhoneExpressLookupDialog
 import com.example.shoppinghub.ui.components.PickupCodeLookupDialog
 import com.example.shoppinghub.ui.components.ScreenshotImportDialog
 import com.example.shoppinghub.ui.components.linearPressScale
+import com.example.shoppinghub.ui.components.liquidGlassSurface
 import com.example.shoppinghub.ui.components.readPlainClipboard
 import com.example.shoppinghub.ui.screens.DashboardScreen
 import com.example.shoppinghub.ui.screens.OrdersScreen
@@ -123,15 +148,36 @@ import com.example.shoppinghub.ui.theme.LinearThemePrefs
 import com.example.shoppinghub.ui.theme.LinearTokens
 import com.example.shoppinghub.ui.theme.ShoppingHubTheme
 import com.example.shoppinghub.ui.theme.appleGlassBorder
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.haze
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.nio.charset.StandardCharsets
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+
+        val startUptime = SystemClock.uptimeMillis()
+        val repo = LocalOrderRepository.getInstance(applicationContext)
+        splashScreen.setKeepOnScreenCondition {
+            !repo.isInitialLoaded() && SystemClock.uptimeMillis() - startUptime < 350L
+        }
+        splashScreen.setOnExitAnimationListener { splashViewProvider ->
+            ObjectAnimator.ofFloat(splashViewProvider.view, View.ALPHA, 1f, 0f).apply {
+                interpolator = AccelerateDecelerateInterpolator()
+                duration = 180L
+                doOnEnd { splashViewProvider.remove() }
+                start()
+            }
+        }
+
         enableEdgeToEdge()
         setContent { ShoppingHubApp() }
     }
@@ -168,6 +214,7 @@ private fun ShoppingHubApp(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val isTrackingRefreshing by viewModel.isTrackingRefreshing.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val updatePreferences = remember(context) {
         context.getSharedPreferences(UPDATE_PREFERENCES, Context.MODE_PRIVATE)
@@ -206,6 +253,17 @@ private fun ShoppingHubApp(
     val useRail = screenWidthDp >= 640
 
     var isDarkTheme by remember { mutableStateOf(LinearThemePrefs.isDarkTheme(context)) }
+    var splashAnimEnabled by remember { mutableStateOf(LinearThemePrefs.isSplashAnimEnabled(context)) }
+    var hasPlayedColdSplash by rememberSaveable { mutableStateOf(false) }
+    var showBrandSplash by remember { mutableStateOf(!hasPlayedColdSplash && splashAnimEnabled) }
+    val hazeState = remember { HazeState() }
+    val captureLayer = rememberGraphicsLayer()
+    var rootCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var themeToggleCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var revealSnapshot by remember { mutableStateOf<ImageBitmap?>(null) }
+    var revealOrigin by remember { mutableStateOf(Offset.Zero) }
+    val revealProgress = remember { Animatable(0f) }
+
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var selectedOrderId by rememberSaveable { mutableStateOf<String?>(null) }
     var editorOrderId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -278,20 +336,34 @@ private fun ShoppingHubApp(
             ?: if (data.getBooleanExtra(PlatformWebActivity.EXTRA_PDD_SESSION_CONNECTED, false)) ShoppingPlatform.PDD else null
 
         val csv = data.getStringExtra(PlatformWebActivity.EXTRA_CSV)
-        if (!csv.isNullOrBlank()) {
+        val detailPatch = data.getStringExtra(PlatformWebActivity.EXTRA_DETAIL_PATCH_JSON)
+            ?.let { raw -> runCatching { WebSyncPayloadDecoder.parseDetailPatch(JSONObject(raw)) }.getOrNull() }
+        if (!csv.isNullOrBlank() || detailPatch != null) {
             scope.launch {
-                runCatching { viewModel.importCsv(csv, fromWebSync = true) }
-                    .onSuccess { imported ->
-                        if (connectedPlatform == null) {
-                            val added = imported.orders.size - imported.updatedCount
-                            val detail = imported.errors.firstOrNull()?.let { "；$it" }.orEmpty()
-                            snackbarHostState.showSnackbar(
-                                "自动读取：新增 $added 笔，更新 ${imported.updatedCount} 笔，跳过 ${imported.skippedRows} 行$detail",
-                            )
+                val imported = if (csv.isNullOrBlank()) {
+                    null
+                } else {
+                    runCatching { viewModel.importCsv(csv, fromWebSync = true) }
+                        .onFailure { error ->
+                            snackbarHostState.showSnackbar("订单导入失败：${error.message ?: "未知错误"}")
                         }
-                    }.onFailure { error ->
-                        snackbarHostState.showSnackbar("订单导入失败：${error.message ?: "未知错误"}")
+                        .getOrElse { return@launch }
+                }
+                if (imported != null && connectedPlatform == null) {
+                    val added = imported.orders.size - imported.updatedCount
+                    val detail = imported.errors.firstOrNull()?.let { "；$it" }.orEmpty()
+                    snackbarHostState.showSnackbar(
+                        "自动读取：新增 $added 笔，更新 ${imported.updatedCount} 笔，跳过 ${imported.skippedRows} 行$detail",
+                    )
+                }
+                if (detailPatch != null && connectedPlatform != null) {
+                    val patched = withContext(Dispatchers.IO) {
+                        viewModel.repository.applyDetailPatches(connectedPlatform, listOf(detailPatch))
                     }
+                    if (csv.isNullOrBlank() && patched > 0) {
+                        snackbarHostState.showSnackbar("已同步京东订单详情与 ${detailPatch.events.size} 条物流轨迹")
+                    }
+                }
             }
         }
 
@@ -496,6 +568,7 @@ private fun ShoppingHubApp(
     }
     val instantCaptureActive = uiState.accessibilityServiceEnabled && uiState.accessibilityCaptureEnabled
     val isSyncing = uiState.activeSyncPlatforms.isNotEmpty()
+    val isRefreshing = isSyncing || isTrackingRefreshing
     val syncSubtitle = when {
         uiState.activeSyncPlatforms.size > 1 ->
             "并行同步 ${uiState.activeSyncPlatforms.joinToString("、") { it.label }}…"
@@ -529,9 +602,20 @@ private fun ShoppingHubApp(
             (uiState.connectedPlatforms.isNotEmpty() && uiState.backgroundSyncEnabled) ||
             instantCaptureActive
 
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { rootCoordinates = it },
+        ) {
         Row(
             modifier = Modifier
                 .fillMaxSize()
+                .drawWithContent {
+                    captureLayer.record {
+                        this@drawWithContent.drawContent()
+                    }
+                    drawLayer(captureLayer)
+                }
                 .background(colors.canvasBg),
         ) {
             if (useRail) {
@@ -559,6 +643,8 @@ private fun ShoppingHubApp(
                             isSyncing = isSyncing,
                             isDarkTheme = isDarkTheme,
                             showAddButton = !useRail,
+                            hazeState = hazeState,
+                            onThemeTogglePositioned = { themeToggleCoordinates = it },
                             onStatusPillClick = {
                                 when {
                                     uiState.platformNeedsRelogin.isNotEmpty() -> selectedTab = 2
@@ -568,9 +654,38 @@ private fun ShoppingHubApp(
                             },
                             onToggleTheme = {
                                 LinearHaptics.impact(view)
-                                val next = !isDarkTheme
-                                isDarkTheme = next
-                                LinearThemePrefs.setDarkTheme(context, next)
+                                if (revealSnapshot == null) {
+                                    val root = rootCoordinates
+                                    val toggle = themeToggleCoordinates
+                                    val center = if (root != null && toggle != null && root.isAttached && toggle.isAttached) {
+                                        root.localPositionOf(
+                                            toggle,
+                                            Offset(toggle.size.width / 2f, toggle.size.height / 2f),
+                                        )
+                                    } else {
+                                        Offset.Zero
+                                    }
+                                    scope.launch {
+                                        val bmp = runCatching { captureLayer.toImageBitmap() }.getOrNull()
+                                        revealOrigin = center
+                                        revealSnapshot = bmp
+                                        val next = !isDarkTheme
+                                        isDarkTheme = next
+                                        LinearThemePrefs.setDarkTheme(context, next)
+                                        if (bmp != null) {
+                                            revealProgress.snapTo(0f)
+                                            revealProgress.animateTo(
+                                                targetValue = 1f,
+                                                animationSpec = tween(durationMillis = 460, easing = FastOutSlowInEasing),
+                                            )
+                                            revealSnapshot = null
+                                        }
+                                    }
+                                } else {
+                                    val next = !isDarkTheme
+                                    isDarkTheme = next
+                                    LinearThemePrefs.setDarkTheme(context, next)
+                                }
                             },
                             onCaptureClipboard = {
                                 LinearHaptics.tick(view)
@@ -596,17 +711,24 @@ private fun ShoppingHubApp(
                         targetState = selectedTab,
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(padding),
+                            .padding(padding)
+                            .haze(state = hazeState),
                         transitionSpec = {
                             val direction = if (targetState > initialState) 1 else -1
                             (slideInHorizontally(
-                                animationSpec = tween(260),
-                                initialOffsetX = { fullWidth -> direction * (fullWidth / 10) },
+                                animationSpec = tween(280, easing = FastOutSlowInEasing),
+                                initialOffsetX = { fullWidth -> direction * (fullWidth / 7) },
+                            ) + scaleIn(
+                                initialScale = 0.96f,
+                                animationSpec = tween(280, easing = FastOutSlowInEasing),
                             ) + fadeIn(tween(240)))
                                 .togetherWith(
                                     slideOutHorizontally(
+                                        animationSpec = tween(210, easing = FastOutSlowInEasing),
+                                        targetOffsetX = { fullWidth -> -direction * (fullWidth / 9) },
+                                    ) + scaleOut(
+                                        targetScale = 0.98f,
                                         animationSpec = tween(200),
-                                        targetOffsetX = { fullWidth -> -direction * (fullWidth / 12) },
                                     ) + fadeOut(tween(150)),
                                 )
                         },
@@ -626,10 +748,19 @@ private fun ShoppingHubApp(
                                 backgroundSyncEnabled = uiState.backgroundSyncEnabled,
                                 orderMaxAgeDays = uiState.orderMaxAgeDays,
                                 userPhone = uiState.trackingConfig.userPhone,
+                                isRefreshing = isRefreshing,
                                 bottomOverlayPadding = bottomOverlayPadding,
                                 onPlatformSelected = viewModel::setDashboardPlatform,
                                 onStatusSelected = viewModel::setDashboardStatus,
                                 onSelectOrderMaxAgeDays = viewModel::setOrderMaxAgeDays,
+                                onRefresh = {
+                                    if (uiState.connectedPlatforms.isNotEmpty()) {
+                                        viewModel.syncAllPlatformsNow()
+                                    }
+                                    viewModel.refreshAllShippingTracking { message ->
+                                        scope.launch { snackbarHostState.showSnackbar(message) }
+                                    }
+                                },
                                 onImport = { importPicker.launch(CSV_MIME_TYPES) },
                                 onImportScreenshot = { showScreenshotImportDialog = true },
                                 onCaptureClipboard = captureFromClipboardAction,
@@ -678,12 +809,21 @@ private fun ShoppingHubApp(
                                 selectedPlatform = uiState.ordersPlatform,
                                 selectedStatus = uiState.ordersStatus,
                                 sortOption = uiState.ordersSort,
+                                isRefreshing = isRefreshing,
                                 bottomOverlayPadding = bottomOverlayPadding,
                                 onSearchQueryChange = viewModel::setOrdersSearchQuery,
                                 onPlatformSelected = viewModel::setOrdersPlatform,
                                 onStatusSelected = viewModel::setOrdersStatus,
                                 onSortChanged = viewModel::setOrdersSort,
                                 onResetFilters = viewModel::clearOrdersFilters,
+                                onRefresh = {
+                                    if (uiState.connectedPlatforms.isNotEmpty()) {
+                                        viewModel.syncAllPlatformsNow()
+                                    }
+                                    viewModel.refreshAllShippingTracking { message ->
+                                        scope.launch { snackbarHostState.showSnackbar(message) }
+                                    }
+                                },
                                 onImport = { importPicker.launch(CSV_MIME_TYPES) },
                                 onImportScreenshot = { showScreenshotImportDialog = true },
                                 onCopied = { message -> scope.launch { snackbarHostState.showSnackbar(message) } },
@@ -720,7 +860,15 @@ private fun ShoppingHubApp(
                                 isDownloadingUpdate = updateUiState.isDownloading,
                                 downloadProgressPercent = updateUiState.progressPercent,
                                 isUpdateDownloaded = updateUiState.downloadedApkPath != null,
+                                splashAnimEnabled = splashAnimEnabled,
                                 bottomOverlayPadding = bottomOverlayPadding,
+                                onToggleSplashAnim = { enabled ->
+                                    splashAnimEnabled = enabled
+                                    LinearThemePrefs.setSplashAnimEnabled(context, enabled)
+                                },
+                                onReplaySplashAnim = {
+                                    showBrandSplash = true
+                                },
                                 onImport = { importPicker.launch(CSV_MIME_TYPES) },
                                 onImportScreenshot = { showScreenshotImportDialog = true },
                                 onExportOrders = { ordersExporter.launch("购齐订单导出.csv") },
@@ -806,6 +954,7 @@ private fun ShoppingHubApp(
                         tabs = tabs,
                         selectedIndex = selectedTab,
                         onSelect = { selectedTab = it },
+                        hazeState = hazeState,
                         modifier = Modifier.align(Alignment.BottomCenter),
                     )
                 }
@@ -820,8 +969,14 @@ private fun ShoppingHubApp(
                     Surface(
                         modifier = Modifier
                             .padding(horizontal = 24.dp)
-                            .fillMaxWidth(),
-                        color = colors.glassBg,
+                            .fillMaxWidth()
+                            .liquidGlassSurface(
+                                hazeState = hazeState,
+                                colors = colors,
+                                shape = CircleShape,
+                                fallbackColor = colors.glassBg,
+                            ),
+                        color = Color.Transparent,
                         border = appleGlassBorder(colors, accentBorder = colors.accentBright.copy(alpha = 0.45f)),
                         shape = CircleShape,
                     ) {
@@ -1028,6 +1183,51 @@ private fun ShoppingHubApp(
                 },
             )
         }
+
+        // 深/浅色主题切换圆形扩散揭示覆盖层
+        val snapshot = revealSnapshot
+        if (snapshot != null) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val center = if (revealOrigin != Offset.Zero) {
+                    revealOrigin
+                } else {
+                    Offset(size.width * 0.85f, 48.dp.toPx())
+                }
+                val maxRadius = maxOf(
+                    hypot(center.x, center.y),
+                    hypot(size.width - center.x, center.y),
+                    hypot(center.x, size.height - center.y),
+                    hypot(size.width - center.x, size.height - center.y),
+                ).coerceAtLeast(1f)
+                val currentRadius = maxRadius * revealProgress.value.coerceIn(0f, 1f)
+                val clipCircle = Path().apply {
+                    addOval(
+                        Rect(
+                            left = center.x - currentRadius,
+                            top = center.y - currentRadius,
+                            right = center.x + currentRadius,
+                            bottom = center.y + currentRadius,
+                        ),
+                    )
+                }
+                clipPath(path = clipCircle, clipOp = ClipOp.Difference) {
+                    drawImage(
+                        image = snapshot,
+                        dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+                    )
+                }
+            }
+        }
+
+        if (showBrandSplash) {
+            BrandSplashOverlay(
+                onFinished = {
+                    hasPlayedColdSplash = true
+                    showBrandSplash = false
+                },
+            )
+        }
+        }
     }
 }
 
@@ -1040,6 +1240,8 @@ private fun AppleLinearTopBar(
     isSyncing: Boolean,
     isDarkTheme: Boolean,
     showAddButton: Boolean,
+    hazeState: HazeState? = null,
+    onThemeTogglePositioned: (LayoutCoordinates) -> Unit = {},
     onStatusPillClick: () -> Unit,
     onToggleTheme: () -> Unit,
     onCaptureClipboard: () -> Unit,
@@ -1051,7 +1253,11 @@ private fun AppleLinearTopBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.chromeBg),
+            .liquidGlassSurface(
+                hazeState = hazeState,
+                colors = colors,
+                fallbackColor = colors.chromeBg,
+            ),
     ) {
         Column(
             modifier = Modifier
@@ -1107,6 +1313,7 @@ private fun AppleLinearTopBar(
                     )
                     TopBarThemeToggleChip(
                         isDarkTheme = isDarkTheme,
+                        onPositioned = onThemeTogglePositioned,
                         onClick = onToggleTheme,
                     )
                     if (showAddButton) {
@@ -1193,6 +1400,7 @@ private fun TopBarCircleChip(
 @Composable
 private fun TopBarThemeToggleChip(
     isDarkTheme: Boolean,
+    onPositioned: (LayoutCoordinates) -> Unit = {},
     onClick: () -> Unit,
 ) {
     val colors = LinearTheme.colors
@@ -1200,6 +1408,7 @@ private fun TopBarThemeToggleChip(
     Box(
         modifier = Modifier
             .size(34.dp)
+            .onGloballyPositioned(onPositioned)
             .linearPressScale(interactionSource = interactionSource, pressedScale = 0.90f)
             .clip(CircleShape)
             .background(colors.glassBg)
