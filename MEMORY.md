@@ -151,4 +151,6 @@
 ## 2026-12-09 v0.1.12 同步与发布（Antigravity）
 
 - 用户确认将本地更新同步到 GitHub 并递增发布新版本 `v0.1.12`（`versionCode = 13`）。
-- 同步更新 `app/build.gradle.kts`、`README.md` 示例安装包名、`.github/workflows/release.yml` 发布说明及 `MEMORY.md`，推送 `main` 触发 GitHub Actions 自动构建正式签名 APK 并创建 Release。
+- 同步更新 `app/build.gradle.kts`、`README.md` 示例安装包名、`.github/workflows/release.yml` 发布说明及 `MEMORY.md`，提交 `6eef0ce` 并推送 `main`。
+- 验证（已实测通过）：本地 `testDebugUnitTest` 通过、`git diff --check` 通过；GitHub Actions 运行 `48309418315` 于 2026-12-09 成功完成（5m45s），固定签名证书校验、云端单元测试与正式签名 APK 构建全部通过。
+- 已发布 GitHub Release：<https://github.com/zs2816248167my-art/gouqi/releases/tag/v0.1.12>（`gouqi-v0.1.12-android.apk`，19,470,325 字节，SHA-256：`cc1340b301cfd95249a21bdc6fe066d8aa4cf27eb01b75cb670cf0fcb9d52119`）。
