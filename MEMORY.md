@@ -140,3 +140,4 @@
 - 发布说明涵盖订单解析/物流补全、终态过滤与统计、物流刷新状态、首页和动效改进；README 示例 APK 同步到 `v0.1.11`。
 - 验证（已实测通过）：`testDebugUnitTest` 146 项全部通过；Android Studio AVD `MusicPlus_API37` 上 `connectedDebugAndroidTest` 40 项全部通过（0 失败、0 跳过）。
 - 当前阶段：本地发布元数据已更新，尚待 Release 构建、APK 签名核验、推送 `main` 并确认 GitHub Actions 创建正式 Release。
+- GitHub Actions 首次运行 `48303874812` 在“运行单测并构建正式 APK”步骤失败；签名 Secrets 与证书检查通过。匿名页面/API 不提供完整私有运行日志（API 返回 403），为下一次 CI 在失败时增加经过筛选的 Gradle 根因摘要，便于继续定位；首次失败运行未创建 Release。

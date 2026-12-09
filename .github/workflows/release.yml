@@ -100,7 +100,23 @@ jobs:
 
       - name: Run unit tests and build signed Release APK
         if: steps.check_release.outputs.exists == 'false'
-        run: gradle testDebugUnitTest assembleRelease --no-daemon
+        run: |
+          set +e
+          BUILD_LOG="${RUNNER_TEMP}/release-build.log"
+          gradle testDebugUnitTest assembleRelease --no-daemon --console=plain 2>&1 | tee "$BUILD_LOG"
+          BUILD_STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            FAILURE_SUMMARY=$(grep -E '^(FAILURE:|\* What went wrong:|Execution failed for task|e: |> Task .* FAILED|.*Could not resolve|.*No matching variant)' "$BUILD_LOG" | tail -n 12 || true)
+            if [ -z "$FAILURE_SUMMARY" ]; then
+              FAILURE_SUMMARY=$(tail -n 12 "$BUILD_LOG")
+            fi
+            echo "### Release 构建失败摘要" >> "$GITHUB_STEP_SUMMARY"
+            printf '%s\n' "$FAILURE_SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+            ERROR_TEXT=$(printf '%s' "$FAILURE_SUMMARY" | tr '\n' ' ' | cut -c1-1000)
+            echo "::error title=Release build diagnostics::${ERROR_TEXT}"
+            exit "$BUILD_STATUS"
+          fi
 
       - name: Package APK and generate Release Notes
         if: steps.check_release.outputs.exists == 'false'
