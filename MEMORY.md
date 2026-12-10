@@ -169,4 +169,10 @@
   - Android Studio AVD `MusicPlus_API37`（API 37）`.\gradlew.bat connectedDebugAndroidTest`：**40 / 40 通过**（0 失败、0 跳过）；
   - `git diff --check`：exit 0（仅 Git 工作区 LF/CRLF 提示）；
   - Codex 只读最终审查（`sandbox: read-only`）：测试边界、死代码清理、反射符号、核心业务红线与 UI 入口抽查均通过，未发现明确功能缺陷；提示多文件采用紧凑单行与通配符导入，后续维护和人工审阅 diff 成本有所增加。
-- **未验证/遗留说明**：当前改动保存在本地工作区未提交/未推送；真实电商账号在线网页及真实手机端无障碍/OCR 场景未在本轮实机复测（沿用现有自动化与本地 fixture 仪器测试验证）。
+- **未验证/遗留说明**：真实电商账号在线网页及真实手机端无障碍/OCR 场景未在本轮实机复测（沿用现有自动化与本地 fixture 仪器测试验证）。
+
+## 2026-12-10 v0.1.13 同步与发布（Antigravity）
+
+- 提交瘦身重构（`b83bede`）并递增版本至 `v0.1.13`（`versionCode = 14`），同步更新 `app/build.gradle.kts`、`README.md` 与 `.github/workflows/release.yml`（提交 `fc3f5b7`）并推送 `main`。
+- 验证（已实测通过）：本地 `testDebugUnitTest`（146 项）、`connectedDebugAndroidTest`（40 项）与 `git diff --check` 全部通过；GitHub Actions run `48503678513` 于 2026-12-10 成功完成（3m56s），固定签名证书校验、云端单元测试与正式签名 Release APK 构建全部通过。
+- 已发布 GitHub Release：<https://github.com/zs2816248167my-art/gouqi/releases/tag/v0.1.13>（`gouqi-v0.1.13-android.apk`，19,440,225 字节）。
