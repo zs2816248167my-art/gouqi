@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 1. 主体通透 Liquid Glass 基底（对标 Glisse regular 磨砂透光层，保证任意壁纸可读） -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="135"
+                android:startColor="#BA232E40"
+                android:centerColor="#A8141B28"
+                android:endColor="#B80D131E" />
+            <corners android:radius="26dp" />
+            <stroke android:width="1dp" android:color="#66FFFFFF" />
+        </shape>
+    </item>
+    <!-- 2. 顶部镜面高光折射层（Rim Shine） -->
+    <item android:left="1dp" android:top="1dp" android:right="1dp" android:bottom="1dp">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#3CFFFFFF"
+                android:centerColor="#0EFFFFFF"
+                android:centerY="0.34"
+                android:endColor="#00FFFFFF" />
+            <corners android:radius="25dp" />
+        </shape>
+    </item>
+    <!-- 3. 内圈冷青光学色散折射环（Dispersion Rim） -->
+    <item android:left="1dp" android:top="1dp" android:right="1dp" android:bottom="1dp">
+        <shape android:shape="rectangle">
+            <solid android:color="#00000000" />
+            <corners android:radius="25dp" />
+            <stroke android:width="1dp" android:color="#28A5E8FF" />
+        </shape>
+    </item>
+    <!-- 4. 底部微弱环境光回弹 -->
+    <item android:left="2dp" android:top="2dp" android:right="2dp" android:bottom="2dp">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="90"
+                android:startColor="#1480D8FF"
+                android:centerColor="#00000000"
+                android:centerY="0.28"
+                android:endColor="#00000000" />
+            <corners android:radius="24dp" />
+        </shape>
+    </item>
+</layer-list>

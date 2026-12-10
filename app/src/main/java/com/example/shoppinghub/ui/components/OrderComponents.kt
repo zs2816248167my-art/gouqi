@@ -70,7 +70,7 @@ fun StatusFilterRow(selectedStatus: OrderStatus?, onSelected: (OrderStatus?) -> 
 }
 
 @Composable
-fun OrderCard(order: Order, onClick: (Order) -> Unit, onCopied: (String) -> Unit = {}, modifier: Modifier = Modifier) {
+fun OrderCard(order: Order, onClick: (Order) -> Unit, onCopied: (String) -> Unit = {}, modifier: Modifier = Modifier, alert: OrderAlert? = null) {
     val colors = LinearTheme.colors
     val view = LocalView.current
     val context = LocalContext.current
@@ -152,6 +152,12 @@ fun OrderCard(order: Order, onClick: (Order) -> Unit, onCopied: (String) -> Unit
                     Text(createdText, color = colors.mutedInk, fontSize = 11.sp, style = TabularNumberStyle)
                     Spacer(Modifier.weight(1f))
                     StatusBadge(order.status)
+                    if (alert != null) {
+                        Spacer(Modifier.width(5.dp))
+                        val alertColor = if (alert.severity == OrderAlertSeverity.URGENT) colors.rose else colors.amber
+                        Text(alert.badgeText, color = alertColor, fontWeight = FontWeight.SemiBold, fontSize = 10.sp,
+                            modifier = Modifier.clip(CircleShape).background(alertColor.copy(alpha = 0.13f)).padding(horizontal = 7.dp, vertical = 4.dp))
+                    }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {

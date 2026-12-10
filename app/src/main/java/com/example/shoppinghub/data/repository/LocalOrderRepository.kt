@@ -18,8 +18,8 @@ data class OrderMissingInfo( val needAddress: Boolean, val needTrackingNo: Boole
     val needLogistics: Boolean get() = needTrackingNo || needEvents
     val hasAnyMissing: Boolean get() = needAddress || needLogistics || needImage
 }
-class LocalOrderRepository internal constructor( private val storageFile: File, private val legacyJsonProvider: () -> String? = { null }, private val legacyJsonCleaner: () -> Unit = {}, private val seedDemoOrders: () -> List<Order> = { emptyList() }, asyncPreload: Boolean = true, private val readOrdersOverride: (() -> List<Order>?)? = null, private val writeOrdersOverride: ((List<Order>) -> Unit)? = null, ) {
-    constructor(context: Context) : this( storageFile = File(context.applicationContext.filesDir, STORAGE_FILE_NAME), legacyJsonProvider = { context.applicationContext .getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE) .getString(KEY_ORDERS, null) }, legacyJsonCleaner = { context.applicationContext .getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE) .edit() .remove(KEY_ORDERS) .apply() }, asyncPreload = true, )
+class LocalOrderRepository internal constructor( private val storageFile: File, private val legacyJsonProvider: () -> String? = { null }, private val legacyJsonCleaner: () -> Unit = {}, private val seedDemoOrders: () -> List<Order> = { emptyList() }, asyncPreload: Boolean = true, private val readOrdersOverride: (() -> List<Order>?)? = null, private val writeOrdersOverride: ((List<Order>) -> Unit)? = null, private val onOrdersPersisted: () -> Unit = {}, ) {
+    constructor(context: Context) : this( storageFile = File(context.applicationContext.filesDir, STORAGE_FILE_NAME), legacyJsonProvider = { context.applicationContext .getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE) .getString(KEY_ORDERS, null) }, legacyJsonCleaner = { context.applicationContext .getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE) .edit() .remove(KEY_ORDERS) .apply() }, asyncPreload = true, onOrdersPersisted = { com.example.shoppinghub.widget.PickupWidgetProvider.requestUpdate(context.applicationContext) }, )
     private val lock = Any()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
@@ -741,6 +741,7 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
     private fun saveOrders(value: List<Order>) {
         writeOrdersOverride?.let { writer ->
             writer(value)
+            ioScope.launch { runCatching { onOrdersPersisted() } }
             return
         }
         val encoded = encodeOrders(value)
@@ -751,6 +752,7 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
             storageFile.writeText(encoded)
             tempFile.delete()
         }
+        ioScope.launch { runCatching { onOrdersPersisted() } }
     }
     /** 仅清理有明确商品推荐特征的事件，保留城市轨迹、客服说明和人工摘要。 */
     private fun cleanRecommendationEvents(order: Order): Order {

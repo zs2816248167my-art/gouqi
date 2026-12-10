@@ -4,4 +4,6 @@
     <string name="notification_listener_label">购齐快递与订单通知识别</string>
     <string name="accessibility_service_label">购齐下单即刻自动导入</string>
     <string name="accessibility_service_description">仅在淘宝、天猫、京东、拼多多、抖音商城的确认订单、支付完成及订单详情页面读取商品与物流信息并保存至本机，不读取微信聊天记录，数据绝不上传第三方服务器。</string>
+    <string name="widget_pickup_label">购齐待取件</string>
+    <string name="widget_pickup_description">查看待取包裹、取件码与滞留提醒</string>
 </resources>

@@ -247,6 +247,52 @@ fun BentoKpiGrid(
     }
 }
 
+@Composable
+fun OrderAlertBoard(alerts: List<OrderAlert>, onOrderClick: (Order) -> Unit, modifier: Modifier = Modifier) {
+    if (alerts.isEmpty()) return
+    val colors = LinearTheme.colors
+    var expanded by remember(alerts) { mutableStateOf(false) }
+    val visibleAlerts = if (expanded) alerts else alerts.take(3)
+    Surface(modifier.fillMaxWidth(), color = colors.surface, border = BorderStroke(1.dp, colors.border), shape = RoundedCornerShape(LinearTokens.CardRadius)) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AppleIconBadge(Icons.Filled.Warning, colors.amber, size = 26.dp, iconSize = 15.dp)
+                Spacer(Modifier.width(8.dp))
+                Text("物流预警", color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                Text("${alerts.size} 条", color = colors.mutedInk, fontSize = 11.sp)
+            }
+            visibleAlerts.forEach { alert ->
+                val accent = if (alert.severity == OrderAlertSeverity.URGENT) colors.rose else colors.amber
+                val icon = when (alert.type) {
+                    OrderAlertType.PICKUP_OVERDUE -> Icons.Filled.QrCode2
+                    OrderAlertType.SHIPPING_STALLED -> Icons.Filled.LocalShipping
+                    OrderAlertType.SHIPMENT_DELAYED -> Icons.Filled.Schedule
+                }
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.surfaceSubtle)
+                        .clickable { onOrderClick(alert.order) }.padding(horizontal = 10.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(alert.order.title, color = colors.ink, fontWeight = FontWeight.Medium, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(alert.message, color = colors.mutedInk, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.width(7.dp))
+                    Text(alert.badgeText, color = accent, fontWeight = FontWeight.SemiBold, fontSize = 10.sp,
+                        modifier = Modifier.clip(CircleShape).background(accent.copy(alpha = 0.13f)).padding(horizontal = 7.dp, vertical = 4.dp))
+                }
+            }
+            if (alerts.size > 3) {
+                TextButton(onClick = { expanded = !expanded }, modifier = Modifier.align(Alignment.End)) {
+                    Text(if (expanded) "收起" else "查看全部 ${alerts.size} 条", color = colors.accentBright, fontSize = 11.sp)
+                }
+            }
+        }
+    }
+}
+
 /** 高亮驿站待取件票据看板：呼吸琥珀边框 + 左右弹性滑动与快捷操作。 */
 @Composable
 fun PriorityPickupBoard(

@@ -57,6 +57,7 @@ import com.example.shoppinghub.data.importer.OrderCsvImporter
 import com.example.shoppinghub.data.integration.WebSyncPayloadDecoder
 import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.ShoppingPlatform
+import com.example.shoppinghub.data.model.detectOrderAlerts
 import com.example.shoppinghub.data.repository.LocalOrderRepository
 import com.example.shoppinghub.data.update.*
 import com.example.shoppinghub.ui.PickupCodeLookupUiResult
@@ -76,6 +77,8 @@ import android.graphics.Color as AndroidColor
 
 class MainActivity : ComponentActivity() {
     private var updateDialogSignal by mutableIntStateOf(0)
+    private var requestedOrderId by mutableStateOf<String?>(null)
+    private var orderOpenSignal by mutableIntStateOf(0)
 
     private fun consumeUpdateIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(EXTRA_OPEN_UPDATE_DIALOG, false) == true) {
@@ -84,10 +87,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun consumeOpenOrderIntent(intent: Intent?) {
+        val orderId = intent?.getStringExtra(EXTRA_OPEN_ORDER_ID)?.takeIf(String::isNotBlank) ?: return
+        intent.removeExtra(EXTRA_OPEN_ORDER_ID)
+        requestedOrderId = orderId
+        orderOpenSignal++
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         consumeUpdateIntent(intent)
+        consumeOpenOrderIntent(intent)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -104,10 +115,13 @@ class MainActivity : ComponentActivity() {
         }
         AppUpdateCheckJobService.schedulePeriodicCheck(applicationContext)
         consumeUpdateIntent(intent)
+        consumeOpenOrderIntent(intent)
         enableEdgeToEdge()
-        setContent { ShoppingHubApp(updateDialogSignal = updateDialogSignal) }
+        setContent { ShoppingHubApp(updateDialogSignal = updateDialogSignal, requestedOrderId = requestedOrderId, orderOpenSignal = orderOpenSignal, onOrderOpened = { id -> if (requestedOrderId == id) requestedOrderId = null }) }
     }
 }
+
+const val EXTRA_OPEN_ORDER_ID = "com.example.shoppinghub.extra.OPEN_ORDER_ID"
 
 private data class UpdateUiState(
     val status: String = "尚未检查", val isChecking: Boolean = false, val update: AppUpdate? = null,
@@ -120,12 +134,15 @@ private const val AUTO_UPDATE_CHECK_DEBOUNCE_MS = 20_000L
 private fun installedVersionName(context: Context): String = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
 
 @Composable
-private fun ShoppingHubApp(updateDialogSignal: Int = 0, viewModel: ShoppingHubViewModel = viewModel()) {
+private fun ShoppingHubApp(updateDialogSignal: Int = 0, requestedOrderId: String? = null, orderOpenSignal: Int = 0, onOrderOpened: (String) -> Unit = {}, viewModel: ShoppingHubViewModel = viewModel()) {
     val context = LocalContext.current
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val orders = uiState.orders
+    val orderAlerts = remember(orders) { detectOrderAlerts(orders) }
+    val orderAlertMap = remember(orderAlerts) { orderAlerts.associateBy { it.order.id } }
     val isTrackingRefreshing by viewModel.isTrackingRefreshing.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     fun showTip(msg: String) { scope.launch { snackbarHostState.showSnackbar(msg) } }
@@ -184,6 +201,15 @@ private fun ShoppingHubApp(updateDialogSignal: Int = 0, viewModel: ShoppingHubVi
     val pendingDelete = remember(uiState.orders, pendingDeleteId) { pendingDeleteId?.let { id -> uiState.orders.firstOrNull { it.id == id } } }
 
     val notificationPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+
+    LaunchedEffect(orderOpenSignal, requestedOrderId, orders) {
+        val id = requestedOrderId ?: return@LaunchedEffect
+        if (orders.any { it.id == id }) {
+            selectedTab = 1
+            selectedOrderId = id
+            onOrderOpened(id)
+        }
+    }
 
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -431,6 +457,7 @@ private fun ShoppingHubApp(updateDialogSignal: Int = 0, viewModel: ShoppingHubVi
                             when (tab) {
                                 0 -> DashboardScreen(
                                     metrics = uiState.metrics, viewMetrics = uiState.dashboardViewMetrics, platformOrderCounts = uiState.platformOrderCounts,
+                                    orderAlerts = orderAlerts,
                                     filteredOrders = uiState.dashboardFilteredOrders, selectedPlatform = uiState.dashboardPlatform, selectedStatus = uiState.dashboardStatus,
                                     connectedPlatforms = uiState.connectedPlatforms, platformNeedsRelogin = uiState.platformNeedsRelogin, activeSyncPlatforms = uiState.activeSyncPlatforms,
                                     backgroundSyncEnabled = uiState.backgroundSyncEnabled, orderMaxAgeDays = uiState.orderMaxAgeDays, userPhone = uiState.trackingConfig.userPhone,
@@ -451,6 +478,7 @@ private fun ShoppingHubApp(updateDialogSignal: Int = 0, viewModel: ShoppingHubVi
                                 )
                                 1 -> OrdersScreen(
                                     filteredOrders = uiState.ordersFilteredList, filteredAmountFen = uiState.ordersFilteredAmountFen, totalOrderCount = uiState.orders.size,
+                                    orderAlertMap = orderAlertMap,
                                     searchQuery = uiState.ordersSearchQuery, selectedPlatform = uiState.ordersPlatform, selectedStatus = uiState.ordersStatus, sortOption = uiState.ordersSort,
                                     isRefreshing = isRefreshing, bottomOverlayPadding = bottomOverlayPadding,
                                     onSearchQueryChange = viewModel::setOrdersSearchQuery, onPlatformSelected = viewModel::setOrdersPlatform, onStatusSelected = viewModel::setOrdersStatus,

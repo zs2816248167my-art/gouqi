@@ -28,6 +28,7 @@ fun DashboardScreen(
     metrics: DashboardMetrics,
     viewMetrics: DashboardMetrics = metrics,
     platformOrderCounts: Map<ShoppingPlatform, Int> = emptyMap(),
+    orderAlerts: List<OrderAlert> = emptyList(),
     filteredOrders: List<Order>,
     selectedPlatform: ShoppingPlatform?,
     selectedStatus: OrderStatus?,
@@ -142,6 +143,10 @@ fun DashboardScreen(
                             PriorityPickupBoard(viewMetrics.pendingPickupOrders, viewMetrics.pendingPickupCount, onMarkPickedUp, onCopied, onOrderClick)
                         }
                     }
+                }
+
+                if (orderAlerts.isNotEmpty()) {
+                    item(key = "order_alerts") { StaggeredReveal(3) { OrderAlertBoard(orderAlerts, onOrderClick) } }
                 }
 
                 if (isMedium) {

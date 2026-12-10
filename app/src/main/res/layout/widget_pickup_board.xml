@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:padding="14dp" android:background="@drawable/widget_pickup_bg">
+
+    <!-- 极简顶栏 -->
+    <LinearLayout android:id="@+id/widget_title_area" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal" android:paddingHorizontal="2dp" android:paddingBottom="10dp">
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="待取件" android:fontFamily="sans-serif-medium" android:letterSpacing="-0.01" android:textColor="#EDF4FC" android:textSize="13.5sp" />
+        <TextView android:id="@+id/widget_count" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="6dp" android:fontFamily="sans-serif-light" android:fontFeatureSettings="tnum" android:textColor="#8EA3BD" android:textSize="13sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" />
+        <TextView android:id="@+id/widget_overdue" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginEnd="10dp" android:fontFamily="sans-serif-medium" android:fontFeatureSettings="tnum" android:textColor="#FFB86C" android:textSize="11sp" />
+        <TextView android:id="@+id/widget_refresh" android:layout_width="24dp" android:layout_height="24dp" android:gravity="center" android:text="↻" android:textColor="#B8C7DC" android:textSize="16sp" />
+    </LinearLayout>
+
+    <!-- 空态提示 -->
+    <TextView android:id="@+id/widget_empty_view" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:gravity="center" android:text="暂无待取包裹" android:fontFamily="sans-serif-light" android:letterSpacing="0.02" android:textColor="#9FB0C7" android:textSize="13.5sp" android:visibility="gone" />
+
+    <!-- 自适应 Bento 铺满容器（1=全屏 / 2=上下 / 3=上1下2 / 4=2×2） -->
+    <LinearLayout android:id="@+id/widget_grid" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:orientation="vertical">
+        <!-- 第一行 -->
+        <LinearLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:orientation="horizontal">
+            <LinearLayout android:id="@+id/widget_item_1" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:background="@drawable/widget_pickup_tile_bg" android:orientation="vertical" android:padding="12dp">
+                <TextView android:id="@+id/widget_station_1" android:layout_width="match_parent" android:layout_height="wrap_content" android:fontFamily="sans-serif" android:textColor="#9FB0C7" android:textSize="10.5sp" android:maxLines="1" android:ellipsize="end" />
+                <TextView android:id="@+id/widget_code_1" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:gravity="center_vertical" android:fontFamily="sans-serif-medium" android:fontFeatureSettings="tnum" android:letterSpacing="0.01" android:textColor="#FFFFFF" android:textSize="20sp" android:maxLines="1" android:ellipsize="end" />
+                <TextView android:id="@+id/widget_title_1" android:layout_width="match_parent" android:layout_height="wrap_content" android:fontFamily="sans-serif-medium" android:letterSpacing="-0.01" android:textColor="#E2ECF7" android:textSize="12sp" android:maxLines="1" android:ellipsize="end" />
+            </LinearLayout>
+            <TextView android:id="@+id/widget_spacer_row1" android:layout_width="8dp" android:layout_height="match_parent" />
+            <LinearLayout android:id="@+id/widget_item_2" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:background="@drawable/widget_pickup_tile_bg" android:orientation="vertical" android:padding="12dp">
+                <TextView android:id="@+id/widget_station_2" android:layout_width="match_parent" android:layout_height="wrap_content" android:fontFamily="sans-serif" android:textColor="#9FB0C7" android:textSize="10.5sp" android:maxLines="1" android:ellipsize="end" />
+                <TextView android:id="@+id/widget_code_2" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:gravity="center_vertical" android:fontFamily="sans-serif-medium" android:fontFeatureSettings="tnum" android:letterSpacing="0.01" android:textColor="#FFFFFF" android:textSize="20sp" android:maxLines="1" android:ellipsize="end" />
+                <TextView android:id="@+id/widget_title_2" android:layout_width="match_parent" android:layout_height="wrap_content" android:fontFamily="sans-serif-medium" android:letterSpacing="-0.01" android:textColor="#E2ECF7" android:textSize="12sp" android:maxLines="1" android:ellipsize="end" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <TextView android:id="@+id/widget_spacer_v" android:layout_width="match_parent" android:layout_height="8dp" />
+
+        <!-- 第二行 -->
+        <LinearLayout android:id="@+id/widget_row_2" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:orientation="horizontal">
+            <LinearLayout android:id="@+id/widget_item_3" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:background="@drawable/widget_pickup_tile_bg" android:orientation="vertical" android:padding="12dp">
+                <TextView android:id="@+id/widget_station_3" android:layout_width="match_parent" android:layout_height="wrap_content" android:fontFamily="sans-serif" android:textColor="#9FB0C7" android:textSize="10.5sp" android:maxLines="1" android:ellipsize="end" />
+                <TextView android:id="@+id/widget_code_3" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:gravity="center_vertical" android:fontFamily="sans-serif-medium" android:fontFeatureSettings="tnum" android:letterSpacing="0.01" android:textColor="#FFFFFF" android:textSize="20sp" android:maxLines="1" android:ellipsize="end" />
+                <TextView android:id="@+id/widget_title_3" android:layout_width="match_parent" android:layout_height="wrap_content" android:fontFamily="sans-serif-medium" android:letterSpacing="-0.01" android:textColor="#E2ECF7" android:textSize="12sp" android:maxLines="1" android:ellipsize="end" />
+            </LinearLayout>
+            <TextView android:id="@+id/widget_spacer_row2" android:layout_width="8dp" android:layout_height="match_parent" />
+            <LinearLayout android:id="@+id/widget_item_4" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:background="@drawable/widget_pickup_tile_bg" android:orientation="vertical" android:padding="12dp">
+                <TextView android:id="@+id/widget_station_4" android:layout_width="match_parent" android:layout_height="wrap_content" android:fontFamily="sans-serif" android:textColor="#9FB0C7" android:textSize="10.5sp" android:maxLines="1" android:ellipsize="end" />
+                <TextView android:id="@+id/widget_code_4" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:gravity="center_vertical" android:fontFamily="sans-serif-medium" android:fontFeatureSettings="tnum" android:letterSpacing="0.01" android:textColor="#FFFFFF" android:textSize="20sp" android:maxLines="1" android:ellipsize="end" />
+                <TextView android:id="@+id/widget_title_4" android:layout_width="match_parent" android:layout_height="wrap_content" android:fontFamily="sans-serif-medium" android:letterSpacing="-0.01" android:textColor="#E2ECF7" android:textSize="12sp" android:maxLines="1" android:ellipsize="end" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- 底部翻页栏（超过 4 个待取包裹时自动显示） -->
+    <LinearLayout android:id="@+id/widget_pager_bar" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center" android:orientation="horizontal" android:paddingTop="8dp" android:visibility="gone">
+        <TextView android:id="@+id/widget_prev_page" android:layout_width="36dp" android:layout_height="24dp" android:gravity="center" android:text="‹" android:fontFamily="sans-serif-light" android:textColor="#DCE6F2" android:textSize="18sp" />
+        <TextView android:id="@+id/widget_page_indicator" android:layout_width="wrap_content" android:layout_height="wrap_content" android:paddingHorizontal="10dp" android:fontFamily="sans-serif-medium" android:fontFeatureSettings="tnum" android:text="1 / 2" android:textColor="#9FB0C7" android:textSize="11sp" />
+        <TextView android:id="@+id/widget_next_page" android:layout_width="36dp" android:layout_height="24dp" android:gravity="center" android:text="›" android:fontFamily="sans-serif-light" android:textColor="#DCE6F2" android:textSize="18sp" />
+    </LinearLayout>
+</LinearLayout>

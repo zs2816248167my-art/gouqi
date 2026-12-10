@@ -2,6 +2,7 @@ package com.example.shoppinghub.data.model
 
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.time.Duration
 import java.util.EnumMap
 
 data class PlatformBreakdown(val platform: ShoppingPlatform, val orderCount: Int, val totalAmountFen: Long, val shareRatio: Float)
@@ -14,6 +15,51 @@ data class DashboardMetrics(
     val activeInProgressCount: Int = 0, val fulfillmentRate: Float = 0f,
     val realPlatformBreakdowns: List<PlatformBreakdown> = emptyList(), val refundedCount: Int = 0, val canceledCount: Int = 0,
 )
+
+enum class OrderAlertType(val label: String) { PICKUP_OVERDUE("待取超期"), SHIPPING_STALLED("运输滞留"), SHIPMENT_DELAYED("超时未发") }
+enum class OrderAlertSeverity { WARNING, URGENT }
+data class OrderAlert(
+    val order: Order,
+    val type: OrderAlertType,
+    val severity: OrderAlertSeverity,
+    val durationHours: Long,
+    val message: String,
+    val badgeText: String,
+)
+
+fun detectOrderAlerts(orders: List<Order>, now: Instant = Instant.now()): List<OrderAlert> = orders.asSequence()
+    .filterNot { it.status.isTerminal || it.isDemo }
+    .mapNotNull { order ->
+        val hasPickupCode = !order.shipment?.pickupCode.isNullOrBlank()
+        val type = when {
+            order.status == OrderStatus.PENDING_PICKUP || (order.status == OrderStatus.SHIPPING && hasPickupCode) -> OrderAlertType.PICKUP_OVERDUE
+            order.status == OrderStatus.SHIPPING -> OrderAlertType.SHIPPING_STALLED
+            order.status == OrderStatus.TO_SHIP -> OrderAlertType.SHIPMENT_DELAYED
+            else -> null
+        } ?: return@mapNotNull null
+        val baseTime = if (type == OrderAlertType.SHIPMENT_DELAYED) order.createdAt
+        else order.shipment?.events?.maxByOrNull { it.occurredAt }?.occurredAt ?: order.createdAt
+        val elapsed = Duration.between(baseTime, now).toHours().coerceAtLeast(0)
+        val threshold = if (type == OrderAlertType.PICKUP_OVERDUE) 24L else 72L
+        if (elapsed < threshold) return@mapNotNull null
+        val urgent = elapsed >= if (type == OrderAlertType.PICKUP_OVERDUE) 48L else 120L
+        val days = elapsed / 24
+        val message = when (type) {
+            OrderAlertType.PICKUP_OVERDUE -> if (urgent) "已到站 ${days} 天未取，注意防滞留费" else "已到站超过 ${elapsed} 小时，请尽快取件"
+            OrderAlertType.SHIPPING_STALLED -> "物流已 ${days} 天无更新，建议核实快递进度"
+            OrderAlertType.SHIPMENT_DELAYED -> "下单已 ${days} 天未发货，建议联系商家"
+        }
+        val badge = when (type) {
+            OrderAlertType.PICKUP_OVERDUE -> if (urgent) "超期${days}天" else "待取${elapsed}h"
+            OrderAlertType.SHIPPING_STALLED -> "滞留${days}天"
+            OrderAlertType.SHIPMENT_DELAYED -> "未发${days}天"
+        }
+        OrderAlert(order, type, if (urgent) OrderAlertSeverity.URGENT else OrderAlertSeverity.WARNING, elapsed, message, badge)
+    }
+    .sortedWith(compareBy<OrderAlert> { if (it.severity == OrderAlertSeverity.URGENT) 0 else 1 }
+        .thenBy { when (it.type) { OrderAlertType.PICKUP_OVERDUE -> 0; OrderAlertType.SHIPPING_STALLED -> 1; OrderAlertType.SHIPMENT_DELAYED -> 2 } }
+        .thenByDescending { it.durationHours })
+    .toList()
 
 object OrderAnalytics {
     /** 按时间范围（天，0 表示不限）与最大数量（0 表示不限）裁剪用于展示的订单列表。 */

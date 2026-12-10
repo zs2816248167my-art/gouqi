@@ -194,3 +194,30 @@
   - Android Studio AVD `MusicPlus_API37`（`emulator-5554`）上 `.\gradlew.bat connectedDebugAndroidTest`：**40 / 40 通过**（同步更新 `PlatformAutoSyncWebViewInstrumentedTest` 断言验证已签收订单 `TB20261130013` 被跳过）；
   - `git diff --check`：通过（exit 0，仅 Git 工作区 LF/CRLF 提示）。
 - **未验证/遗留说明**：真实 GitHub Release 线上新版本推送与真实电商账号网页端多商品并发风控表现未在实机线上环境复测（待后续发版或实机联调时观察）。
+
+## 2026-12-10 v0.1.14 同步与发布（Antigravity）
+
+- 递增版本号至 `v0.1.14`（`versionCode = 15`），同步更新 `app/build.gradle.kts`、`README.md` 与 `.github/workflows/release.yml`，提交 `6ddd8b1` 并推送至 `origin main`。
+- GitHub Actions run `48527273995` 耗时 3m46s 全部成功（固定签名证书校验、云端单测与正式签名 APK 构建全部通过）。
+- 已发布 GitHub Release：<https://github.com/zs2816248167my-art/gouqi/releases/tag/v0.1.14>（`gouqi-v0.1.14-android.apk`，19,453,077 字节）。
+
+## 2026-12-10 桌面「待取件」小组件与包裹滞留/超期智能预警（Antigravity + Codex）
+
+- **功能概述**（经 Sakura 确认主推方案，零新增第三方依赖）：
+  1. **包裹滞留/超期智能预警**：在 `OrderAnalytics.kt` 新增 `OrderAlertType`（`PICKUP_OVERDUE` 待取超期 24h/48h、`SHIPPING_STALLED` 运输滞留 72h/120h、`SHIPMENT_DELAYED` 超时未发 72h/120h）、`OrderAlertSeverity`、`OrderAlert` 与 `detectOrderAlerts`，自动跳过终态与示例订单并按紧急度/类型/时长排序；
+  2. **Android 原生桌面小组件**：新增 `PickupWidgetProvider.kt`（含纯 Kotlin `buildPickupWidgetSnapshot`、静态槽位 `RemoteViews`、`ACTION_REFRESH_WIDGET` 刷新广播与点击直达详情 `EXTRA_OPEN_ORDER_ID`）及小组件布局/圆角暗色背景/provider 配置资源，在 `AndroidManifest.xml` 与 `strings.xml` 完成注册；`LocalOrderRepository` 新增可选持久化回调 `onOrdersPersisted`，落库后异步触发小组件更新；
+  3. **首页与订单页预警展示 + 详情直达**：`MainActivity.kt` 支持冷启动及 `onNewIntent` 处理 `EXTRA_OPEN_ORDER_ID` 自动切换订单页并弹出对应订单详情；`DashboardWidgets.kt` / `DashboardScreen.kt` 新增可折叠“物流预警”面板 `OrderAlertBoard`；`OrderComponents.kt` / `OrdersScreen.kt` 在风险订单卡片展示琥珀/玫红轻量徽章。
+- **验证（已实测通过）**：
+  - `.\gradlew.bat testDebugUnitTest`：**157 / 157 通过**（原有 150 项 + 新增 `OrderAlertTest` 7 项，0 失败、0 跳过）；
+  - `.\gradlew.bat assembleDebug compileDebugAndroidTestKotlin`：构建与编译成功；
+  - Android Studio AVD `MusicPlus_API37`（`emulator-5554`）上 `.\gradlew.bat connectedDebugAndroidTest`：**40 / 40 通过**（0 失败、0 跳过）；
+  - 模拟器安装 `app-debug.apk` 后，`dumpsys appwidget` 确认 `PickupWidgetProvider` 已注册、`ACTION_REFRESH_WIDGET` 广播返回 `result=0`、`MainActivity` 启动正常；
+  - `git diff --check`：通过（exit 0，仅 Git 工作区 LF/CRLF 提示）。
+- **未验证/遗留说明**：未在模拟器桌面手动拖拽放置小组件并实际点击多条真机待取件条目，桌面小组件视觉排版后续可根据真机不同厂商启动器尺寸微调。
+- **补充升级（2026-12-10 · Antigravity）**：安装全局 `0kzh/glisse` skill（`~/.agents/skills/glisse`），并按 Sakura 反馈完成多轮迭代定稿为 **4×4 正方形大框 + 1/2/3/4 件自适应 Bento 铺满 + 自动翻页** 的苹果 Liquid Glass 桌面小组件：`widget_pickup_bg.xml`（4 层光学折射/冷青色散背景）+ `widget_pickup_tile_bg.xml`（轻盈圆角玻璃瓦片，每格顶部驿站名、居中现代无衬线等宽数字取件码、底部商品名）；`PickupWidgetProvider.kt` 新增 `mapItemsToBentoSlots`（1 件全屏 28sp、2 件上下宽卡 23sp、3 件上 1 宽卡 + 下 2 方格、4 件 2×2 四宫格，末页余 1/2/3 件同样自动铺满）及按 `appWidgetId` 独立持久化的 `ACTION_PREV_PAGE` / `ACTION_NEXT_PAGE` 翻页广播，`widget_pickup_preview.xml` 绑定至 `pickup_widget_info.xml`；`OrderAlertTest.kt` 补充分页与 Bento 槽位映射单测，`testDebugUnitTest`（159 / 159）与 `assembleDebug` 全部通过（43s）。
+
+## 2026-12-10 v0.1.15 发版准备（Codex）
+
+- 按 Sakura 指示准备将桌面「待取件」Bento 液态玻璃小组件与包裹滞留/超期智能预警发布为 `v0.1.15`（`versionCode = 16`），同步更新 Gradle 版本、README 安装包示例与 Release Notes。
+- 发版工作流由推送 `main` 触发，条件为改动 `app/build.gradle.kts` 或 `.github/workflows/release.yml`；无需创建 tag。
+- 待执行：刷新单元测试与 `git diff --check`，仅暂存功能和发版相关文件，提交并推送 `origin main`，随后确认 GitHub Actions run。

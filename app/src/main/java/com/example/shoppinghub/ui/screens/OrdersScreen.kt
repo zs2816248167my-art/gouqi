@@ -38,6 +38,7 @@ fun OrdersScreen(
     selectedStatus: OrderStatus?,
     sortOption: OrderSortOption,
     isRefreshing: Boolean = false,
+    orderAlertMap: Map<String, OrderAlert> = emptyMap(),
     bottomOverlayPadding: Dp = 16.dp,
     onSearchQueryChange: (String) -> Unit,
     onPlatformSelected: (ShoppingPlatform?) -> Unit,
@@ -146,7 +147,7 @@ fun OrdersScreen(
                 }
             } else {
                 items(filteredOrders, key = { it.id }) { order ->
-                    OrderCard(order, onOrderClick, onCopied, Modifier.animateItem(tween(220), spring(0.78f, 380f), tween(160)))
+                    OrderCard(order, onOrderClick, onCopied, Modifier.animateItem(tween(220), spring(0.78f, 380f), tween(160)), alert = orderAlertMap[order.id])
                 }
             }
         }
