@@ -154,3 +154,19 @@
 - 同步更新 `app/build.gradle.kts`、`README.md` 示例安装包名、`.github/workflows/release.yml` 发布说明及 `MEMORY.md`，提交 `6eef0ce` 并推送 `main`。
 - 验证（已实测通过）：本地 `testDebugUnitTest` 通过、`git diff --check` 通过；GitHub Actions 运行 `48309418315` 于 2026-12-09 成功完成（5m45s），固定签名证书校验、云端单元测试与正式签名 APK 构建全部通过。
 - 已发布 GitHub Release：<https://github.com/zs2816248167my-art/gouqi/releases/tag/v0.1.12>（`gouqi-v0.1.12-android.apk`，19,470,325 字节，SHA-256：`cc1340b301cfd95249a21bdc6fe066d8aa4cf27eb01b75cb670cf0fcb9d52119`）。
+
+## 2026-12-10 生产代码库 50%+ 瘦身重构（Antigravity + Codex）
+
+- **目标与口径**（经 Sakura 确认）：仅考核 `app/src/main/java` 生产 Kotlin 源码净减 ≥ 50%（基线 52 文件 / 24,777 行 → 目标 ≤ 12,388 行）；保留全部 146 项 JVM 单元测试（`app/src/test`）与 40 项 Android 仪器测试（`app/src/androidTest`）零改动；保留旧版 `SharedPreferences → orders_v1.json` 迁移兼容、示例数据、`PlatformIntegrationCatalog`、纯 Kotlin `SimpleJson` 以及 100% 既有功能、UI 布局与动效。
+- **最终体量**：`app/src/main/java` 从 **52 文件 / 24,777 行** 降至 **50 文件 / 12,124 行**（净删 **12,653 行，-51.07%**）；测试目录 `app/src/test` 与 `app/src/androidTest` 零改动。
+- **核心改动**：
+  - **死代码清理**：删除已停用的 `OrderAutoSyncService.kt`、`OrderSyncJobService.kt` 及单实现死接口 `OrderRepository.kt`；清理 `AndroidManifest.xml` 中对应 `<service>` 与多余的 `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_DATA_SYNC` 权限；清理 `BackgroundOrderSyncManager.kt` 与 `ShoppingHubViewModel.kt` 中已无调用方的死状态/死回调，并移除零引用 UI 组件 `SectionTitle` 与 `LinearFloatingBottomBar`。
+  - **跨文件去重与共享抽象**：新增 `PlatformWebShared.kt` 承接 `PlatformAutoSyncWebView.kt` 与 `PlatformWebActivity.kt` 的共享解析/配置辅助；`PlatformOrderPageScript.kt` / `PddOrderPageScript.kt` 提取共享 JS 规范化片段；`Theme.kt` / `LinearMotion.kt` 提取共享输入框、开关、弹窗拖拽条、分组卡片与下拉选择组件；全库各层（数据仓储、捕获引擎、OCR/网页/CSV/短信解析、UI 页面与组件）完成紧凑化重构与同包通配符 `import` 合并。
+  - **红线与反射保真**：保留全部仪器测试反射符号（`PlatformAutoSyncWebView` 的 `syncEnabled`/`isSyncing`/`generation`/`discoveredOrderIds`、`LocalOrderRepository.instance`、`BackgroundOrderSyncManager.instance`、`ShoppingHubViewModel` 的 `trackingRequests`/`trackingRefreshJob`/`isTrackingRefreshing`、`TrackingRequestCoordinator.inFlight`），保留 `orders_v1.json` 兼容、终态拦截、京东右侧滚动轨迹、微信非支付聊天隐私硬过滤与纯 Kotlin `SimpleJson`。
+- **验证（已实测通过）**：
+  - `.\gradlew.bat testDebugUnitTest`：**146 / 146 通过**（0 失败、0 跳过）；
+  - `.\gradlew.bat assembleDebug compileDebugAndroidTestKotlin`：构建与编译成功；
+  - Android Studio AVD `MusicPlus_API37`（API 37）`.\gradlew.bat connectedDebugAndroidTest`：**40 / 40 通过**（0 失败、0 跳过）；
+  - `git diff --check`：exit 0（仅 Git 工作区 LF/CRLF 提示）；
+  - Codex 只读最终审查（`sandbox: read-only`）：测试边界、死代码清理、反射符号、核心业务红线与 UI 入口抽查均通过，未发现明确功能缺陷；提示多文件采用紧凑单行与通配符导入，后续维护和人工审阅 diff 成本有所增加。
+- **未验证/遗留说明**：当前改动保存在本地工作区未提交/未推送；真实电商账号在线网页及真实手机端无障碍/OCR 场景未在本轮实机复测（沿用现有自动化与本地 fixture 仪器测试验证）。

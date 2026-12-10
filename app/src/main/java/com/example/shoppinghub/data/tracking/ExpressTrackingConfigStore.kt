@@ -16,7 +16,6 @@ data class ExpressTrackingConfig(
     val userPhone: String = "",
     val kdniaoRequestType: String = DEFAULT_KDNIAO_REQUEST_TYPE,
 ) {
-    /** 优先返回显式输入的手机尾号，否则从用户绑定的完整手机号自动提取后 4 位 */
     val effectivePhoneLast4: String
         get() {
             val explicit = phoneLast4.filter(Char::isDigit)
@@ -25,22 +24,13 @@ data class ExpressTrackingConfig(
             return if (phoneDigits.length >= 4) phoneDigits.takeLast(4) else explicit
         }
 
-    fun sanitized(): ExpressTrackingConfig {
-        val cleanPhone = userPhone.filter(Char::isDigit).take(11)
-        val cleanLast4 = phoneLast4.filter(Char::isDigit).takeLast(4)
-        val cleanReqType = if (kdniaoRequestType.trim() == KDNIAO_FREE_REQUEST_TYPE) {
-            KDNIAO_FREE_REQUEST_TYPE
-        } else {
-            DEFAULT_KDNIAO_REQUEST_TYPE
-        }
-        return copy(
-            customerId = customerId.trim(),
-            apiKey = apiKey.trim(),
-            phoneLast4 = cleanLast4,
-            userPhone = cleanPhone,
-            kdniaoRequestType = cleanReqType,
-        )
-    }
+    fun sanitized(): ExpressTrackingConfig = copy(
+        customerId = customerId.trim(),
+        apiKey = apiKey.trim(),
+        phoneLast4 = phoneLast4.filter(Char::isDigit).takeLast(4),
+        userPhone = userPhone.filter(Char::isDigit).take(11),
+        kdniaoRequestType = if (kdniaoRequestType.trim() == KDNIAO_FREE_REQUEST_TYPE) KDNIAO_FREE_REQUEST_TYPE else DEFAULT_KDNIAO_REQUEST_TYPE,
+    )
 
     fun isConfigured(): Boolean =
         provider != ExpressTrackingProvider.NONE && customerId.trim().isNotBlank() && apiKey.trim().isNotBlank()
@@ -61,13 +51,12 @@ object ExpressTrackingConfigStore {
     private const val KEY_KDNIAO_REQUEST_TYPE = "tracking_kdniao_request_type"
 
     fun load(context: Context): ExpressTrackingConfig {
-        val prefs = preferences(context)
+        val prefs = prefs(context)
         val provider = prefs.getString(KEY_PROVIDER, null)
             ?.let { runCatching { ExpressTrackingProvider.valueOf(it) }.getOrNull() }
             ?: ExpressTrackingProvider.NONE
         val reqType = prefs.getString(KEY_KDNIAO_REQUEST_TYPE, ExpressTrackingConfig.DEFAULT_KDNIAO_REQUEST_TYPE)
-            .orEmpty()
-            .ifBlank { ExpressTrackingConfig.DEFAULT_KDNIAO_REQUEST_TYPE }
+            .orEmpty().ifBlank { ExpressTrackingConfig.DEFAULT_KDNIAO_REQUEST_TYPE }
         return ExpressTrackingConfig(
             provider = provider,
             customerId = prefs.getString(KEY_CUSTOMER_ID, "").orEmpty(),
@@ -80,7 +69,7 @@ object ExpressTrackingConfigStore {
 
     fun save(context: Context, config: ExpressTrackingConfig) {
         val clean = config.sanitized()
-        preferences(context).edit()
+        prefs(context).edit()
             .putString(KEY_PROVIDER, clean.provider.name)
             .putString(KEY_CUSTOMER_ID, clean.customerId)
             .putString(KEY_API_KEY, clean.apiKey)
@@ -93,19 +82,9 @@ object ExpressTrackingConfigStore {
     fun saveUserPhone(context: Context, rawPhone: String): ExpressTrackingConfig {
         val current = load(context)
         val cleanPhone = rawPhone.filter(Char::isDigit).take(11)
-        val updatedLast4 = if (cleanPhone.length >= 4) {
-            cleanPhone.takeLast(4)
-        } else {
-            current.phoneLast4
-        }
-        val next = current.copy(
-            userPhone = cleanPhone,
-            phoneLast4 = updatedLast4,
-        ).sanitized()
-        save(context, next)
-        return next
+        val updatedLast4 = if (cleanPhone.length >= 4) cleanPhone.takeLast(4) else current.phoneLast4
+        return current.copy(userPhone = cleanPhone, phoneLast4 = updatedLast4).sanitized().also { save(context, it) }
     }
 
-    private fun preferences(context: Context) =
-        context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+    private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
 }

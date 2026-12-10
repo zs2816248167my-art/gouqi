@@ -1,11 +1,9 @@
 package com.example.shoppinghub.data.tracking
-
 data class CarrierInfo(
     val displayName: String,
     val kuaidi100Code: String,
     val kdniaoCode: String,
 )
-
 object ExpressCarrierDetector {
     private val knownCarriers = listOf(
         CarrierInfo("顺丰速运", "shunfeng", "SF") to listOf("顺丰速运", "顺丰"),
@@ -20,7 +18,6 @@ object ExpressCarrierDetector {
         CarrierInfo("百世快递", "huitongkuaidi", "HTKY") to listOf("百世快递", "百世汇通", "百世"),
         CarrierInfo("菜鸟裹裹", "cainiao", "CN") to listOf("菜鸟速递", "菜鸟裹裹", "菜鸟"),
     )
-
     fun detect(carrierName: String = "", trackingNo: String = ""): CarrierInfo? {
         val cleanName = carrierName.trim()
         if (cleanName.isNotEmpty()) {
@@ -28,7 +25,6 @@ object ExpressCarrierDetector {
                 aliases.any { alias -> cleanName.contains(alias, ignoreCase = true) }
             }?.let { return it.first }
         }
-
         val code = trackingNo.trim().uppercase()
         if (code.length < 8) return null
         return when {
@@ -44,7 +40,6 @@ object ExpressCarrierDetector {
             else -> null
         }
     }
-
     private fun findByName(name: String): CarrierInfo? =
         knownCarriers.firstOrNull { it.first.displayName == name }?.first
 }

@@ -1,7 +1,5 @@
 package com.example.shoppinghub.data.integration
-
 import com.example.shoppinghub.data.model.ShoppingPlatform
-
 /**
  * Pure-Kotlin cookie parser and authentication heuristic for supported shopping platforms.
  */
@@ -13,7 +11,6 @@ object PlatformCookieAuthChecker {
         ShoppingPlatform.TMALL to setOf("unb", "sgcookie", "csg", "lgc", "_nk_", "dnk"),
         ShoppingPlatform.DOUYIN to setOf("sessionid", "sessionid_ss", "sid_tt", "uid_tt"),
     )
-
     fun parseCookies(cookieHeader: String?): Map<String, String> {
         if (cookieHeader.isNullOrBlank()) return emptyMap()
         val result = linkedMapOf<String, String>()
@@ -30,7 +27,6 @@ object PlatformCookieAuthChecker {
         }
         return result
     }
-
     fun hasAuthCookie(platform: ShoppingPlatform, cookieHeader: String?): Boolean {
         val cookies = parseCookies(cookieHeader)
         if (cookies.isEmpty()) return false
