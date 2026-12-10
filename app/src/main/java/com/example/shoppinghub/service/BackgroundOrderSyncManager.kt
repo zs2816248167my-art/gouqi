@@ -2,6 +2,7 @@ package com.example.shoppinghub.service
 import android.content.Context
 import com.example.shoppinghub.PlatformAutoSyncWebView
 import com.example.shoppinghub.data.model.Order
+import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.repository.LocalOrderRepository
 import java.util.EnumMap
@@ -66,12 +67,22 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     } }
     fun setSyncIntervalMs(intervalMs: Long) { PlatformSessionStore.setSyncIntervalMs(appContext, intervalMs)
         _state.update { it.copy(syncIntervalMs = PlatformSessionStore.syncIntervalMs(appContext)) } }
-    fun onAppResumed() { refreshFromStore()
+    fun onAppResumed() = runOnMain { refreshFromStore()
         val snapshot = _state.value
         if (snapshot.connectedPlatforms.isNotEmpty() && snapshot.backgroundSyncEnabled && !interactiveLoginActive) { val now = System.currentTimeMillis()
             if (now - lastAppResumeScanAtMs >= APP_RESUME_SCAN_DEBOUNCE_MS) { lastAppResumeScanAtMs = now
-                // 平台删除只能依据完整列表对账；物流由独立详情池及时刷新，不等待全量扫描。
-                syncAllConnectedNow(forceFull = true, prioritize = false) } } }
+                if (!isNetworkAvailable()) {
+                    snapshot.connectedPlatforms.forEach { updatePlatformStatus(it, "等待网络连接后自动同步") }
+                    return@runOnMain
+                }
+                val targets = snapshot.connectedPlatforms.filterNot { PlatformSessionStore.needsRelogin(appContext, it) }.map { platform ->
+                    val mode = if (SyncPolicy.isFullReconciliationDue(
+                            lastReconciledAt = PlatformSessionStore.lastReconciledAt(appContext, platform),
+                            nowMillis = now,
+                        )) SyncMode.FULL else SyncMode.INCREMENTAL
+                    platform to mode
+                }
+                launchParallelBatch(targets, prioritize = false) } } }
     fun syncPlatformNow(platform: ShoppingPlatform, forceFull: Boolean = true) = runOnMain {
         if (platform !in ShoppingPlatform.syncablePlatforms || !PlatformSessionStore.isConnected(appContext, platform) || interactiveLoginActive) return@runOnMain
         if (!isNetworkAvailable()) return@runOnMain updatePlatformStatus(platform, "当前无网络，联网后自动同步")
@@ -108,9 +119,23 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
             finishDetailRequest(slot, request, false, false, "详情查询已取消", false) } }
     private fun detailGroup(platform: ShoppingPlatform): Set<ShoppingPlatform> =
         if (platform == ShoppingPlatform.TAOBAO || platform == ShoppingPlatform.TMALL) { setOf(ShoppingPlatform.TAOBAO, ShoppingPlatform.TMALL) } else setOf(platform)
+    private fun detailWorkerLimit(platform: ShoppingPlatform): Int =
+        if (platform == ShoppingPlatform.TAOBAO || platform == ShoppingPlatform.TMALL) 2 else 3
+    private fun enqueueBatchDetailEnrichment(platform: ShoppingPlatform, orders: List<Order>): Boolean {
+        if (orders.isEmpty() || platform !in ShoppingPlatform.syncablePlatforms || platform == ShoppingPlatform.DOUYIN) return false
+        orders.filter { it.platform == platform && !it.status.isTerminal }.forEach { order ->
+            if (order.id !in pendingDetails && order.id !in activeDetails) {
+                val refreshLogistics = order.status != OrderStatus.TO_PAY && order.status != OrderStatus.TO_SHIP
+                pendingDetails[order.id] = DetailRequest(order, refreshLogistics, mutableListOf())
+                refreshPlatformActivity(platform)
+            }
+        }
+        drainDetailRequests()
+        return orders.any { it.platform == platform && !it.status.isTerminal }
+    }
     private fun drainDetailRequests() { if (detailPoolPaused || interactiveLoginActive) return
         while (true) { val request = pendingDetails.values.firstOrNull { candidate -> val group = detailGroup(candidate.order.platform)
-                activeDetails.values.count { it.platform in group } < DETAIL_WORKER_LIMIT } ?: return
+                activeDetails.values.count { it.platform in group } < detailWorkerLimit(candidate.order.platform) } ?: return
             pendingDetails.remove(request.order.id)
             val platform = request.order.platform
             val slots = detailWorkers.getOrPut(platform) { mutableListOf() }
@@ -133,7 +158,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         context = appContext, platform = platform, repository = repository,
         onStatusChanged = { target, status -> updatePlatformStatus(target, status) },
         onAuthExpired = { target -> _state.update { it.copy(needsRelogin = it.needsRelogin + target) } },
-        onIdle = { target -> refreshPlatformActivity(target) }, ), )
+         onIdle = { target -> refreshPlatformActivity(target) }, ), )
     private fun finishDetailRequest(slot: DetailWorkerSlot, request: DetailRequest, updated: Boolean, logisticsProvided: Boolean, message: String, timedOut: Boolean) {
         if (slot.request !== request) return
         slot.timeout?.let(mainHandler::removeCallbacks)
@@ -224,7 +249,8 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                 _state.update { current -> current.copy(lastSyncAt = current.lastSyncAt + (target to lastSync),
                     needsRelogin = if (relogin) current.needsRelogin + target else current.needsRelogin - target) }
                 refreshPlatformActivity(target) }, onIdle = { target -> refreshPlatformActivity(target)
-                launchPendingNotificationSync(target) }, ).also { syncWorkers[platform] = it } }
+                launchPendingNotificationSync(target) },
+            onDispatchDetailOrders = { target, orders -> enqueueBatchDetailEnrichment(target, orders) }, ).also { syncWorkers[platform] = it } }
     private fun updatePlatformStatus(platform: ShoppingPlatform, status: String) { PlatformSessionStore.setLastStatus(appContext, platform, status)
         val lastSync = PlatformSessionStore.lastSyncAt(appContext, platform)
         val relogin = PlatformSessionStore.needsRelogin(appContext, platform)
@@ -256,7 +282,6 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         private const val SINGLE_ENRICH_SAFETY_TIMEOUT_MS = 26_000L
         private const val ALIBABA_STAGGER_DELAY_MS = 1_800L
         private const val APP_RESUME_SCAN_DEBOUNCE_MS = 10_000L
-        private const val DETAIL_WORKER_LIMIT = 2
         @Volatile private var instance: BackgroundOrderSyncManager? = null
         fun getInstance(context: Context): BackgroundOrderSyncManager = instance ?: synchronized(this) {
             instance ?: BackgroundOrderSyncManager(context.applicationContext).also { instance = it } }

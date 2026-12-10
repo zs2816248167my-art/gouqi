@@ -58,8 +58,7 @@ import com.example.shoppinghub.data.integration.WebSyncPayloadDecoder
 import com.example.shoppinghub.data.model.OrderStatus
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.data.repository.LocalOrderRepository
-import com.example.shoppinghub.data.update.AppUpdate
-import com.example.shoppinghub.data.update.GithubReleaseUpdater
+import com.example.shoppinghub.data.update.*
 import com.example.shoppinghub.ui.PickupCodeLookupUiResult
 import com.example.shoppinghub.ui.ShoppingHubViewModel
 import com.example.shoppinghub.ui.components.*
@@ -76,6 +75,21 @@ import org.json.JSONObject
 import android.graphics.Color as AndroidColor
 
 class MainActivity : ComponentActivity() {
+    private var updateDialogSignal by mutableIntStateOf(0)
+
+    private fun consumeUpdateIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_UPDATE_DIALOG, false) == true) {
+            intent.removeExtra(EXTRA_OPEN_UPDATE_DIALOG)
+            updateDialogSignal++
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeUpdateIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
@@ -88,8 +102,10 @@ class MainActivity : ComponentActivity() {
                 doOnEnd { provider.remove() }; start()
             }
         }
+        AppUpdateCheckJobService.schedulePeriodicCheck(applicationContext)
+        consumeUpdateIntent(intent)
         enableEdgeToEdge()
-        setContent { ShoppingHubApp() }
+        setContent { ShoppingHubApp(updateDialogSignal = updateDialogSignal) }
     }
 }
 
@@ -98,20 +114,13 @@ private data class UpdateUiState(
     val isDownloading: Boolean = false, val progressPercent: Int? = null, val downloadedApkPath: String? = null,
 )
 
-private const val UPDATE_PREFERENCES = "app_updates"
-private const val UPDATE_CHECKED_AT_KEY = "last_checked_at"
-private const val UPDATE_STATUS_KEY = "last_status"
-private const val UPDATE_VERSION_KEY = "version_name"
-private const val UPDATE_TAG_KEY = "tag_name"
-private const val UPDATE_URL_KEY = "apk_url"
-private const val UPDATE_NOTES_KEY = "release_notes"
-private const val AUTO_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
+private const val AUTO_UPDATE_CHECK_DEBOUNCE_MS = 20_000L
 
 @Suppress("DEPRECATION")
 private fun installedVersionName(context: Context): String = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
 
 @Composable
-private fun ShoppingHubApp(viewModel: ShoppingHubViewModel = viewModel()) {
+private fun ShoppingHubApp(updateDialogSignal: Int = 0, viewModel: ShoppingHubViewModel = viewModel()) {
     val context = LocalContext.current
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -121,19 +130,18 @@ private fun ShoppingHubApp(viewModel: ShoppingHubViewModel = viewModel()) {
     val snackbarHostState = remember { SnackbarHostState() }
     fun showTip(msg: String) { scope.launch { snackbarHostState.showSnackbar(msg) } }
 
-    val updatePrefs = remember(context) { context.getSharedPreferences(UPDATE_PREFERENCES, Context.MODE_PRIVATE) }
+    val updateStore = remember(context) { AppUpdateStore(context) }
     val appVersionName = remember(context) { installedVersionName(context) }
     val releaseUpdater = remember(context) { GithubReleaseUpdater(context.applicationContext) }
-    val savedUpdate = remember(updatePrefs) {
-        val v = updatePrefs.getString(UPDATE_VERSION_KEY, null)
-        val tag = updatePrefs.getString(UPDATE_TAG_KEY, null)
-        val url = updatePrefs.getString(UPDATE_URL_KEY, null)
-        if (v != null && tag != null && url != null) AppUpdate(v, tag, url, updatePrefs.getString(UPDATE_NOTES_KEY, "").orEmpty()) else null
-    }
+    val savedUpdate = remember(updateStore) { updateStore.loadCachedUpdate()?.takeIf { AppVersionComparator.isNewer(it.versionName, appVersionName) } }
+    var showUpdateDialog by rememberSaveable { mutableStateOf(false) }
+    var dismissedUpdateTag by rememberSaveable { mutableStateOf<String?>(null) }
+    var forceUpdatePrompt by rememberSaveable { mutableStateOf(false) }
+    var lastAutoUpdateCheck by remember { mutableStateOf<Long?>(null) }
     var updateUiState by remember {
         mutableStateOf(
             UpdateUiState(
-                status = updatePrefs.getString(UPDATE_STATUS_KEY, "尚未检查").orEmpty(),
+                status = updateStore.lastStatus,
                 update = savedUpdate,
                 downloadedApkPath = savedUpdate?.let { File(context.cacheDir, "${GithubReleaseUpdater.UPDATE_DIRECTORY}/gouqi-${it.tagName}-android.apk").takeIf(File::isFile)?.absolutePath },
             ),
@@ -239,40 +247,35 @@ private fun ShoppingHubApp(viewModel: ShoppingHubViewModel = viewModel()) {
     val ordersExporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { writeCsvUri(it, "订单 CSV 已导出", "导出失败") { viewModel.exportCsv(includeDemo = false) } }
 
     fun checkForUpdates(force: Boolean) {
-        if (!force && System.currentTimeMillis() - updatePrefs.getLong(UPDATE_CHECKED_AT_KEY, 0L) < AUTO_UPDATE_CHECK_INTERVAL_MS) return
+        if (force) forceUpdatePrompt = true
         if (updateUiState.isChecking || updateUiState.isDownloading) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && lastAutoUpdateCheck?.let { now - it < AUTO_UPDATE_CHECK_DEBOUNCE_MS } == true) return
+        lastAutoUpdateCheck = now
         updateUiState = updateUiState.copy(isChecking = true, status = "正在检查 GitHub 最新版本…")
         scope.launch {
-            runCatching { withContext(Dispatchers.IO) { releaseUpdater.checkLatest(appVersionName) } }
-                .onSuccess { update ->
-                    val status = if (update == null) "当前已是最新版本" else "已发现新版本 v${update.versionName}，可下载更新"
-                    updatePrefs.edit().putLong(UPDATE_CHECKED_AT_KEY, System.currentTimeMillis()).putString(UPDATE_STATUS_KEY, status)
-                        .putString(UPDATE_VERSION_KEY, update?.versionName).putString(UPDATE_TAG_KEY, update?.tagName)
-                        .putString(UPDATE_URL_KEY, update?.apkUrl).putString(UPDATE_NOTES_KEY, update?.releaseNotes?.take(4_000)).apply()
-                    val newlyAvailable = update != null && updateUiState.update?.tagName != update.tagName
-                    updateUiState = updateUiState.copy(
-                        status = status, isChecking = false, update = update,
-                        downloadedApkPath = updateUiState.downloadedApkPath?.takeIf { update?.tagName == updateUiState.update?.tagName },
-                    )
-                    if (newlyAvailable) showTip("发现新版本 v${update?.versionName}，可在设置中下载")
+            try {
+                val update = withContext(Dispatchers.IO) { releaseUpdater.checkLatest(appVersionName) }
+                val status = if (update == null) "当前已是最新版本" else "已发现新版本 v${update.versionName}，可下载更新"
+                updateStore.saveCheckResult(update, status)
+                updateUiState = updateUiState.copy(
+                    status = status, isChecking = false, update = update,
+                    downloadedApkPath = updateUiState.downloadedApkPath?.takeIf { update != null && update.tagName == updateUiState.update?.tagName },
+                )
+                synchronized(AppUpdateStore.notificationLock) {
+                    if (update != null && updateStore.shouldPostNotification(update) && AppUpdateNotifier.notifyUpdateAvailable(context, update)) updateStore.markNotified(update.tagName)
                 }
-                .onFailure { updateUiState = updateUiState.copy(status = "检查失败：${it.message ?: "网络连接异常"}", isChecking = false) }
-        }
-    }
-
-    fun downloadUpdate() {
-        val update = updateUiState.update ?: return
-        if (updateUiState.isDownloading) return
-        updateUiState = updateUiState.copy(isDownloading = true, progressPercent = -1, status = "正在下载 v${update.versionName}…")
-        scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    releaseUpdater.download(update) { p -> (context as? Activity)?.runOnUiThread { updateUiState = updateUiState.copy(progressPercent = p) } }
+                if (update == null) {
+                    forceUpdatePrompt = false
+                    showUpdateDialog = false
+                    if (force) showTip(status)
                 }
-            }.onSuccess { apk ->
-                updateUiState = updateUiState.copy(isDownloading = false, progressPercent = 100, downloadedApkPath = apk.absolutePath, status = "v${update.versionName} 已下载，安装前需确认系统提示")
-                showTip("更新包已下载，可在设置中安装")
-            }.onFailure { updateUiState = updateUiState.copy(isDownloading = false, progressPercent = null, status = "下载失败：${it.message ?: "请检查网络后重试"}") }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                updateUiState = updateUiState.copy(status = "检查失败：${error.message ?: "网络连接异常"}", isChecking = false)
+                if (force) showTip(updateUiState.status)
+            }
         }
     }
 
@@ -290,8 +293,46 @@ private fun ShoppingHubApp(viewModel: ShoppingHubViewModel = viewModel()) {
         }.onFailure { showTip("无法打开系统安装器：${it.message ?: "未知错误"}") }
     }
 
+    fun downloadUpdate() {
+        val update = updateUiState.update ?: return
+        if (updateUiState.isDownloading) return
+        updateUiState = updateUiState.copy(isDownloading = true, progressPercent = -1, status = "正在下载 v${update.versionName}…")
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    releaseUpdater.download(update) { p -> (context as? Activity)?.runOnUiThread { updateUiState = updateUiState.copy(progressPercent = p) } }
+                }
+            }.onSuccess { apk ->
+                updateUiState = updateUiState.copy(isDownloading = false, progressPercent = 100, downloadedApkPath = apk.absolutePath, status = "v${update.versionName} 已下载，安装前需确认系统提示")
+                if (showUpdateDialog && !showBrandSplash) installDownloadedUpdate() else showTip("更新包已下载，可在设置中安装")
+            }.onFailure { if (it is CancellationException) throw it; updateUiState = updateUiState.copy(isDownloading = false, progressPercent = null, status = "下载失败：${it.message ?: "请检查网络后重试"}") }
+        }
+    }
+
+    // 生命周期观察器读取最新回调，避免捕获过期的开机动画与弹窗状态。
+    val currentCheckForUpdates by rememberUpdatedState<(Boolean) -> Unit> { checkForUpdates(it) }
+    LaunchedEffect(updateDialogSignal) {
+        if (updateDialogSignal > 0) {
+            forceUpdatePrompt = true
+            val cached = updateStore.loadCachedUpdate()?.takeIf { AppVersionComparator.isNewer(it.versionName, appVersionName) }
+            if (cached != null && !updateUiState.isDownloading) {
+                updateUiState = updateUiState.copy(update = cached,
+                    downloadedApkPath = File(context.cacheDir, "${GithubReleaseUpdater.UPDATE_DIRECTORY}/gouqi-${cached.tagName}-android.apk").takeIf(File::isFile)?.absolutePath)
+            }
+            if (cached == null) checkForUpdates(true)
+        }
+    }
+    LaunchedEffect(showBrandSplash, updateUiState.update, forceUpdatePrompt, dismissedUpdateTag) {
+        val update = updateUiState.update
+        if (!showBrandSplash && update != null &&
+            (forceUpdatePrompt || (dismissedUpdateTag != update.tagName && updateStore.shouldAutoPrompt(update)))) {
+            showUpdateDialog = true
+            forceUpdatePrompt = false
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) { viewModel.onAppResumed(); checkForUpdates(false) } }
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) { viewModel.onAppResumed(); currentCheckForUpdates(false) } }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
@@ -574,6 +615,16 @@ private fun ShoppingHubApp(viewModel: ShoppingHubViewModel = viewModel()) {
                 }
             }
 
+            updateUiState.update?.let { update ->
+                if (showUpdateDialog && !showBrandSplash) AppUpdateDialog(
+                    update = update, currentVersionName = appVersionName,
+                    isDownloading = updateUiState.isDownloading, progressPercent = updateUiState.progressPercent,
+                    isDownloaded = updateUiState.downloadedApkPath != null, status = updateUiState.status,
+                    onDownload = ::downloadUpdate, onInstall = ::installDownloadedUpdate,
+                    onDismiss = { dismissedUpdateTag = update.tagName; forceUpdatePrompt = false; showUpdateDialog = false },
+                    onIgnore = { updateStore.ignoreVersion(update.tagName); dismissedUpdateTag = update.tagName; forceUpdatePrompt = false; showUpdateDialog = false },
+                )
+            }
             if (showBrandSplash) BrandSplashOverlay(onFinished = { hasPlayedColdSplash = true; showBrandSplash = false })
         }
     }

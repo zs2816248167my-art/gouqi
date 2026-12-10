@@ -19,7 +19,8 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
     private val onStatusChanged: (ShoppingPlatform, String) -> Unit,
     private val onAuthExpired: (ShoppingPlatform) -> Unit = {},
     private val onSyncFinished: (ShoppingPlatform, Boolean) -> Unit = { _, _ -> },
-    private val onIdle: (ShoppingPlatform) -> Unit = {}, private val accountKeyProvider: () -> String? = { PlatformSessionStore.currentAccountKey(platform) }, ) : WebView(context.applicationContext) {
+    private val onIdle: (ShoppingPlatform) -> Unit = {}, private val accountKeyProvider: () -> String? = { PlatformSessionStore.currentAccountKey(platform) },
+    private val onDispatchDetailOrders: ((ShoppingPlatform, List<Order>) -> Boolean)? = null, ) : WebView(context.applicationContext) {
     private data class BatchEvaluation(val filteredCsv: String?, val validCount: Int, val reachedTimeCutoff: Boolean, val reachedKnownHistory: Boolean)
     private data class DetailNavTask(val orderId: String, val url: String, val needAddress: Boolean, val needLogistics: Boolean, val needImage: Boolean,
         val isSingleLookup: Boolean = false, var logisticsNavigationAttempted: Boolean = false)
@@ -338,12 +339,14 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
             PlatformWebShared.changed(flushedPddHashes, id, block.hashCode()) }
         val parsedBatchOrders = if (changedBlocks.isNotEmpty()) { val parsed = WebOrderPageParser.parse(ShoppingPlatform.PDD, changedBlocks, localZone)
             PlatformWebShared.ordersFromCsv(parsed.csv, localZone) } else { emptyList() }
-        val terminalBatchIds = parsedBatchOrders .filter { it.status.isRefundedOrCanceled } .map { it.displayOrderNumber() } .toSet()
+        val terminalBatchIds = parsedBatchOrders.filter { it.status.isTerminal }.map { it.displayOrderNumber() }.toSet()
         val eval = evaluateBatchAndFilter(parsedOrders = parsedBatchOrders)
         val validIds = if (eval.filteredCsv != null) { PlatformWebShared.ordersFromCsv(eval.filteredCsv, localZone).map { it.displayOrderNumber() }.toSet() } else { emptySet() }
         val blocksToAccumulate = if (eval.reachedTimeCutoff) { blocks.filter { block -> val id = PddOrderBlockMerger.orderId(block)
                 id != null && (id in validIds || id in discoveredOrderIds) } } else { blocks }
-        blocksToAccumulate.forEach { block -> PddOrderBlockMerger.orderId(block)?.let { id -> if (id !in terminalBatchIds) discoveredOrderIds.add(id) } }
+        blocksToAccumulate.forEach { block -> PddOrderBlockMerger.orderId(block)?.let { id ->
+            if (id !in terminalBatchIds && id !in knownTerminalIds) discoveredOrderIds.add(id)
+        } }
         val scanProgress = accumulator.addBatch( blocks = blocksToAccumulate, atBottom = payload.optBoolean("atBottom"), isLoading = payload.optBoolean("loading") || payload.optBoolean("paginationTriggered"),
             contentExtent = payload.optInt("contentExtent", -1).takeIf { it >= 0 }, preferredOrderIds = structuredBlockIds, )
         val representedIds = blocks.mapNotNullTo(hashSetOf(), PddOrderBlockMerger::orderId)
@@ -380,7 +383,7 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
         val eval = evaluateBatchAndFilter(batchOrders)
         val changedIds = changedStructured.map { it.orderId }.toSet() + changedDom.mapNotNull(PddOrderBlockMerger::orderId)
         if (batchOrders.map { it.displayOrderNumber() }.toSet().containsAll(changedIds).not()) scanParseFailed = true
-        batchOrders.forEach { order -> if (!order.status.isRefundedOrCanceled && (cutoffInstant == null || !order.createdAt.isBefore(cutoffInstant))
+        batchOrders.forEach { order -> if (!order.status.isTerminal && (cutoffInstant == null || !order.createdAt.isBefore(cutoffInstant))
             ) { discoveredOrderIds.add(order.displayOrderNumber()) } }
         val scanProgress = accumulator.addBatch( blocks = domBlocks, atBottom = payload.optBoolean("atBottom"),
             isLoading = payload.optBoolean("loading"), contentExtent = payload.optInt("contentExtent", -1).takeIf { it >= 0 }, )
@@ -411,7 +414,8 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
         val terminalHits = withinRange.count { it.displayOrderNumber() in knownTerminalIds && it.status.isTerminal }
         val nonTerminalOrNew = withinRange.size - terminalHits
         val reachedKnownHistory = activeMode == SyncMode.INCREMENTAL && discoveredOrderIds.size >= 4 && nonTerminalOrNew == 0 && terminalHits >= 3
-        val filteredCsv = if (withinRange.isNotEmpty()) { OrderCsvImporter.export(withinRange, ZoneId.systemDefault()) } else { null }
+        val importableOrders = withinRange.filterNot { it.displayOrderNumber() in knownTerminalIds && it.status.isTerminal }
+        val filteredCsv = if (importableOrders.isNotEmpty()) { OrderCsvImporter.export(importableOrders, ZoneId.systemDefault()) } else { null }
         return BatchEvaluation(filteredCsv, withinRange.size, reachedTimeCutoff, reachedKnownHistory) }
     private fun completeScanWithEnrich(scanGeneration: Int, reachedLimit: Boolean, paginationFailed: Boolean = false) {
         if (!syncEnabled || !isSyncing || scanGeneration != generation) return
@@ -479,21 +483,31 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
     private fun continueWithDetailPageNavigationOrFinish(attemptedOrderIds: List<String>, scanGeneration: Int, reachedLimit: Boolean, paginationFailed: Boolean) {
         if (!syncEnabled || !isSyncing || scanGeneration != generation) return
         val refreshedOrderIds = refreshedLogisticsOrderIds.toSet()
-        executeDetailParserTask(scanGeneration) { val tasks = mutableListOf<DetailNavTask>()
-            repository.findOrdersForDetailSync(platform, attemptedOrderIds.toSet()).forEach { order -> val id = order.displayOrderNumber()
+        executeDetailParserTask(scanGeneration) { val orderTasks = repository.findOrdersForDetailSync(platform, attemptedOrderIds.toSet()).mapNotNull { order -> val id = order.displayOrderNumber()
                 val missing = repository.getOrderMissingInfo(order)
-                tasks += buildDetailTasksForOrder(orderNumber = id, needAddress = missing.needAddress,
+                val tasks = buildDetailTasksForOrder(orderNumber = id, needAddress = missing.needAddress,
                     needLogistics = missing.needLogistics || (shouldRefreshLogistics(order) && id !in refreshedOrderIds), needImage = missing.needImage,
-                    isSingleLookup = false) }
+                    isSingleLookup = false)
+                if (tasks.isEmpty()) null else order to tasks }
             handler.post { if (!syncEnabled || !isSyncing || scanGeneration != generation) return@post
                 // 在主线程取出请求，包含等待解析期间用户新增的单笔查询。
                 val requests = pendingSingleEnrichRequests.toList()
                 pendingSingleEnrichRequests.clear()
                 val singleTasks = requests.flatMap { req -> buildDetailTasksForOrder(req.orderNumber, req.needAddress, req.needLogistics, req.needImage, true) }
                 val singleOrderIds = requests.map(SingleEnrichRequest::orderNumber).toSet()
-                val allTasks = singleTasks + tasks.filter { it.orderId !in singleOrderIds }
+                val allTasks = singleTasks + orderTasks.flatMap { it.second }.filter { it.orderId !in singleOrderIds }
                 if (allTasks.isEmpty()) { flushAllSingleEnrichCallbacks(defaultSuccess = false)
-                    finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed) } else { startDetailPageNavigation(allTasks, scanGeneration, reachedLimit, paginationFailed) } } } }
+                    finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed)
+                } else {
+                    val ordersToEnrich = orderTasks.map { it.first }
+                    if (requests.isEmpty() && onDispatchDetailOrders != null && ordersToEnrich.isNotEmpty() &&
+                        onDispatchDetailOrders.invoke(platform, ordersToEnrich)) {
+                        flushAllSingleEnrichCallbacks(defaultSuccess = false)
+                        finalizeSyncSuccess(scanGeneration, reachedLimit, paginationFailed)
+                    } else {
+                        startDetailPageNavigation(allTasks, scanGeneration, reachedLimit, paginationFailed)
+                    }
+                } } } }
     private fun executeDetailParserTask(scanGeneration: Int, task: () -> Unit) { try { parserExecutor.execute { if (!syncEnabled || !isSyncing || scanGeneration != generation) return@execute
                 try { task() } catch (_: Exception) { scanProcessingFailed = true
                     handler.post { handleDetailProcessingFailure(scanGeneration) } } } } catch (_: Exception) { handler.post { handleDetailProcessingFailure(scanGeneration) } } }

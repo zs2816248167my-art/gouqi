@@ -751,7 +751,7 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
                 title = "AVIF图商品",
                 items = listOf(OrderItem("AVIF图商品", imageUrl = "https://img10.360buyimg.com/n1/jfs/t1/old.jpg.avif")),
                 totalAmountFen = 6000,
-                status = OrderStatus.DELIVERED,
+                status = OrderStatus.TO_SHIP,
                 createdAt = Instant.parse("2026-11-29T04:00:00Z"),
                 shippingAddress = "北京市海淀区中关村大街1号",
             ),
@@ -940,17 +940,18 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
     }
 
     @Test
-    fun findsAllCurrentScanOrdersNeedingDetailsOrLiveLogisticsWithoutFixedLimit() {
+    fun findsCurrentScanOrdersNeedingDetailsAndSkipsTerminalOrders() {
         val shippingOrders = (1..16).map { index -> detailSyncOrder("PDD-$index") }
         val delivered = detailSyncOrder("DELIVERED", status = OrderStatus.DELIVERED)
         val deliveredMissing = delivered.copy(id = "ORDER-PDD-DELIVERED-MISSING", shippingAddress = null)
+        val refundedMissing = detailSyncOrder("REFUNDED-MISSING", status = OrderStatus.REFUNDED).copy(shippingAddress = null)
         val toShip = detailSyncOrder("TO-SHIP", status = OrderStatus.TO_SHIP)
         val toPay = detailSyncOrder("TO-PAY", status = OrderStatus.TO_PAY)
         val canceled = detailSyncOrder("CANCELED", status = OrderStatus.CANCELED).copy(shippingAddress = null)
         val temporary = detailSyncOrder("AUTO-TEMP").copy(shippingAddress = null)
         val otherPlatform = detailSyncOrder("OTHER-PLATFORM").copy(platform = ShoppingPlatform.JD)
         val notScanned = detailSyncOrder("NOT-SCANNED").copy(shippingAddress = null)
-        val allOrders = shippingOrders + listOf(delivered, deliveredMissing, toShip, toPay, canceled, temporary, otherPlatform, notScanned)
+        val allOrders = shippingOrders + listOf(delivered, deliveredMissing, refundedMissing, toShip, toPay, canceled, temporary, otherPlatform, notScanned)
         val repository = LocalOrderRepository(
             storageFile = File(tempFolder.root, "detail_sync_candidates.json"),
             asyncPreload = false,
@@ -961,10 +962,15 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
 
         val candidates = repository.findOrdersForDetailSync(ShoppingPlatform.PDD, scannedNumbers)
 
-        assertEquals((shippingOrders + deliveredMissing).map { it.id }.toSet(), candidates.map { it.id }.toSet())
-        assertEquals(17, candidates.size)
+        assertEquals(shippingOrders.map { it.id }.toSet(), candidates.map { it.id }.toSet())
+        assertEquals(16, candidates.size)
         assertEquals(emptyList<Order>(), repository.findOrdersForDetailSync(ShoppingPlatform.PDD, emptySet()))
         assertEquals(false, repository.getOrderMissingInfo(shippingOrders.first()).needEvents)
+        listOf(deliveredMissing, refundedMissing, canceled).forEach { terminal ->
+            assertEquals(OrderMissingInfo(false, false, false, false), repository.getOrderMissingInfo(terminal))
+        }
+        val missingNumbers = repository.findOrdersMissingDetails(ShoppingPlatform.PDD, limit = 30).toSet()
+        assertTrue(listOf(deliveredMissing, refundedMissing, canceled).none { it.displayOrderNumber() in missingNumbers })
     }
 
     @Test
@@ -997,11 +1003,11 @@ TAOBAO,TB-2026001,机械键盘,,1,,299.00,运输中,2026-11-28T08:00:00Z,顺丰�
             shippingAddress = null,
             createdAt = cutoff.minusSeconds(1),
         )
-        val boundary = detailSyncOrder("BOUNDARY", status = OrderStatus.DELIVERED).copy(
+        val boundary = detailSyncOrder("BOUNDARY").copy(
             shippingAddress = null,
             createdAt = cutoff,
         )
-        val recent = detailSyncOrder("RECENT", status = OrderStatus.DELIVERED).copy(
+        val recent = detailSyncOrder("RECENT").copy(
             shippingAddress = null,
             createdAt = cutoff.plusSeconds(1),
         )

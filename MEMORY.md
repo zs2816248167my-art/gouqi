@@ -176,3 +176,21 @@
 - 提交瘦身重构（`b83bede`）并递增版本至 `v0.1.13`（`versionCode = 14`），同步更新 `app/build.gradle.kts`、`README.md` 与 `.github/workflows/release.yml`（提交 `fc3f5b7`）并推送 `main`。
 - 验证（已实测通过）：本地 `testDebugUnitTest`（146 项）、`connectedDebugAndroidTest`（40 项）与 `git diff --check` 全部通过；GitHub Actions run `48503678513` 于 2026-12-10 成功完成（3m56s），固定签名证书校验、云端单元测试与正式签名 Release APK 构建全部通过。
 - 已发布 GitHub Release：<https://github.com/zs2816248167my-art/gouqi/releases/tag/v0.1.13>（`gouqi-v0.1.13-android.apk`，19,440,225 字节）。
+
+## 2026-12-10 同步终态跳过、多商品并发详情池与新版本通知/弹窗升级（Antigravity + Codex）
+
+- **用户需求与确认策略**：
+  1. 已签收、已取消、已退款（`OrderStatus.isTerminal`）不再每次重复扫描（含地址、运单号、物流轨迹与商品图）；
+  2. 保留手动单平台全量扫描对账，进店自动扫描改用增量模式，每 24 小时自动执行一次全量对账；
+  3. 多商品与多平台详情/物流同步改由并发池并行执行，避免单 WebView 串行排队耗时；
+  4. 收到新版本时推送系统通知，每次进入 App 自动检查更新，并在进入后直接弹出同风格（Linear Liquid Glass）更新对话框，提供“立即更新 / 立即安装”、“暂不更新”与“不再提醒”。
+- **核心改动**：
+  - **终态过滤与 24h 全量对账**：`LocalOrderRepository`（`getOrderMissingInfo`、`findOrdersMissingDetails`、`findOrdersForDetailSync`）统一跳过 `isTerminal` 订单；`PlatformAutoSyncWebView` 跳过已知终态重复写库与 `discoveredOrderIds` 入队（`presentOrderNumbers` 仍完整保留以保障全量对账不误删）；`ShoppingHubViewModel.enrichOrder` 自动补全跳过终态；`SyncPolicy` 新增 `isFullReconciliationDue`（24h），`BackgroundOrderSyncManager.onAppResumed` 按平台 `lastReconciledAt` 动态决定 `FULL` 或 `INCREMENTAL`。
+  - **多商品并发详情池与 API 提速**：`PlatformAutoSyncWebView` 新增可选 `onDispatchDetailOrders` 回调（默认 `null` 保持仪器测试签名兼容），`BackgroundOrderSyncManager` 接入 `enqueueBatchDetailEnrichment` 将列表扫描产出的待补全订单批量入队并发详情池并按 `order.id` 去重（非阿里平台并发上限提升至 3，淘宝/天猫共享组保持 2 防风控）；`TrackingRequestCoordinator` 默认并发数由 3 提升至 5。
+  - **新版本系统通知、后台周期检查与同风格弹窗**：新增 `AppUpdateStore.kt`（含 `AppUpdatePromptPolicy` 忽略版本/通知去重与新版本自动解除旧忽略）、`AppUpdateNotifier.kt`（`app_updates` 渠道与点击跳转 `EXTRA_OPEN_UPDATE_DIALOG`）、`AppUpdateCheckJobService.kt`（原生 `JobScheduler` 联网每 6 小时检查，零新增依赖）、`AppUpdateDialog.kt`（Linear Liquid Glass 同风格弹窗）；`AndroidManifest.xml` 注册 `AppUpdateCheckJobService` 并将 `MainActivity` 设为 `singleTop`；`MainActivity.kt` 改为每次冷启动/`ON_RESUME` 自动检查更新（20s 防抖），开机动画结束后立即弹出更新弹窗，支持下载进度展示与完成后自动拉起安装器。
+- **验证（已实测通过）**：
+  - `.\gradlew.bat testDebugUnitTest`：**150 / 150 通过**（新增 `AppUpdatePromptPolicyTest`、`SyncPolicyTest` 24h 对账用例，更新 `LocalOrderRepositoryTest` 终态跳过与排序断言）；
+  - `.\gradlew.bat assembleDebug compileDebugAndroidTestKotlin`：构建与编译成功；
+  - Android Studio AVD `MusicPlus_API37`（`emulator-5554`）上 `.\gradlew.bat connectedDebugAndroidTest`：**40 / 40 通过**（同步更新 `PlatformAutoSyncWebViewInstrumentedTest` 断言验证已签收订单 `TB20261130013` 被跳过）；
+  - `git diff --check`：通过（exit 0，仅 Git 工作区 LF/CRLF 提示）。
+- **未验证/遗留说明**：真实 GitHub Release 线上新版本推送与真实电商账号网页端多商品并发风控表现未在实机线上环境复测（待后续发版或实机联调时观察）。

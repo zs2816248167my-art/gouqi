@@ -14,10 +14,10 @@ object TrackingRefreshPolicy {
         .filter(::needsTrackingRefresh)
         .sortedWith(compareBy<Order> { it.status != OrderStatus.PENDING_PICKUP }.thenByDescending { it.createdAt })
 }
-/** 同一运单共享正在执行的请求，自动和手动物流刷新合计最多三笔网络查询。 */
+/** 同一运单共享正在执行的请求，自动和手动物流刷新合计最多五笔网络查询。 */
 internal class TrackingRequestCoordinator<T>(
     private val scope: CoroutineScope,
-    maxConcurrentRequests: Int = 3,
+    maxConcurrentRequests: Int = 5,
 ) {
     private val permits = Semaphore(maxConcurrentRequests)
     private val lock = Any()

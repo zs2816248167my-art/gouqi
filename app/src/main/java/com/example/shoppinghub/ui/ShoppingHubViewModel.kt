@@ -247,7 +247,7 @@ class ShoppingHubViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     private suspend fun enrichOrder(order: Order, force: Boolean): Pair<Boolean, String>? {
-        if (order.isDemo || order.status == OrderStatus.CANCELED || order.id in enrichingOrderIdsFlow.value) return null
+        if (order.isDemo || order.status == OrderStatus.CANCELED || (!force && order.status.isTerminal) || order.id in enrichingOrderIdsFlow.value) return null
         val now = System.currentTimeMillis()
         if (!force && now - (lastAutoEnrichAtMs[order.id] ?: 0L) < AUTO_ENRICH_COOLDOWN_MS) return null
         val config = localSettingsState.value.trackingConfig

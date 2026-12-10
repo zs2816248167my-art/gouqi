@@ -58,20 +58,20 @@ class TrackingRefreshCoordinatorTest {
     }
 
     @Test
-    fun requestsRunConcurrentlyWithinThreeRequestLimit() = runBlocking {
+    fun requestsRunConcurrentlyWithinDefaultFiveRequestLimit() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val coordinator = TrackingRequestCoordinator<Int>(scope)
             val active = AtomicInteger()
             val maximum = AtomicInteger()
-            val firstThreeStarted = CompletableDeferred<Unit>()
+            val firstFiveStarted = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
             val queries = (1..8).map { number ->
                 async {
                     coordinator.query(number.toString()) {
                         val count = active.incrementAndGet()
                         maximum.updateAndGet { maxOf(it, count) }
-                        if (count == 3) firstThreeStarted.complete(Unit)
+                        if (count == 5) firstFiveStarted.complete(Unit)
                         try {
                             release.await()
                             number
@@ -81,11 +81,11 @@ class TrackingRefreshCoordinatorTest {
                     }
                 }
             }
-            withTimeout(5_000L) { firstThreeStarted.await() }
-            assertEquals(3, maximum.get())
+            withTimeout(5_000L) { firstFiveStarted.await() }
+            assertEquals(5, maximum.get())
             release.complete(Unit)
             assertEquals((1..8).toList(), queries.awaitAll())
-            assertEquals(3, maximum.get())
+            assertEquals(5, maximum.get())
         } finally {
             scope.cancel()
         }

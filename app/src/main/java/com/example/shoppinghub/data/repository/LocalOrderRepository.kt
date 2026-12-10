@@ -482,6 +482,7 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
         removed
     }
     fun getOrderMissingInfo(order: Order): OrderMissingInfo {
+        if (order.status.isTerminal) return OrderMissingInfo(false, false, false, false)
         val missingAddress = !WebOrderPageParser.isValidShippingAddress(order.shippingAddress.orEmpty())
         val canHaveLogistics = order.status != OrderStatus.TO_PAY &&
             order.status != OrderStatus.CANCELED &&
@@ -504,7 +505,7 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
         if (limit <= 0) return@synchronized emptyList()
         orders.value
             .asSequence()
-            .filter { it.platform == platform && !it.isDemo && it.status != OrderStatus.CANCELED }
+            .filter { it.platform == platform && !it.isDemo && !it.status.isTerminal }
             .filter { cutoff == null || !it.createdAt.isBefore(cutoff) }
             .map { order -> order to getOrderMissingInfo(order) }
             .filter { (order, missing) -> missing.hasAnyMissing || needsAutomaticLogisticsRefresh(order) }
@@ -530,7 +531,7 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
         orders.value
             .asSequence()
             .filter { order ->
-                order.platform == platform && !order.isDemo && order.status != OrderStatus.CANCELED &&
+                order.platform == platform && !order.isDemo && !order.status.isTerminal &&
                     !order.id.startsWith("ORDER-${platform.name}-AUTO-") &&
                     order.displayOrderNumber().let { number ->
                         number in orderNumbers && number.isNotBlank() &&

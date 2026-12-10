@@ -20,12 +20,19 @@ object SyncPolicy {
     const val MAX_AUTO_NAV_TO_ORDERS = 2
     const val AUTO_NAV_COOLDOWN_MS = 2_500L
     const val NOTIFICATION_SYNC_DEBOUNCE_MS = 30_000L
+    const val FULL_RECONCILIATION_INTERVAL_MS = 24L * 60L * 60L * 1_000L
 
     fun isSyncDue(isConnected: Boolean, needsRelogin: Boolean, lastSyncAt: Long, nowMillis: Long, intervalMs: Long): Boolean =
         isConnected && !needsRelogin && (lastSyncAt <= 0L || nowMillis - lastSyncAt >= intervalMs.coerceAtLeast(1_000L))
 
     fun isNotificationSyncDue(isConnected: Boolean, needsRelogin: Boolean, lastNotificationSyncAt: Long, nowMillis: Long): Boolean =
         isConnected && !needsRelogin && (lastNotificationSyncAt <= 0L || nowMillis - lastNotificationSyncAt >= NOTIFICATION_SYNC_DEBOUNCE_MS)
+
+    fun isFullReconciliationDue(
+        lastReconciledAt: Long,
+        nowMillis: Long,
+        intervalMs: Long = FULL_RECONCILIATION_INTERVAL_MS,
+    ): Boolean = lastReconciledAt <= 0L || nowMillis - lastReconciledAt >= intervalMs.coerceAtLeast(1_000L)
 
     fun shouldConfirmAuthFailure(consecutiveFailures: Int): Boolean = consecutiveFailures >= AUTH_FAILURE_CONFIRM_TICKS
 

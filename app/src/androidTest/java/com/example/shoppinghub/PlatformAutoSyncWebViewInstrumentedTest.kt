@@ -82,15 +82,21 @@ class PlatformAutoSyncWebViewInstrumentedTest {
 
             assertTrue("后台详情查询没有结束：$statuses", completed.await(90, TimeUnit.SECONDS))
             assertEquals("后台详情查询应完整成功：$statuses", true, succeeded.get())
-            assertEquals("不能只处理前 8 或 12 笔订单", ordersByNumber.keys, requestedLogistics)
+            val expectedLogisticsNumbers = fixtures.filterNot { it.status.isTerminal }.map(Order::displayOrderNumber).toSet()
+            assertEquals("非终态订单应全部补全，已签收订单不再重复扫描", expectedLogisticsNumbers, requestedLogistics)
+            assertFalse("已签收订单不应再触发详情扫描", "TB20261130013" in requestedDetails)
             assertTrue("缺少地址的订单应自动打开详情页", fixtures.first().displayOrderNumber() in requestedDetails)
             assertTrue("本轮没有重新扫描的缺地址历史订单应自动补查", fixtures.last().displayOrderNumber() in requestedDetails)
 
-            // 同步结束回调触发时，全部详情应已写入磁盘，重建仓库也能立即读取。
+            // 同步结束回调触发时，全部非终态详情应已写入磁盘，重建仓库也能立即读取。
             val reloaded = LocalOrderRepository(storageFile = storageFile, asyncPreload = false)
             fixtures.forEach { original ->
                 val updated = requireNotNull(reloaded.findOrderById(original.id))
                 val number = original.displayOrderNumber()
+                if (original.status.isTerminal) {
+                    assertEquals("已签收订单应保持原轨迹不被重复刷新", original.shipment?.events, updated.shipment?.events)
+                    return@forEach
+                }
                 assertEquals(address, updated.shippingAddress)
                 assertEquals(trackingNumber(number), updated.shipment?.trackingNo)
                 assertEquals("淘宝详情主图应自动补全并立即持久化", imageUrl(number), updated.items.first().imageUrl)

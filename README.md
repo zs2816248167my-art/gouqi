@@ -11,7 +11,7 @@
 
 ## 下载安装（Android 手机）
 
-前往 [GitHub Releases](https://github.com/zs2816248167my-art/gouqi/releases/latest) 下载最新正式安装包（如 `gouqi-v0.1.13-android.apk`，应用包名 `io.github.zs2816248167myart.gouqi`），在安卓手机（Android 8.0 / API 26 及以上）直接安装使用。
+前往 [GitHub Releases](https://github.com/zs2816248167my-art/gouqi/releases/latest) 下载最新正式安装包（如 `gouqi-v0.1.14-android.apk`，应用包名 `io.github.zs2816248167myart.gouqi`），在安卓手机（Android 8.0 / API 26 及以上）直接安装使用。
 
 已安装应用会在启动或返回前台时（最多每 6 小时一次）自动检查 GitHub Releases；发现新版本后可在“控制”设置页查看版本说明、下载 APK 并启动系统安装器。Android 需要用户确认安装，首次侧载更新时还需允许购齐安装未知应用；更新包必须使用与当前应用相同的正式签名。
 

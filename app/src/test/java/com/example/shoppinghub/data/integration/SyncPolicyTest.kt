@@ -16,6 +16,15 @@ class SyncPolicyTest {
     }
 
     @Test
+    fun fullReconciliationIsDueAfterTwentyFourHoursOrWhenNeverReconciled() {
+        val interval = SyncPolicy.FULL_RECONCILIATION_INTERVAL_MS
+        assertTrue(SyncPolicy.isFullReconciliationDue(lastReconciledAt = 0L, nowMillis = interval))
+        assertFalse(SyncPolicy.isFullReconciliationDue(lastReconciledAt = 10_000L, nowMillis = 10_000L + interval - 1L))
+        assertTrue(SyncPolicy.isFullReconciliationDue(lastReconciledAt = 10_000L, nowMillis = 10_000L + interval))
+        assertTrue(SyncPolicy.isFullReconciliationDue(lastReconciledAt = 10_000L, nowMillis = 11_000L, intervalMs = 0L))
+    }
+
+    @Test
     fun notificationSyncRunsImmediatelyAndDebouncesRepeatedNotifications() {
         assertTrue(
             SyncPolicy.isNotificationSyncDue(
