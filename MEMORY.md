@@ -263,3 +263,5 @@
 - 本版包含 Android 登录保持、断网补扫、手动导入 Cookie、订单解析与写入去重，以及地址和商品图片展示改进。
 - 对 `0.1.16` 执行 Gradle 离线验证。单元测试 167 项和 Android Studio AVD `MusicPlus_API37` 仪器测试 53 项全部通过，`assembleDebug` 构建成功，核对调试包版本号为 `0.1.16`（17）。`git diff --check` 通过。
 - 模拟器使用本地页面和模拟订单。真实电商账号跨日登录及线上订单同步尚未复测。
+- Android 发布提交 `f7ffd11` 已推送至 GitHub `main`。GitHub Actions [52720865021](https://github.com/zs2816248167my-art/gouqi/actions/runs/52720865021) 通过云端单测、固定签名校验和正式包构建，并创建 [v0.1.16 正式版](https://github.com/zs2816248167my-art/gouqi/releases/tag/v0.1.16)。
+- 下载 `gouqi-v0.1.16-android.apk` 后核对包名、版本号及证书，签名与既有正式版一致。APK 大小为 19,501,289 字节，SHA-256 为 `d2fb04a155fc1cd707cf0a096667427f9a2bb902cd7770802f795e4e89264144`，与 GitHub 提供的校验值一致。
