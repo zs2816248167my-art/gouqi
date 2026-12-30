@@ -8,22 +8,21 @@ object PddOrderPageScript {
 
     fun scanScript(autoScroll: Boolean = true): String = """
         (() => {
+          ${PlatformOrderPageScript.tuPianLaiYuan}
+          ${PlatformOrderPageScript.diZhiPinJie}
           const autoScroll = $autoScroll; const orderPattern = /(?:订单号|订单编号|交易单号|订单ID)\s*[:：]?\s*([A-Za-z0-9-]{6,})/g; const carrierNames = ['顺丰速运', '顺丰', '中通快递', '中通', '圆通速递', '圆通', '申通快递', '申通', '韵达快递', '韵达', '百世快递', '百世', '中国邮政', '邮政', '京东物流', '极兔速递', '极兔', '菜鸟裹裹', '德邦快递', '德邦']; const asOrderList = (value) => Array.isArray(value) ? value :
             (value && typeof value === 'object' ? Object.values(value).flatMap((items) => Array.isArray(items) ? items : []) : []); const cleanText = (value, limit) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, limit); const normalizeImageUrl = (raw) => {
-            const value = String(raw || '').trim(); if (!value || value.startsWith('data:') || value.startsWith('blob:') || /blank\.gif|spacer\.gif|placeholder|loading\.gif|avatar|logo|\/icon[-_.]/i.test(value)) return ''; try {
+            const value = String(raw || '').trim(); if (!value || /^(done|null|undefined)$/i.test(value) || value.startsWith('data:') || value.startsWith('blob:') || /blank\.gif|spacer\.gif|placeholder|loading\.gif|avatar|logo|banner|qrcode|badge|transparent|\/icon[-_.]/i.test(value)) return ''; try {
               const url = new URL(value.startsWith('//') ? 'https:' + value : value, location.href); return /^https?:$/.test(url.protocol) ? url.href.replace(/^http:/i, 'https:') : '';
             } catch (_) {
               return '';
             }
           }; const pickImageUrl = (root) => {
             for (const img of root.querySelectorAll('img')) {
-              const rect = img.getBoundingClientRect(); if (rect.width <= 0 || rect.height <= 0 || rect.width <= 28 || rect.height <= 28) continue; const attrs = [
-                img.getAttribute('data-lazy-src'), img.getAttribute('data-lazy-img'), img.getAttribute('data-src'), img.getAttribute('data-original'), img.getAttribute('data-lazy'), img.getAttribute('data-img'), img.currentSrc, img.getAttribute('src'),
-              ]; for (const raw of attrs) {
-                const imageUrl = normalizeImageUrl(raw); if (imageUrl) return imageUrl;
-              }
-              const srcset = String(img.getAttribute('srcset') || img.getAttribute('data-srcset') || '')
-                .split(',')[0]?.trim().split(/\s+/)[0]; const fromSrcset = normalizeImageUrl(srcset); if (fromSrcset) return fromSrcset; try {
+              const rect = img.getBoundingClientRect(); if (rect.width <= 0 || rect.height <= 0 || rect.width <= 28 || rect.height <= 28) continue;
+              const imageUrl = xuanZeTuPian(img, normalizeImageUrl);
+              if (imageUrl) return imageUrl;
+              try {
                 const background = getComputedStyle(img).backgroundImage.match(/url\((['"]?)(.*?)\1\)/i)?.[2]; const fromBackground = normalizeImageUrl(background); if (fromBackground) return fromBackground;
               } catch (_) {}
             }
@@ -41,9 +40,8 @@ object PddOrderPageScript {
               addrObj.addressContent ?? addrObj.address_content ?? addrObj.addressText ?? addrObj.address_text ??
               addrObj.receiveAddress ?? addrObj.receive_address ?? addrObj.address ?? addrObj.detailAddress ?? addrObj.detail_address ??
               order.addressDisplay ?? order.address_display ?? order.shippingAddress ?? order.shipping_address ??
-              order.receiveAddress ?? order.receive_address ?? order.address; const detailStr = typeof detail === 'string' ? detail.trim() : ''; const prefix = [prov, city, dist, street].filter(Boolean).join(''); const region = rawStr || (detailStr && prefix && (detailStr.startsWith(String(prov || '')) || detailStr.startsWith(String(city || '')))
-              ? detailStr
-              : [prov, city, dist, street, detailStr].filter(Boolean).join('')); const receiver = [
+              order.receiveAddress ?? order.receive_address ?? order.address; const detailStr = typeof detail === 'string' ? detail.trim() : ''; const region = rawStr || pinJieDiZhi([prov, city, dist, street, detailStr]);
+            const receiver = [
               addrObj.receiveName ?? addrObj.receive_name ?? addrObj.receiverName ?? addrObj.receiver_name ?? addrObj.name ??
                 order.receiveName ?? order.receive_name ?? order.receiverName ?? order.receiver_name, addrObj.mobile ?? addrObj.phone ?? addrObj.receiveMobile ?? addrObj.receive_mobile ?? addrObj.receiverMobile ?? addrObj.receiver_mobile ??
                 order.mobile ?? order.receiveMobile ?? order.receive_mobile,
@@ -63,7 +61,8 @@ object PddOrderPageScript {
                   return typeof item.spec === 'string' ? item.spec : (item.skuSpec ?? item.sku_spec ?? '');
                 }).filter(Boolean).join('；'), 60); const quantity = goods.reduce((sum, item) => sum + Math.max(1, Number(item.goodsNumber ?? item.goods_number ?? item.quantity ?? 1) || 1), 0) || 1; const amountValue = Number(order.orderAmountCent ?? order.order_amount ?? order.orderAmount); const timeValue = Number(order.orderTime ?? order.order_time); const hint = order.expressHint ?? order.express_hint ?? {}; let hintText = ''; try { hintText = typeof hint === 'string' ? hint : JSON.stringify(hint); } catch (_) {}
                 const carrierSource = [order.shippingName, order.shipping_name, order.logisticsCompany, hintText]
-                  .filter(Boolean).join(' '); const rawThumb = String(goods[0]?.thumbUrl ?? goods[0]?.thumb_url ?? goods[0]?.hdThumbUrl ?? goods[0]?.hd_thumb_url ?? goods[0]?.goodsThumbUrl ?? '').trim(); const imageUrl = rawThumb.startsWith('//') ? 'https:' + rawThumb : (rawThumb.startsWith('http://') ? 'https://' + rawThumb.slice(7) : (rawThumb.startsWith('https://') ? rawThumb : '')); const shippingAddress = pickAddress(order); mergeRecord({
+                  .filter(Boolean).join(' '); const imageUrl = [goods[0]?.hdThumbUrl, goods[0]?.hd_thumb_url, goods[0]?.thumbUrl, goods[0]?.thumb_url, goods[0]?.goodsThumbUrl]
+                  .map(normalizeImageUrl).find(Boolean) || ''; const shippingAddress = pickAddress(order); mergeRecord({
                   orderId, title, variant, quantity, amountFen: Number.isFinite(amountValue) ? Math.round(amountValue) : null, orderTime: Number.isFinite(timeValue) ? Math.round(timeValue) : null, status: cleanText(order.orderStatusPrompt ?? order.order_status_prompt, 80), carrier: carrierNames.find((name) => carrierSource.includes(name)) || cleanText(order.shippingName ?? order.shipping_name ?? order.logisticsCompany, 30), trackingNo: cleanText(order.trackingNumber ?? order.tracking_number ?? order.shippingId ?? order.shipping_id, 80), imageUrl, shippingAddress,
                 }); if (records.size >= 1500) break;
               }

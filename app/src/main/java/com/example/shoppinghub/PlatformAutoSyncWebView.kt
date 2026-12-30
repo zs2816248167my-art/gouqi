@@ -19,6 +19,7 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
     private val onStatusChanged: (ShoppingPlatform, String) -> Unit,
     private val onAuthExpired: (ShoppingPlatform) -> Unit = {},
     private val onSyncFinished: (ShoppingPlatform, Boolean) -> Unit = { _, _ -> },
+    private val anPaiChongShi: (ShoppingPlatform, SyncMode) -> Unit = { _, _ -> },
     private val onIdle: (ShoppingPlatform) -> Unit = {}, private val accountKeyProvider: () -> String? = { PlatformSessionStore.currentAccountKey(platform) },
     private val onDispatchDetailOrders: ((ShoppingPlatform, List<Order>) -> Boolean)? = null, ) : WebView(context.applicationContext) {
     private data class BatchEvaluation(val filteredCsv: String?, val validCount: Int, val reachedTimeCutoff: Boolean, val reachedKnownHistory: Boolean)
@@ -36,10 +37,15 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
     private var detailNavStepTimeoutRunnable: Runnable? = null
     private val parserExecutor = Executors.newSingleThreadExecutor { task -> Thread(task, "shoppinghub-sync-${platform.name.lowercase()}").apply { isDaemon = true } }
     private var activeMode: SyncMode = SyncMode.INCREMENTAL
+    private var keChongShi = true
     private var syncEnabled = false
     private var isSyncing = false
     private var scanCycleActive = false
-    private var evaluationPending = false
+    private var daiFanHui: Runnable? = null
+    private fun quXiaoPingGu() {
+        daiFanHui?.let { handler.removeCallbacks(it) }
+        daiFanHui = null
+    }
     private var mainFrameLoadFailed = false
     private var detailNavActive = false
     private var detailEnrichActive = false
@@ -67,7 +73,11 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
     private var accumulator = WebOrderScanAccumulator()
     private val preferredStructuredOrderIds = mutableSetOf<String>()
     private val detailUrlsByOrderId = ConcurrentHashMap<String, String>()
-    private val flushedGenericHashes = mutableMapOf<String, Int>()
+    private data class DingDanNeiRong(
+        val jieGou: MutableList<StructuredWebOrder> = mutableListOf(),
+        val wenBen: MutableList<String> = mutableListOf(),
+    )
+    private val yiJieXi = mutableMapOf<String, DingDanNeiRong>()
     private val flushedPddHashes = mutableMapOf<String, Int>()
     private val liveImportedOrderIds = ConcurrentHashMap.newKeySet<String>()
     private val discoveredOrderIds = linkedSetOf<String>()
@@ -99,7 +109,8 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
                     return view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null) }
                 if (detailEnrichActive) return
                 if (scanCycleActive) { // 列表翻页导航保留本轮累计的订单和覆盖证据，不能重新从空集合开始。
-                    evaluationPending = false
+                    quXiaoPingGu()
+                    consecutiveAuthFailures = 0
                     handler.removeCallbacks(scanRunnable)
                     return view.evaluateJavascript(PlatformOrderPageScript.NETWORK_HOOK_SCRIPT, null) }
                 generation++
@@ -116,22 +127,23 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
                 if (!scanCycleActive) { beginScanCycle() } else { scheduleScan(INITIAL_SCAN_DELAY_MS) } }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) { if (!request.isForMainFrame) return
                 if (detailNavActive) { if (request.url.toString() != view.url) return
-                    skipCurrentDetailNavOrder() } else { reportMainFrameLoadFailure() } }
+                    skipCurrentDetailNavOrder() } else if (request.url.toString() == view.url) {
+                    reportMainFrameLoadFailure(error.errorCode in listOf(ERROR_TIMEOUT, ERROR_CONNECT, ERROR_HOST_LOOKUP, ERROR_IO)) } }
             override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
                 if (!request.isForMainFrame || response.statusCode < 400) return
                 if (detailNavActive) { if (request.url.toString() != view.url) return
-                    skipCurrentDetailNavOrder() } else { reportMainFrameLoadFailure() } }
+                    skipCurrentDetailNavOrder() } else if (request.url.toString() == view.url) {
+                    reportMainFrameLoadFailure(false) } }
         }
         isFocusable = false
         isFocusableInTouchMode = false
         isClickable = false
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
     private fun resumeSession() { onResume()
-        PlatformWebShared.flushCookies()
         PlatformWebShared.setUserAgent(this, PlatformSessionStore.isDesktopUaPreferred(context, platform)) }
     fun isBusy(): Boolean = isSyncing
-    fun triggerSync(mode: SyncMode, prioritize: Boolean = false) { syncEnabled = true
-        resumeSession()
+    fun triggerSync(mode: SyncMode, prioritize: Boolean = false, chongShi: Boolean = false) { syncEnabled = true
+        if (!isSyncing || prioritize) keChongShi = !chongShi
         if (isSyncing) { if (prioritize) { activeMode = mode
                 generation++
                 resetScanFlags()
@@ -142,11 +154,6 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
             return }
         isSyncing = true
         activeMode = mode
-        autoNavAttempts = 0
-        lastAutoNavAtMs = 0L
-        consecutiveAuthFailures = 0
-        progressWaitTicks = 0
-        resetDetailNavState()
         loadPlatformOrderPage() }
     fun enrichSingleOrder(orderNumber: String, needAddress: Boolean, needLogistics: Boolean, needImage: Boolean, onComplete: (Boolean, Boolean) -> Unit) {
         val cleanNo = orderNumber.trim()
@@ -188,6 +195,7 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
         removeAllViews()
         destroy() }
     private fun pausePage() { stopLoading()
+        PlatformWebShared.flushCookies()
         loadUrl("about:blank")
         onPause() }
     private fun transitionToIdle() { isSyncing = false
@@ -197,6 +205,11 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
         pausePage()
         onIdle(platform) }
     private fun loadPlatformOrderPage() { if (!syncEnabled || !isSyncing) return
+        autoNavAttempts = 0
+        lastAutoNavAtMs = 0L
+        consecutiveAuthFailures = 0
+        progressWaitTicks = 0
+        liveImportedOrderIds.clear()
         mainFrameLoadFailed = false
         resetDetailNavState()
         removeScanTimers()
@@ -204,7 +217,7 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
         resetScanFlags()
         cancelEnrichPoll()
         onStatusChanged(platform, "正在同步${platform.label}订单…")
-        onResume()
+        resumeSession()
         loadUrl(PlatformOrderPageScript.ORDER_URLS[platform] ?: PddOrderPageScript.ORDER_URL) }
     private fun handleSyncTimeout() { if (!isSyncing) return
         if (!singleEnrichMode && scanCycleActive && discoveredOrderIds.isNotEmpty()) {
@@ -212,8 +225,8 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
             return completeScanWithEnrich(generation, reachedLimit = false, paginationFailed = true) }
         val wasSingleMode = invalidateScan(removeTimeout = false)
         if (!wasSingleMode) { val importedCount = liveImportedOrderIds.size
-            PlatformSessionStore.recordSync(context, platform, System.currentTimeMillis())
-            onStatusChanged(platform, if (importedCount > 0) "已读取 $importedCount 笔${platform.label}订单，详情未完成，下次自动补查" else "${platform.label}扫描超时，下次进入将重试")
+            if (keChongShi && importedCount == 0) anPaiChongShi(platform, activeMode)
+            onStatusChanged(platform, if (importedCount > 0) "已读取 $importedCount 笔${platform.label}订单，详情未完成，下次自动补查" else "${platform.label}扫描超时，已保留上次同步记录")
             onSyncFinished(platform, false) }
         transitionToIdle() }
     private fun invalidateScan(removeTimeout: Boolean, failMainFrame: Boolean = false): Boolean { val wasSingleMode = singleEnrichMode
@@ -226,9 +239,11 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
         handler.removeCallbacks(scanRunnable)
         if (removeTimeout) handler.removeCallbacks(timeoutRunnable)
         return wasSingleMode }
-    private fun reportMainFrameLoadFailure() { if (!isSyncing) return
+    private fun reportMainFrameLoadFailure(wangLuoCuowu: Boolean) { if (!isSyncing) return
         val wasSingleMode = invalidateScan(removeTimeout = true, failMainFrame = true)
-        if (!wasSingleMode) { onStatusChanged(platform, "${platform.label}订单页连接失败，联网后自动重试")
+        if (!wasSingleMode) {
+            if (keChongShi && wangLuoCuowu) anPaiChongShi(platform, activeMode)
+            onStatusChanged(platform, "${platform.label}订单页加载失败，已保留上次同步记录")
             onSyncFinished(platform, false) }
         transitionToIdle() }
     private fun beginScanCycle() { if (!syncEnabled || !isSyncing) return
@@ -243,7 +258,8 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
         val idleRounds = if (activeMode == SyncMode.FULL) 3 else 2
         accumulator = WebOrderScanAccumulator( maxOrders = effectiveMaxOrders, idleBottomRoundsToFinish = idleRounds, )
         listOf(preferredStructuredOrderIds, liveImportedOrderIds, discoveredOrderIds, detailFailedOrderIds, refreshedLogisticsOrderIds).forEach { it.clear() }
-        listOf(flushedGenericHashes, flushedPddHashes).forEach { it.clear() }
+        yiJieXi.clear()
+        flushedPddHashes.clear()
         unimportableOrderCount = 0
         presentOrderNumbers.clear()
         scanAccountKey = accountKeyProvider()
@@ -259,26 +275,32 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
         progressWaitTicks = 0
         genericScanTicks = 0
         pddPaginationSteps = 0
-        evaluationPending = false
+        quXiaoPingGu()
         scanCycleActive = true
         onStatusChanged(platform, "正在扫描${platform.label}订单…")
         handler.removeCallbacks(scanRunnable)
         handler.postDelayed(scanRunnable, INITIAL_SCAN_DELAY_MS) }
-    private fun scanCurrentPlatform() { if (!syncEnabled || !isSyncing || !scanCycleActive || evaluationPending) return
+    private fun scanCurrentPlatform() { if (!syncEnabled || !isSyncing || !scanCycleActive || daiFanHui != null) return
         if (progress < 100 && progressWaitTicks < MAX_PROGRESS_WAIT_TICKS) { progressWaitTicks++
             return scheduleScan(PAGE_POLL_DELAY_MS) }
         progressWaitTicks = 0
         val scanGeneration = generation
-        evaluationPending = true
-        val evalTimeoutRunnable = Runnable { if (scanGeneration == generation && isSyncing && evaluationPending && syncEnabled && scanCycleActive) { evaluationPending = false
+        val evalTimeoutRunnable = Runnable {
+            daiFanHui = null
+            consecutiveAuthFailures = 0
+            if (scanGeneration == generation && isSyncing && syncEnabled && scanCycleActive) {
                 scheduleScan(PAGE_POLL_DELAY_MS) } }
+        daiFanHui = evalTimeoutRunnable
         handler.postDelayed(evalTimeoutRunnable, EVAL_CALLBACK_TIMEOUT_MS)
-        evaluateJavascript(PlatformOrderPageScript.scanScriptFor(platform, autoScroll = true)) { encoded -> handler.removeCallbacks(evalTimeoutRunnable)
+        evaluateJavascript(PlatformOrderPageScript.scanScriptFor(platform, autoScroll = true)) { encoded ->
+            // 同一轮扫描也可能已超时重试，旧回调不能覆盖新页面的结果。
+            if (daiFanHui !== evalTimeoutRunnable) return@evaluateJavascript
+            quXiaoPingGu()
             if (scanGeneration != generation || !isSyncing) return@evaluateJavascript
-            evaluationPending = false
             if (!syncEnabled || !scanCycleActive) return@evaluateJavascript
             val payload = WebSyncPayloadDecoder.parsePayload(encoded)
-            if (payload == null) { onStatusChanged(platform, "正在读取${platform.label}订单页…")
+            if (payload == null) { consecutiveAuthFailures = 0
+                onStatusChanged(platform, "正在读取${platform.label}订单页…")
                 return@evaluateJavascript scheduleScan(PAGE_POLL_DELAY_MS) }
             if (platform == ShoppingPlatform.PDD) { handlePddScanPayload(payload, scanGeneration) } else { handleGenericScanPayload(payload, scanGeneration) }
     } }
@@ -286,6 +308,9 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
         val login = PlatformWebShared.Login(payload, platform)
         if (login.riskChallenge) { handleRiskChallenge()
             return false }
+        // 页面未渲染、跳转中和加载失败都不能作为登录失效证据。
+        consecutiveAuthFailures = SyncPolicy.dengLuShiBaiCiShu(consecutiveAuthFailures,
+            login.isLoginPage, login.loginRequired, payload.optBoolean("loading"))
         if (!login.isOrderPage && !login.loginRequired && !login.isLoginPage && login.hasAuthSignal) { val now = System.currentTimeMillis()
             if (login.shouldNavigate(autoNavAttempts, lastAutoNavAtMs, now)) { autoNavAttempts++
                 lastAutoNavAtMs = now
@@ -301,7 +326,11 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
                 onSyncFinished(platform, true)
                 transitionToIdle()
                 return false }
-            consecutiveAuthFailures++
+            if (consecutiveAuthFailures == 0) {
+                onStatusChanged(platform, "等待${platform.label}订单页加载…")
+                scheduleScan(PAGE_POLL_DELAY_MS * 2)
+                return false
+            }
             if (SyncPolicy.shouldConfirmAuthFailure(consecutiveAuthFailures)) handleConfirmedAuthFailure()
             else { onStatusChanged(platform, "正在确认${platform.label}登录状态…")
                 scheduleScan(PAGE_POLL_DELAY_MS) }
@@ -370,19 +399,28 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
         genericScanTicks++
         val localZone = ZoneId.systemDefault()
         val structuredBatch = WebSyncPayloadDecoder.readStructuredOrders(payload)
-        structuredBatch.forEach { if (it.detailUrl.isNotBlank()) detailUrlsByOrderId[it.orderId] = it.detailUrl }
         val domBlocks = WebSyncPayloadDecoder.readStringArray(payload, "blocks")
-        presentOrderNumbers += structuredBatch.map { it.orderId }.filter(String::isNotBlank)
-        presentOrderNumbers += domBlocks.mapNotNull(PddOrderBlockMerger::orderId)
-        val changedStructured = structuredBatch.filter { order -> PlatformWebShared.changed(flushedGenericHashes, order.orderId, order.hashCode()) }
-        val changedDom = domBlocks.filter { block -> val id = PddOrderBlockMerger.orderId(block) ?: return@filter false
-            PlatformWebShared.changed(flushedGenericHashes, id, block.hashCode()) }
-        val batchOrders = if (changedStructured.isNotEmpty() || changedDom.isNotEmpty()) {
-            val parsed = WebOrderPageParser.parseCombined(platform = platform, structuredOrders = changedStructured, domBlocks = changedDom, zoneId = localZone)
+        // 同一订单的两路信息共同决定状态。任一路变化时都要带上另一路，避免漏掉取消或退款。
+        val benLun = linkedMapOf<String, DingDanNeiRong>()
+        structuredBatch.forEach { order ->
+            val id = order.orderId.trim()
+            if (id.isEmpty()) return@forEach
+            if (order.detailUrl.isNotBlank()) detailUrlsByOrderId[id] = order.detailUrl
+            benLun.getOrPut(id) { DingDanNeiRong() }.jieGou.add(order)
+        }
+        domBlocks.forEach { block ->
+            val id = PddOrderBlockMerger.orderId(block) ?: return@forEach
+            benLun.getOrPut(id) { DingDanNeiRong() }.wenBen.add(block)
+        }
+        presentOrderNumbers += benLun.keys
+        val bianHua = benLun.filter { (id, neiRong) -> yiJieXi[id] != neiRong }
+        val batchOrders = if (bianHua.isNotEmpty()) {
+            val parsed = WebOrderPageParser.parseCombined(platform = platform, structuredOrders = bianHua.values.flatMap { it.jieGou },
+                domBlocks = bianHua.values.flatMap { it.wenBen }, zoneId = localZone)
+            yiJieXi.putAll(bianHua)
             PlatformWebShared.ordersFromCsv(parsed.csv, localZone) } else { emptyList() }
         val eval = evaluateBatchAndFilter(batchOrders)
-        val changedIds = changedStructured.map { it.orderId }.toSet() + changedDom.mapNotNull(PddOrderBlockMerger::orderId)
-        if (batchOrders.map { it.displayOrderNumber() }.toSet().containsAll(changedIds).not()) scanParseFailed = true
+        if (!batchOrders.map { it.displayOrderNumber() }.toSet().containsAll(bianHua.keys)) scanParseFailed = true
         batchOrders.forEach { order -> if (!order.status.isTerminal && (cutoffInstant == null || !order.createdAt.isBefore(cutoffInstant))
             ) { discoveredOrderIds.add(order.displayOrderNumber()) } }
         val scanProgress = accumulator.addBatch( blocks = domBlocks, atBottom = payload.optBoolean("atBottom"),
@@ -576,9 +614,9 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
                         return@evaluateJavascript loadUrl(logisticsUri.toString()) } }
                 val hasLogistics = patch != null && (patch.events.isNotEmpty() || detail["pickupCode"].isNotEmpty() || detail["pickupStation"].isNotEmpty() || detail["etaHint"].isNotEmpty())
                 if (task.isSingleLookup && hasLogistics) singleEnrichLogisticsProvided[orderId] = true
-                val satisfied = patch != null && (!task.needAddress || detail["shippingAddress"].isNotEmpty()) &&
+                val satisfied = patch != null && (!task.needAddress || WebOrderPageParser.isValidShippingAddress(patch.shippingAddress.orEmpty())) &&
                 (!task.needLogistics || (detail["trackingNo"].isNotEmpty() && patch.events.isNotEmpty() && detail.complete)) &&
-                (!task.needImage || detail["imageUrl"].isNotEmpty())
+                (!task.needImage || WebOrderPageParser.normalizeImageUrl(patch.imageUrl.orEmpty()).isNotEmpty())
                 if (!satisfied && attempt + 1 < maxPolls) return@evaluateJavascript scheduleDetailNavPoll(attempt + 1, expectedGen)
                 // 防止已解析结果仍在落盘时，页面超时推进到下一单并接收过期回调。
                 cancelDetailNavAllTimers()
@@ -662,7 +700,7 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
         removeScanTimers()
         flushAllSingleEnrichCallbacks(defaultSuccess = false)
         resetDetailNavState()
-        PlatformSessionStore.setNeedsRelogin(context, platform, true)
+        PlatformSessionStore.setNeedsRelogin(context, platform, true, message)
         onStatusChanged(platform, message)
         onAuthExpired(platform)
         if (!wasSingleMode) onSyncFinished(platform, false)
@@ -692,7 +730,8 @@ class PlatformAutoSyncWebView(context: Context, val platform: ShoppingPlatform, 
     private fun scheduleScan(delayMs: Long) { if (syncEnabled && isSyncing && scanCycleActive) { handler.removeCallbacks(scanRunnable)
             handler.postDelayed(scanRunnable, delayMs) } }
     private fun resetScanFlags() { scanCycleActive = false
-        evaluationPending = false }
+        yiJieXi.clear()
+        quXiaoPingGu() }
     private fun removeScanTimers() = listOf(scanRunnable, timeoutRunnable).forEach(handler::removeCallbacks)
     private fun cancelEnrichPoll() { enrichBatchToken++
         enrichPollRunnable?.let { handler.removeCallbacks(it) }

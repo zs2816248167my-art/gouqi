@@ -50,6 +50,7 @@ class PlatformWebActivity : ComponentActivity() {
     private val scanRunnable = Runnable { scanCurrentPlatform() }
     private val loginSessionToken = java.util.UUID.randomUUID().toString()
     private var scanActive = false
+    private var zhengZaiDaoRu = false
     private var scanEvaluationPending = false
     private var scanGeneration = 0
     private var autoNavAttempts = 0
@@ -253,45 +254,78 @@ class PlatformWebActivity : ComponentActivity() {
                   document.addEventListener('touchcancel', () => { dragging = false; }, true);
                 })();
                 """.trimIndent(), null, ) } }
-    private fun showImportCookieDialog() { val input = EditText(this).apply { hint = "粘贴从外部网页浏览器复制的 Cookie（如 key1=val1; key2=val2）"
+    private fun showImportCookieDialog() {
+        if (zhengZaiDaoRu) return
+        val input = EditText(this).apply { hint = "粘贴从外部网页浏览器复制的 Cookie（如 key1=val1; key2=val2）"
             minLines = 3
             maxLines = 6
             textSize = 13f }
         AlertDialog.Builder(this) .setTitle("导入${platform.label}浏览器 Cookie") .setMessage("使用电脑或手机浏览器网页版登录${platform.label}后复制 Cookie 粘贴至此，可避免重复登录挤掉手机端。") .setView(input)
-            .setPositiveButton("注入并刷新") { _, _ -> val raw = input.text?.toString().orEmpty()
-            val count = PlatformWebConfig.importRawCookieString(platform, raw)
-            if (count > 0) { Toast.makeText(this, "已注入 $count 项 Cookie，正在检测订单页…", Toast.LENGTH_SHORT).show()
-                webView.loadUrl(startUrl) } else { Toast.makeText(this, "未识别到有效的 Cookie 键值对", Toast.LENGTH_SHORT).show() } }
-                    .setNegativeButton("取消", null)
-                        .show() }
-    private fun readVisibleOrdersOnce() { val host = Uri.parse(webView.url.orEmpty()).host.orEmpty().lowercase()
+            .setPositiveButton("注入并刷新") { _, _ -> daoRuCookie(input.text.toString()) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun daoRuCookie(wenBen: String) {
+        if (zhengZaiDaoRu || isFinishing || isDestroyed) return
+        zhengZaiDaoRu = true
+        scanGeneration++
+        scanEvaluationPending = false
+        scanHandler.removeCallbacks(scanRunnable)
+        pageStatus.text = "正在导入 Cookie…"
+        cookieFlushExecutor.execute {
+            val jieGuo = runCatching { PlatformWebConfig.importRawCookieString(platform, wenBen) }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                zhengZaiDaoRu = false
+                val tiShi = when {
+                    jieGuo == null -> "导入失败，请重试"
+                    jieGuo.zongShu == 0 -> "未识别到有效的 Cookie 键值对"
+                    jieGuo.keDu == 0 -> "未能写入 Cookie，请检查内容后重试"
+                    !jieGuo.wanZheng -> "已读回 ${jieGuo.keDu}/${jieGuo.zongShu} 项 Cookie，部分写入或保存未确认"
+                    else -> "已导入 ${jieGuo.keDu} 项 Cookie，正在检测订单页…"
+                }
+                pageStatus.text = tiShi
+                Toast.makeText(this, tiShi, Toast.LENGTH_SHORT).show()
+                if (jieGuo != null && jieGuo.keDu > 0) {
+                    scanActive = false
+                    webView.loadUrl(startUrl)
+                } else scheduleScan()
+            }
+        }
+    }
+    private fun readVisibleOrdersOnce() {
+        if (zhengZaiDaoRu) return
+        val duQuPiCi = scanGeneration
+        val host = Uri.parse(webView.url.orEmpty()).host.orEmpty().lowercase()
         val allowedDomains = PlatformOrderPageScript.ORDER_DOMAINS[platform].orEmpty()
         if (allowedDomains.none { host == it || host.endsWith(".$it") }) { return Toast.makeText(this, "当前页面不属于${platform.label}，无法读取", Toast.LENGTH_LONG).show() }
         val detailUri = Uri.parse(webView.url.orEmpty())
         val jdDetailOrderNumber = if (platform == ShoppingPlatform.JD && detailUri.host.orEmpty().endsWith("jd.com") && detailUri.path.orEmpty().contains("item.action") ) {
             detailUri.getQueryParameter("orderid") ?: detailUri.getQueryParameter("orderId") } else { null }
         webView.evaluateJavascript(PlatformOrderPageScript.scanScriptFor(platform, autoScroll = false)) { encoded ->
+            if (duQuPiCi != scanGeneration || isFinishing || isDestroyed) return@evaluateJavascript
             val payload = WebSyncPayloadDecoder.parsePayload(encoded)
             if (payload == null && jdDetailOrderNumber == null) return@evaluateJavascript Toast.makeText(this, "暂未提取到页面内容，请等待页面加载完成", Toast.LENGTH_SHORT).show()
             val parsed = payload?.let { WebSyncPayloadDecoder.parseImmediateOrders(platform, it, ZoneId.systemDefault()) }
             if (jdDetailOrderNumber != null) {
                 readJdDetailForResult( orderNumber = jdDetailOrderNumber, csv = parsed?.csv?.takeIf { parsed.parsedCount > 0 },
-                    immediateCount = parsed?.parsedCount ?: 0, attempt = 0, )
+                    immediateCount = parsed?.parsedCount ?: 0, attempt = 0, duQuPiCi = duQuPiCi)
                 return@evaluateJavascript }
             val orderResult = parsed ?: run { return@evaluateJavascript Toast.makeText(this, "暂未提取到页面内容，请等待页面加载完成", Toast.LENGTH_SHORT).show() }
             if (orderResult.parsedCount == 0) {
                 AlertDialog.Builder(this) .setTitle("没有识别到可导入订单") .setMessage("请确认当前已登录并打开${platform.label}订单列表页；若已登录，后台也会继续自动同步。") .setPositiveButton("返回网页", null) .show()
                 return@evaluateJavascript }
             finishConnected(orderResult.csv, orderResult.parsedCount) } }
-    private fun readJdDetailForResult(orderNumber: String, csv: String?, immediateCount: Int, attempt: Int) {
-        if (isFinishing || isDestroyed || !::webView.isInitialized) return
+    private fun readJdDetailForResult(orderNumber: String, csv: String?, immediateCount: Int, attempt: Int, duQuPiCi: Int) {
+        if (duQuPiCi != scanGeneration || isFinishing || isDestroyed || !::webView.isInitialized) return
         pageStatus.text = "正在读取京东订单详情与完整物流轨迹…"
         webView.evaluateJavascript(PlatformOrderPageScript.EXTRACT_ACTIVE_DETAIL_PAGE_SCRIPT) { encoded ->
-            if (isFinishing || isDestroyed) return@evaluateJavascript
+            if (duQuPiCi != scanGeneration || isFinishing || isDestroyed) return@evaluateJavascript
             val json = WebSyncPayloadDecoder.parsePayload(encoded)
             val timelineComplete = json?.optBoolean("timelineComplete", false) ?: false
             if (!timelineComplete && attempt + 1 < JD_DETAIL_READ_MAX_POLLS) {
-                scanHandler.postDelayed({ readJdDetailForResult(orderNumber, csv, immediateCount, attempt + 1) }, JD_DETAIL_READ_INTERVAL_MS)
+                scanHandler.postDelayed({ readJdDetailForResult(orderNumber, csv, immediateCount, attempt + 1, duQuPiCi) }, JD_DETAIL_READ_INTERVAL_MS)
                 return@evaluateJavascript }
             val patch = json?.let { WebSyncPayloadDecoder.parseDetailPatch(it, fallbackOrderNumber = orderNumber) } ?.takeIf { it.orderNumber == orderNumber }
             val hasUsefulPatch = PlatformWebShared.useful(patch)
@@ -307,7 +341,7 @@ class PlatformWebActivity : ComponentActivity() {
         scanActive = true
         pageStatus.text = if (browseMode) { "请完成${platform.label}登录；登录状态确认后网页仍会保持打开…" } else { "请完成${platform.label}登录，登录成功后将自动开启后台实时同步…" }
         scanHandler.postDelayed(scanRunnable, SCAN_INITIAL_DELAY_MS) }
-    private fun scanCurrentPlatform() { if (!scanActive || isFinishing || isDestroyed || !::webView.isInitialized) return
+    private fun scanCurrentPlatform() { if (zhengZaiDaoRu || !scanActive || isFinishing || isDestroyed || !::webView.isInitialized) return
         if (scanEvaluationPending) return
         if (!PlatformWebShared.isPlatformPage(webView.url.orEmpty(), platform)) { pageStatus.text = "正在等待跳转至${platform.label}页面…"
             return scheduleScan() }
@@ -486,14 +520,13 @@ class PlatformWebActivity : ComponentActivity() {
     override fun onPause() { inspectExtractRunnable?.let { scanHandler.removeCallbacks(it) }
         phoneExtractRunnable?.let { scanHandler.removeCallbacks(it) }
         super.onPause()
-        flushCookies() }
-    private fun flushCookies() { runCatching { cookieFlushExecutor.execute { PlatformWebShared.flushCookies() } } }
+        PlatformWebShared.flushCookies() }
     private val isDebugBuild: Boolean get() = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
     override fun onDestroy() { scanActive = false
         scanGeneration++
         scanHandler.removeCallbacksAndMessages(null)
         if (!inspectOnly) BackgroundOrderSyncManager.getInstance(applicationContext) .releaseInteractiveLogin(loginSessionToken, resumeDueSyncs = true)
-        flushCookies()
+        PlatformWebShared.flushCookies()
         if (::webView.isInitialized) { webView.stopLoading()
             webView.loadUrl("about:blank")
             webView.removeAllViews()

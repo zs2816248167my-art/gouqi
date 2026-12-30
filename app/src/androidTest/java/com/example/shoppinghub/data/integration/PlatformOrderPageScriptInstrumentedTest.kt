@@ -23,6 +23,56 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(AndroidJUnit4::class)
 class PlatformOrderPageScriptInstrumentedTest {
     @Test
+    fun jingDongLieBiaoLeiJiaDuoHangShuLiang() {
+        val yeMian = """
+            <html><body><table><tbody id="tb-JD123456">
+              <tr><td class="p-name">耳机</td><td class="goods-number">2</td>
+              <td class="amount">¥59.00</td><td class="order-status">待发货</td></tr>
+              <tr><td class="p-name">充电线</td><td class="goods-number">×3</td></tr>
+            </tbody></table></body></html>
+        """.trimIndent()
+        val jieGuo = evaluate(html = yeMian, baseUrl = orderPageUrl(ShoppingPlatform.JD),
+            script = PlatformOrderPageScript.scanScriptFor(ShoppingPlatform.JD, autoScroll = false))
+        assertEquals(5, jieGuo.getJSONArray("structuredOrders").getJSONObject(0).getInt("quantity"))
+    }
+
+    @Test
+    fun pinDuoDuoBuQuanQuHuaBingGuoLvZhanWeiTu() {
+        val yeMian = """
+            <html><body>全部订单<script>
+            window.rawData = {ordersStore:{orders:[{
+              orderSn:'261212-123456789', orderAmountCent:5990, orderTime:1797062400, orderStatusPrompt:'待发货',
+              orderGoods:[{goodsName:'耳机',goodsNumber:2,hdThumbUrl:'//img.pddpic.com/placeholder.jpg',thumbUrl:'//img.pddpic.com/ear.jpg'}],
+              addressInfo:{cityName:'杭州市',districtName:'西湖区',address:'文三路100号'}
+            }]}};
+            </script></body></html>
+        """.trimIndent()
+        val jieGuo = evaluate(html = yeMian, baseUrl = orderPageUrl(ShoppingPlatform.PDD),
+            script = PddOrderPageScript.scanScript(autoScroll = false))
+        val dingDan = jieGuo.getJSONArray("orders").getJSONObject(0)
+        assertEquals("杭州市西湖区文三路100号", dingDan.getString("shippingAddress"))
+        assertEquals("https://img.pddpic.com/ear.jpg", dingDan.getString("imageUrl"))
+    }
+
+    @Test
+    fun jingDongFenHangDiZhiBuHunRuTuiHuoXinXi() {
+        val bianHao = "JD2026120500012345"
+        val yeMian = """
+            <html><body><main class="order-detail" data-order-id="$bianHao">
+              <div>订单号：$bianHao</div>
+              <div>退货地址：广东省深圳市南山区示例路5号</div>
+              <div>收货信息</div><div>张* 138****0000</div>
+              <div>浙江省 杭州市 西湖区</div><div>文三路100号 2栋302室</div>
+              <div>商品总价 ¥99.00</div>
+            </main></body></html>
+        """.trimIndent()
+        val jieGuo = evaluate(html = yeMian,
+            baseUrl = "https://details.jd.com/normal/item.action?orderid=$bianHao",
+            script = PlatformOrderPageScript.EXTRACT_ACTIVE_DETAIL_PAGE_SCRIPT)
+        assertEquals("浙江省 杭州市 西湖区 文三路100号 2栋302室（张* 138****0000）", jieGuo.optString("shippingAddress"))
+    }
+
+    @Test
     fun jdDetailExposesViewLogisticsTargetWithoutTreatingTraceAsAddress() {
         val orderNumber = "JD2026120500012345"
         val html = """
@@ -240,6 +290,8 @@ class PlatformOrderPageScriptInstrumentedTest {
     @Test
     fun taobaoListAndDetailReadResponsiveLazyAndBackgroundProductImages() {
         val imageNodes = listOf(
+            "<img data-lazy-src=\"$imageUrl\" src=\"https://img.alicdn.com/placeholder.png\" width=\"80\" height=\"80\">",
+            "<img src=\"https://img.alicdn.com/small.jpg\" data-srcset=\"https://img.alicdn.com/small.jpg 80w, $imageUrl 640w\" width=\"80\" height=\"80\">",
             "<img srcset=\"$imageUrl 1x, $imageUrl 2x\" width=\"80\" height=\"80\">",
             "<img data-srcset=\"$imageUrl 1x, $imageUrl 2x\" width=\"80\" height=\"80\">",
             "<img data-ks-lazyload=\"$imageUrl\" width=\"80\" height=\"80\">",
@@ -756,6 +808,12 @@ class PlatformOrderPageScriptInstrumentedTest {
 
     @Test
     fun jdNetworkHookFallsBackFromEmptyConsigneeInfoToAddressInfo() {
+        yanZhengJingDongDiZhi("文一西路969号")
+        yanZhengJingDongDiZhi("杭州市余杭区文一西路969号")
+        yanZhengJingDongDiZhi("浙江省杭州市余杭区文一西路969号")
+    }
+
+    private fun yanZhengJingDongDiZhi(xiangXi: String) {
         val orderId = "JD20261130001"
         val response = JSONObject().put(
             "dealList",
@@ -770,7 +828,7 @@ class PlatformOrderPageScriptInstrumentedTest {
                             .put("province", "浙江省")
                             .put("city", "杭州市")
                             .put("county", "余杭区")
-                            .put("address", "文一西路969号"),
+                            .put("address", xiangXi),
                     )
                     .put("shouldPay", "39.90")
                     .put("stateName", "已完成")

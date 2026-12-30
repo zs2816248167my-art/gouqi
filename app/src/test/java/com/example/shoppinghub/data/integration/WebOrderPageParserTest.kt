@@ -14,6 +14,34 @@ class WebOrderPageParserTest {
     private val zone = ZoneId.of("Asia/Shanghai")
 
     @Test
+    fun tongYiShouJianRenBuQuanMenPai() {
+        val yuan = "浙江省杭州市西湖区****（张* 138****0000）"
+        val wanZheng = "浙江省杭州市西湖区文三路100号（张* 138****0000）"
+        assertEquals(wanZheng, WebOrderPageParser.heBingDiZhi(yuan, wanZheng))
+        assertEquals(wanZheng, WebOrderPageParser.heBingDiZhi(wanZheng, yuan))
+        assertEquals(yuan, WebOrderPageParser.heBingDiZhi(yuan, wanZheng.replace("张*", "李*")))
+    }
+
+    @Test
+    fun shuLiangZhongFuBiaoZhuZhiJiYiCi() {
+        val kuai = "订单号：JD123456\n2026-12-12 12:00\n商品：无线耳机\n×2\n数量：2\n实付金额 ¥129.00\n待发货"
+        val jieGuo = WebOrderPageParser.parse(ShoppingPlatform.JD, listOf(kuai), zone)
+        assertEquals(2, OrderCsvImporter.parse(jieGuo.csv, zone).orders.single().items.single().quantity)
+    }
+
+    @Test
+    fun shouJianRenYuGuiGeShuLiangBuHunXiao() {
+        val wenBen = "订单号：JD123456\n2026-12-12 12:00\n商品：抽纸\n规格：3层 * 24包\n收件人：李* 139＊＊＊＊0000\n收件地址：上海市浦东新区张江路88号\n实付款 ¥26.00\n已完成"
+        val jieGuo = WebOrderPageParser.parse(ShoppingPlatform.JD, listOf(wenBen), zone)
+        val dingDan = OrderCsvImporter.parse(jieGuo.csv, zone).orders.single()
+        assertEquals(1, dingDan.items.single().quantity)
+        assertEquals("上海市浦东新区张江路88号（李* 139＊＊＊＊0000）", dingDan.shippingAddress)
+        assertEquals("上海市浦东新区张江路88号（李* 139＊＊＊＊0000）",
+            WebOrderPageParser.heBingDiZhi("上海市浦东新区****（李* 139＊＊＊＊0000）", "上海市浦东新区张江路88号"))
+        assertEquals(dingDan.shippingAddress, WebOrderPageParser.heBingDiZhi(dingDan.shippingAddress, "浙江省杭州市文三路100号"))
+    }
+
+    @Test
     fun distinguishesStationPickupFromInTransitAndPreservesRefundPriority() {
         assertEquals("待签收", WebOrderPageParser.normalizeStatusText("待取件"))
         assertEquals("待签收", WebOrderPageParser.normalizeStatusText("快件已到达阳光花园菜鸟驿站"))
@@ -566,5 +594,42 @@ x2
 
         assertEquals(1, imported.size)
         assertEquals("智能物流收纳箱", imported.single().title)
+    }
+
+    @Test
+    fun fenHangShouHuoDiZhiYuTuiHuoDiZhiFenLi() {
+        val wenBen = """
+            退货地址：广东省深圳市南山区示例路5号
+            收货信息
+            张* 138****0000
+            浙江省 杭州市 西湖区
+            文三路100号 2栋302室
+            复制
+            商品总价 ¥159.00
+        """.trimIndent()
+        assertEquals("浙江省 杭州市 西湖区 文三路100号 2栋302室（张* 138****0000）",
+            WebOrderPageParser.extractDomShippingAddress(wenBen, "JD123456", ""))
+        for (hang in listOf("退货地址\n广东省深圳市南山区示例路5号", "商品：城市街道积木模型", "杭州市西湖区转运中心已到达", "退货地址：广东省深圳市南山区示例路5号")) {
+            assertEquals("", WebOrderPageParser.extractDomShippingAddress(hang, "JD123456", ""))
+        }
+    }
+
+    @Test
+    fun shiFuYouXianBingBuQuanGuiGe() {
+        val kuai = "订单号：JD123456\n2026-12-12 12:00\n商品：无线耳机\n规格：珍珠白\n数量：3\n商品总价 ¥159.00\n实付金额 ¥129.00\n待发货"
+        val jieGuo = WebOrderPageParser.parseCombined(ShoppingPlatform.JD, emptyList(), listOf(kuai), zone)
+        assertEquals(12900L, OrderCsvImporter.parse(jieGuo.csv, zone).orders.single().totalAmountFen)
+        val yuan = StructuredWebOrder(orderId = "JD123456", title = "无线耳机", amount = "159.00", status = "待发货", createdAt = "2026-12-12 12:00")
+        val heBing = WebOrderPageParser.parseCombined(ShoppingPlatform.JD, listOf(yuan), listOf(kuai), zone)
+        val dingDan = OrderCsvImporter.parse(heBing.csv, zone).orders.single()
+        assertEquals(12900L, dingDan.totalAmountFen)
+        assertEquals("珍珠白", dingDan.items.single().variant)
+        assertEquals(3, dingDan.items.single().quantity)
+    }
+
+    @Test
+    fun guoLvFeiShangPinTu() {
+        val kuai = "图片：https://cdn.example/shop-logo.png\n图片：https://cdn.example/avatar/01.jpg\n图片：//cdn.example/item.jpg?a=1&amp;b=2"
+        assertEquals("https://cdn.example/item.jpg?a=1&b=2", WebOrderPageParser.extractDomImageUrl(kuai))
     }
 }

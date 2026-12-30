@@ -18,8 +18,10 @@ data class WebOrderParseResult(val csv: String, val parsedCount: Int, val skippe
 object WebOrderPageParser {
     private val orderIdPattern = Regex("(?:订单号|订单编号|交易单号|订单ID)\\s*[:：]?\\s*([A-Za-z0-9-]{6,})")
     private val amountNumber = "((?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d{1,2})?)"
+    private val shiFuJinE = Regex("(?:实付款|实付金额|实际支付|实付|付款金额)\\s*[:：]?\\s*[¥￥]?\\s*$amountNumber(?![\\d.,])")
     private val amountPatterns = listOf(
-        Regex("(?:实付款|实付金额|付款金额|订单金额|订单总额|商品总价|合计|应付|实付)\\s*[:：]?\\s*[¥￥]?\\s*$amountNumber\\s*元?"),
+        shiFuJinE,
+        Regex("(?:订单金额|订单总额|商品总价|合计|应付)\\s*[:：]?\\s*[¥￥]?\\s*$amountNumber\\s*元?"),
         Regex("[¥￥]\\s*((?:\\d{1,3}(?:,\\d{3})+|\\d+)\\.\\d{1,2})"),
     )
     private val fullDatePattern = Regex("(20\\d{2})[-/.年](\\d{1,2})[-/.月](\\d{1,2})日?(?:\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?)?")
@@ -32,7 +34,7 @@ object WebOrderPageParser {
     private val explicitVariantPattern = Regex("^(?:规格|商品规格|颜色分类|型号)\\s*[:：]\\s*(.+)$")
     private val explicitCarrierPattern = Regex("^(?:承运|承运商|快递公司|物流公司)\\s*[:：]?\\s*(.*)$")
     private val explicitImagePattern = Regex("^(?:图片|商品图片)\\s*[:：]\\s*(https?://\\S+|//\\S+)$", RegexOption.IGNORE_CASE)
-    private val explicitAddressPattern = Regex("^(?:收货地址|配送地址|地址)\\s*[:：]\\s*(.+)$")
+    private val explicitAddressPattern = Regex("^(?:收货地址|收货人信息|收货信息|配送地址|收件地址|寄送地址|寄送至|送至|地址)\\s*[:：]?\\s*(.*)$")
     private val productAddressLabelPattern = Regex("^(?:收货地址|收货人信息|收货人|配送地址|寄送地址|收件地址|地址)\\s*[:：]?")
     private val productAddressPattern = Regex("(?:[\\u4e00-\\u9fff]{2,}(?:省|市|自治区|自治州)[\\u4e00-\\u9fff]{1,}(?:市|区|县|旗)|(?:北京|上海|天津|重庆)[\\u4e00-\\u9fff]{2,}(?:区|县)|[\\u4e00-\\u9fff]{2,}(?:路|街|道|巷|弄)\\s*[\\d*＊-]+\\s*号)")
     private val logisticsTitlePattern = Regex("(?:您的订单|订单已|包裹已|快件已|物流(?:详情|信息|轨迹|跟踪)|快递(?:详情|信息|轨迹)|查看物流|已(?:成功)?送达|已签收|正在派送|正在配送|派送中|配送中|正在运输|到达(?:转运中心|分拣中心|驿站)|揽收成功)")
@@ -42,7 +44,7 @@ object WebOrderPageParser {
     private val pureQuantityLinePattern = Regex("^(?:[x×X*]\\s*\\d+|共\\s*\\d+\\s*件(?:商品)?|数量\\s*[:：]?\\s*\\d+)$")
     private val purePriceLinePattern = Regex("^[¥￥]?\\s*(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d{1,2})?\\s*元?$")
     private val cjkPattern = Regex("[\\u4e00-\\u9fff]")
-    private val maskedPhonePattern = Regex("1\\d{2}\\*{2,4}\\d{3,4}|1[3-9]\\d{9}")
+    private val maskedPhonePattern = Regex("1\\d{2}[*＊]{2,4}\\d{3,4}|1[3-9]\\d{9}")
     private val municipalityPattern = Regex("^(?:北京|上海|天津|重庆)")
     private val jdRelativeJfsPath = Regex("^(?:/)?(?:(?:[Nn]\\d+|pop|mobilecms)/)?(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE)
     private val jdHasBucketPrefix = Regex("^(?:[Nn]\\d+|pop|mobilecms)/", RegexOption.IGNORE_CASE)
@@ -55,6 +57,11 @@ object WebOrderPageParser {
         Regex("!cc_\\d+x\\d+(?:[^/?#]*)?(?=$|[?#])", RegexOption.IGNORE_CASE) to "",
         Regex("!q\\d+(?:\\.dpg)?(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE) to "",
     )
+    private val feiShangPinTu = Regex("""(?:^|[/_.-])(?:shop[-_]?logo|logo|avatar|icon|badge|banner|qrcode|sprite|default|transparent|1x1)(?:[/_.?-]|$)""", RegexOption.IGNORE_CASE)
+    private val wuLiuJieDian = Regex("转运中心|分拨中心|分拣中心|配送站|已到达|已离开|已发往|派件中|揽件|取件码|签收人|驿站代收|已入库|发货地址|发件地址|退回地址|退换货地址|店铺地址")
+    private val diZhiXuHang = Regex("""(?:街道|社区|小区|大厦|公寓|村|镇|乡|[路街巷弄号栋幢座楼层室]|单元)[\d一二三四五六七八九十*＊-]*""")
+    private val feiDiZhiZiDuan = Regex("""^(?:商品|规格|型号|订单|店铺|物流|快递|图片|数量|下单|支付|实付|合计|运费|优惠|查看|联系商家|退货|售后|寄件|商家|发货|发件|卖家)|https?://|[¥￥]""")
+    private val lianXiRen = Regex("""^(?:收货人|收件人|联系电话|手机号码|手机(?=\s*[:：\d])|电话(?=\s*[:：\d]))\s*[:：]?\s*""")
     private val addressTokens = listOf("省", "市", "区", "县", "镇", "乡", "村", "路", "街", "道", "巷", "弄", "号", "栋", "楼", "单元", "室", "园", "苑", "小区", "广场", "大厦", "座", "层")
     private val invalidAddressKeywords = listOf("退货地址", "寄件地址", "商家地址", "售后地址", "卖家地址", "发票抬头", "营业执照", "运费险", "隐私保护")
 
@@ -154,7 +161,14 @@ object WebOrderPageParser {
                 val merged = structuredRow.toMutableList()
                 if (status != null && (orderId !in terminalOrderIds || isExcludedOrderStatus(status))) merged[7] = status
                 if (merged[5].isBlank() && imageUrl.isNotBlank()) merged[5] = imageUrl
-                if (merged[11].isBlank() && shippingAddress.isNotBlank()) merged[11] = shippingAddress
+                merged[11] = heBingDiZhi(merged[11], shippingAddress).orEmpty()
+                if (merged[3].isBlank()) merged[3] = tiQuGuiGe(block)
+                if (merged[4] == "1") merged[4] = extractDomQuantity(block).toString()
+                if (merged[10].isBlank() && trackingNo.isNotBlank()) {
+                    merged[10] = trackingNo
+                    if (merged[9].isBlank()) merged[9] = ExpressCarrierDetector.detect(block, trackingNo)?.displayName.orEmpty()
+                }
+                shiFuJinE.find(block)?.let { merged[6] = it.groupValues[1].replace(",", "") }
                 if (merged != structuredRow) rows[orderId] = merged
                 return@forEach
             }
@@ -164,7 +178,7 @@ object WebOrderPageParser {
             val title = extractDomTitle(block, orderId, trackingNo)
             if (amount == null || createdAt == null || status == null || title == null) { skipped++; return@forEach }
             val carrier = carrierPattern.find(block)?.groupValues?.getOrNull(1).orEmpty().ifBlank { ExpressCarrierDetector.detect(block, trackingNo)?.displayName.orEmpty() }
-            val variant = block.lineSequence().map(String::trim).firstNotNullOfOrNull { explicitVariantPattern.find(it)?.groupValues?.getOrNull(1)?.trim() }.orEmpty().take(60)
+            val variant = tiQuGuiGe(block)
             rows[orderId] = listOf(platform.name, orderId, title, variant, extractDomQuantity(block).toString(), imageUrl, amount, status, createdAt, carrier, trackingNo, shippingAddress, "", "", "")
         }
 
@@ -176,7 +190,8 @@ object WebOrderPageParser {
     }
 
     internal fun normalizeImageUrl(raw: String): String {
-        val t = raw.trim()
+        val t = raw.trim().replace("&amp;", "&")
+        if (feiShangPinTu.containsMatchIn(t.substringBefore('?').substringBefore('#')) || t.any(Char::isWhitespace)) return ""
         if (t.isEmpty() || t.startsWith("data:", true) || placeholderImagePattern.containsMatchIn(t)) return ""
         val withHost = when {
             t.startsWith("//") -> "https:$t"
@@ -188,12 +203,13 @@ object WebOrderPageParser {
             }
             else -> return ""
         }
-        return imageCleaners.fold(withHost) { acc, (re, rep) -> acc.replace(re, rep) }.take(512)
+        if (withHost.length > 2048 || runCatching { java.net.URI(withHost).host }.getOrNull().isNullOrBlank()) return ""
+        return imageCleaners.fold(withHost) { acc, (re, rep) -> acc.replace(re, rep) }
     }
 
     internal fun isValidShippingAddress(raw: String): Boolean {
         val text = raw.replace(Regex("\\s+"), " ").trim()
-        if (text.length < 6 || invalidAddressKeywords.any(text::contains) || logisticsAddressPattern.containsMatchIn(text)) return false
+        if (text.length < 6 || feiDiZhiZiDuan.containsMatchIn(text) || wuLiuJieDian.containsMatchIn(text) || invalidAddressKeywords.any(text::contains) || logisticsAddressPattern.containsMatchIn(text)) return false
         val hits = addressTokens.count(text::contains)
         if (hits >= 2) return true
         val hasAdmin = listOf("省", "市", "区", "县").any(text::contains) || municipalityPattern.containsMatchIn(text)
@@ -208,10 +224,13 @@ object WebOrderPageParser {
 
     internal fun mergeMissingDomFields(primary: String, fallback: String, orderId: String): String {
         val additions = buildList {
+            if (tiQuGuiGe(primary).isBlank()) tiQuGuiGe(fallback).takeIf(String::isNotBlank)?.let { add("规格: $it") }
+            if (primary.lineSequence().none { pureQuantityLinePattern.matches(it.trim()) } && extractDomQuantity(primary) == 1) extractDomQuantity(fallback).takeIf { it > 1 }?.let { add("数量: $it") }
             if (extractDomImageUrl(primary).isBlank()) extractDomImageUrl(fallback).takeIf(String::isNotBlank)?.let { add("图片: $it") }
             val pTrack = trackingPattern.find(primary)?.groupValues?.getOrNull(1).orEmpty()
+            val fTrack = trackingPattern.find(fallback)?.groupValues?.getOrNull(1).orEmpty()
+            if (pTrack.isEmpty() && fTrack.isNotBlank()) add("运单号: $fTrack")
             if (extractDomShippingAddress(primary, orderId, pTrack).takeIf(::isValidShippingAddress).isNullOrBlank()) {
-                val fTrack = trackingPattern.find(fallback)?.groupValues?.getOrNull(1).orEmpty()
                 extractDomShippingAddress(fallback, orderId, fTrack).takeIf(::isValidShippingAddress)?.let { add("收货地址: $it") }
             }
         }
@@ -227,15 +246,67 @@ object WebOrderPageParser {
     private fun isExcludedOrderStatus(status: String?): Boolean = status == OrderStatus.REFUNDED.label || status == OrderStatus.CANCELED.label
 
     internal fun extractDomShippingAddress(block: String, orderId: String, trackingNo: String): String {
-        block.lineSequence().map(String::trim).firstNotNullOfOrNull { explicitAddressPattern.find(it)?.groupValues?.getOrNull(1)?.trim() }
-            ?.takeIf(String::isNotBlank)?.let { return it.take(120) }
-        return block.lineSequence().map(String::trim).firstOrNull { line ->
-            line.length in 8..100 && orderId !in line && (trackingNo.isEmpty() || trackingNo !in line) &&
-                !orderIdPattern.containsMatchIn(line) && !trackingPattern.containsMatchIn(line) &&
-                !logisticsAddressPattern.containsMatchIn(line) && amountPatterns.none { it.containsMatchIn(line) } &&
-                !fullDatePattern.containsMatchIn(line) && addressTokens.count(line::contains) >= 2
-        }.orEmpty().take(120)
+        val hang = block.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
+        fun keYong(wenBen: String) = wenBen.length in 2..120 &&
+            (orderId.isBlank() || orderId !in wenBen) && (trackingNo.isBlank() || trackingNo !in wenBen) &&
+            !feiDiZhiZiDuan.containsMatchIn(wenBen) && !wuLiuJieDian.containsMatchIn(wenBen) &&
+            !logisticsAddressPattern.containsMatchIn(wenBen) && !fullDatePattern.containsMatchIn(wenBen) &&
+            !orderIdPattern.containsMatchIn(wenBen) && !trackingPattern.containsMatchIn(wenBen) &&
+            amountPatterns.none { it.containsMatchIn(wenBen) } && invalidAddressKeywords.none(wenBen::contains)
+        for ((i, biaoQian) in hang.withIndex()) {
+            val shouHang = explicitAddressPattern.matchEntire(biaoQian)?.groupValues?.get(1) ?: continue
+            val diZhi = mutableListOf<String>()
+            val shouJianRen = mutableListOf<String>()
+            val qianHang = hang.getOrNull(i - 1).orEmpty()
+            if (qianHang.length in 2..36 && lianXiRen.containsMatchIn(qianHang) && keYong(qianHang)) {
+                shouJianRen += qianHang.replace(lianXiRen, "")
+            }
+            for (duan in listOf(shouHang) + hang.subList(i + 1, minOf(i + 6, hang.size))) {
+                val neiRong = duan.removeSuffix("复制").trim()
+                if (neiRong.isEmpty()) continue
+                if (!keYong(neiRong) || explicitAddressPattern.matches(neiRong) || explicitTitlePattern.matches(neiRong)) break
+                if (neiRong.length <= 36 && (lianXiRen.containsMatchIn(neiRong) ||
+                        (maskedPhonePattern.containsMatchIn(neiRong) && addressTokens.none(neiRong::contains)))) {
+                    shouJianRen += neiRong.replace(lianXiRen, "")
+                } else if (isValidShippingAddress(neiRong) || diZhiXuHang.containsMatchIn(neiRong) ||
+                    neiRong.endsWith("省") || neiRong.endsWith("市") || neiRong.endsWith("区") || neiRong.endsWith("县")) {
+                    diZhi += neiRong
+                } else break
+            }
+            val xiangQing = diZhi.distinct().joinToString(" ")
+            if (isValidShippingAddress(xiangQing)) {
+                val ren = shouJianRen.distinct().filterNot(xiangQing::contains).joinToString(" ")
+                return (if (ren.isBlank()) xiangQing else "$xiangQing（$ren）").take(120)
+            }
+        }
+        // 无标签时仅接受具有明确行政区划或街道门牌结构的文本。
+        if (hang.any { line -> invalidAddressKeywords.any(line::contains) || wuLiuJieDian.containsMatchIn(line) }) return ""
+        return hang.firstOrNull {
+            keYong(it) && isValidShippingAddress(it) && productAddressPattern.containsMatchIn(it.filterNot(Char::isWhitespace))
+        }.orEmpty()
     }
+
+    internal fun heBingDiZhi(jiu: String?, xin: String?): String? {
+        val houXuan = xin?.trim()?.takeIf(::isValidShippingAddress) ?: return jiu
+        if (jiu.isNullOrBlank() || !isValidShippingAddress(jiu)) return houXuan
+        fun jingHua(zhi: String) = zhi.filterNot { it.isWhitespace() || it in "*＊" }
+        val yuanDiZhi = jingHua(jiu.substringBefore('（'))
+        val xinDiZhi = jingHua(houXuan.substringBefore('（'))
+        if (yuanDiZhi.isEmpty() || !xinDiZhi.startsWith(yuanDiZhi)) return jiu
+        // 收件人与地址分开比较。仅补全同一地址，保留已有的姓名和脱敏信息。
+        val yuanRen = jiu.substringAfter('（', "").removeSuffix("）")
+        val xinRen = houXuan.substringAfter('（', "").removeSuffix("）")
+        if (yuanRen.isNotBlank() && xinRen.isNotBlank() && jingHua(yuanRen) != jingHua(xinRen)) return jiu
+        if (xinDiZhi.length == yuanDiZhi.length) {
+            return if (yuanRen.isBlank() && xinRen.isNotBlank()) houXuan else jiu
+        }
+        return if (yuanRen.isNotBlank() && xinRen.isBlank()) {
+            (houXuan + "（" + yuanRen + "）").take(120)
+        } else houXuan
+    }
+
+    private fun tiQuGuiGe(block: String): String = block.lineSequence().map(String::trim)
+        .firstNotNullOfOrNull { explicitVariantPattern.find(it)?.groupValues?.getOrNull(1)?.trim() }.orEmpty().take(60)
 
     private fun extractDomTitle(block: String, orderId: String, trackingNo: String): String? {
         val lines = block.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
@@ -249,6 +320,8 @@ object WebOrderPageParser {
     private fun isValidProductTitle(raw: String, orderId: String, trackingNo: String): Boolean {
         val title = raw.replace(Regex("\\s+"), " ").trim()
         return title.length in 2..100 && title != orderId && orderId !in title && (trackingNo.isEmpty() || trackingNo !in title) &&
+            !explicitAddressPattern.matches(title) && !lianXiRen.containsMatchIn(title) &&
+            !maskedPhonePattern.containsMatchIn(title) && !wuLiuJieDian.containsMatchIn(title) &&
             !productAddressLabelPattern.containsMatchIn(title) && !productAddressPattern.containsMatchIn(title) &&
             !logisticsTitlePattern.containsMatchIn(title) && !pureQuantityLinePattern.matches(title) && !purePriceLinePattern.matches(title) &&
             !explicitVariantPattern.containsMatchIn(title) && !explicitCarrierPattern.containsMatchIn(title) &&
@@ -260,10 +333,20 @@ object WebOrderPageParser {
             ignoredTitleLines.none { title == it || (title.length <= 16 && it in title) }
     }
 
-    private fun extractDomQuantity(block: String): Int =
-        block.lineSequence().map(String::trim).firstNotNullOfOrNull { line ->
-            quantityPattern.find(line)?.let { m -> (1..3).firstNotNullOfOrNull { m.groupValues.getOrNull(it)?.toIntOrNull() }?.takeIf { it in 1..999 } }
-        } ?: 1
+    private fun extractDomQuantity(block: String): Int {
+        val hang = block.lineSequence().map(String::trim).filter { pureQuantityLinePattern.matches(it) }.toList()
+        fun shuLiang(wenBen: String): Int? = quantityPattern.find(wenBen)?.let { m ->
+            m.groupValues.drop(1).firstNotNullOfOrNull(String::toIntOrNull)?.takeIf { it in 1..999 }
+        }
+        hang.firstOrNull { it.startsWith("共") }?.let(::shuLiang)?.let { return it }
+        if (hang.isNotEmpty()) {
+            val biaoZhu = hang.filter { it.startsWith("数量") }
+            return biaoZhu.ifEmpty { hang }.mapNotNull(::shuLiang).sum().takeIf { it in 1..999 } ?: 1
+        }
+        return block.lineSequence().map(String::trim).filterNot {
+            explicitVariantPattern.matches(it) || explicitImagePattern.matches(it) || maskedPhonePattern.containsMatchIn(it)
+        }.firstNotNullOfOrNull(::shuLiang) ?: 1
+    }
 
     private fun parseStructuredCreatedAt(raw: String, zoneId: ZoneId, clock: Clock): String? {
         val t = raw.trim()

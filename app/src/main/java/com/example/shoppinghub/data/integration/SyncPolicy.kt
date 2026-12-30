@@ -36,6 +36,9 @@ object SyncPolicy {
 
     fun shouldConfirmAuthFailure(consecutiveFailures: Int): Boolean = consecutiveFailures >= AUTH_FAILURE_CONFIRM_TICKS
 
+    fun dengLuShiBaiCiShu(previous: Int, isLoginPage: Boolean, loginRequired: Boolean, loading: Boolean): Int =
+        if (!loading && (isLoginPage || loginRequired)) previous + 1 else 0
+
     fun shouldAutoNavigateToOrders(
         isLoginPage: Boolean,
         loginRequired: Boolean,

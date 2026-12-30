@@ -30,6 +30,23 @@ import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
+// 折叠卡片不展示门牌、姓名或电话。
+private val shengFen = Regex("""^(?:(?:河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|台湾)省|内蒙古自治区|广西壮族自治区|宁夏回族自治区|新疆维吾尔自治区|西藏自治区|(?:北京|上海|天津|重庆)市?|香港特别行政区|澳门特别行政区)""")
+private val shiQu = Regex("""^(?:[\u4e00-\u9fff]{2,7}?(?:市|自治州|地区|盟))?(?:[\u4e00-\u9fff]{2,7}?[区县旗])?""")
+
+internal fun diZhiZhaiYao(diZhi: String?): String? {
+    val wenBen = diZhi?.trim()?.substringBefore('（')?.substringBefore('(') ?: return null
+    val sheng = shengFen.find(wenBen)?.value ?: return null
+    val yuXia = wenBen.removePrefix(sheng).trimStart().replace(Regex("""(?<=[市州盟])\s+"""), "")
+    val quYu = shiQu.find(yuXia)?.value.orEmpty()
+    return sheng + quYu
+}
+
+internal fun Order.shangPinShuLiang(): String {
+    val zongShu = items.sumOf { it.quantity.toLong() }
+    return if (items.size > 1) "${items.size} 种 · 共 $zongShu 件" else "共 $zongShu 件"
+}
+
 private val CompactDateFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
 
 fun Context.copyPlainText(text: String, label: String = "购齐") {
@@ -78,6 +95,7 @@ fun OrderCard(order: Order, onClick: (Order) -> Unit, onCopied: (String) -> Unit
     var expanded by remember(order.id) { mutableStateOf(false) }
     val createdText = remember(order.createdAt) { order.createdAt.atZone(ZoneId.systemDefault()).format(CompactDateFormatter) }
     val firstItem = order.items.firstOrNull()
+    val quYu = remember(order.shippingAddress) { diZhiZhaiYao(order.shippingAddress) }
     val arrowRotation by animateFloatAsState(if (expanded) 180f else 0f, LinearTokens.SpringBouncy, label = "expandArrow")
     val density = LocalDensity.current
     val swipeMaxPx = with(density) { 78.dp.toPx() }
@@ -161,13 +179,15 @@ fun OrderCard(order: Order, onClick: (Order) -> Unit, onCopied: (String) -> Unit
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    ProductThumbnail(firstItem?.imageUrl, order.title, order.platform, size = 66.dp, quantity = firstItem?.quantity ?: 1)
+                    ProductThumbnail(firstItem?.imageUrl, order.title, order.platform, size = 72.dp)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(order.title, color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        val specText = firstItem?.let { item ->
-                            "${item.variant ?: "默认规格"} × ${item.quantity}${if (order.items.size > 1) " 等 ${order.items.size} 件" else ""}"
-                        } ?: "默认规格"
+                        val specText = when {
+                            order.items.isEmpty() -> "暂无商品明细"
+                            order.items.size > 1 -> order.shangPinShuLiang()
+                            else -> listOfNotNull(firstItem?.variant?.takeIf(String::isNotBlank), order.shangPinShuLiang()).joinToString(" · ")
+                        }
                         Text(specText, color = colors.mutedInk, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Row(verticalAlignment = Alignment.Bottom) {
                             Text("¥", color = colors.mutedInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
@@ -195,6 +215,12 @@ fun OrderCard(order: Order, onClick: (Order) -> Unit, onCopied: (String) -> Unit
                     }
                 }
 
+                if (!expanded && quYu != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Icon(Icons.Filled.LocationOn, contentDescription = null, tint = colors.mutedInk, modifier = Modifier.size(14.dp))
+                        Text(quYu, color = colors.secondaryInk, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
                 val innerShape = RoundedCornerShape(LinearTokens.InnerRadius)
                 Row(
                     modifier = Modifier.fillMaxWidth().clip(innerShape).background(colors.surfaceSubtle).border(1.dp, colors.border, innerShape).padding(horizontal = 10.dp, vertical = 7.dp),

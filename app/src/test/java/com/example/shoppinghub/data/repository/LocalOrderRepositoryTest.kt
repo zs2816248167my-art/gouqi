@@ -28,6 +28,26 @@ class LocalOrderRepositoryTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun zhaiYaoTongBuBaoLiuMingXiHeWanZhengDiZhi() {
+        var cunChu = emptyList<Order>()
+        val cangKu = LocalOrderRepository(File(tempFolder.root, "zhaiyao.json"), asyncPreload = false,
+            readOrdersOverride = { cunChu }, writeOrdersOverride = { cunChu = it })
+        val tou = "platform,orderId,title,quantity,amount,status,createdAt,shippingAddress\n"
+        val hang = "JD,JD123456,无线耳机,1,59.90,运输中,2026-12-12,"
+        val diZhi = "浙江省杭州市西湖区文三路100号"
+        cangKu.importCsv(tou + hang + "浙江省杭州市西湖区", fromWebSync = true)
+        cangKu.importCsv(tou + hang + diZhi, fromWebSync = true)
+        val dingDan = cangKu.snapshotOrders().single()
+        assertEquals(diZhi, dingDan.shippingAddress)
+        val mingXi = listOf(OrderItem("无线耳机", quantity = 2), OrderItem("充电线", quantity = 3))
+        cangKu.saveOrder(dingDan.copy(items = mingXi))
+        cangKu.importCsv(tou + hang + "浙江省杭州市西湖区****", fromWebSync = true)
+        val jieGuo = cangKu.snapshotOrders().single()
+        assertEquals(diZhi, jieGuo.shippingAddress)
+        assertEquals(mingXi, jieGuo.items)
+    }
+
+    @Test
     fun doesNotPersistRefundedOrCanceledRowsFromCsvImport() = runBlocking {
         var persisted = emptyList<Order>()
         val repository = LocalOrderRepository(

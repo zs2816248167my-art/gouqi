@@ -28,6 +28,75 @@ import java.time.Instant
 @RunWith(AndroidJUnit4::class)
 class PickupOrderUiInstrumentedTest {
     @Test
+    fun duoShangPinShuLiangYuDiZhiYinSi() {
+        val dingDan = fixtureOrder(null).copy(
+            status = OrderStatus.TO_SHIP, shipment = null,
+            shippingAddress = "浙江省 杭州市 西湖区 文三路100号（张* 138****0000）",
+            items = listOf(OrderItem("无线蓝牙耳机", "珍珠白", 2), OrderItem("充电线", "一米", 3)),
+        )
+        showOrder(dingDan) {
+            assertVisible("2 种 · 共 5 件")
+            assertVisible("浙江省杭州市西湖区")
+            assertFalse(visibleNodes().any { "文三路" in it.text || "138" in it.text || "张*" in it.text })
+            saveScreenshot("order-summary.png")
+        }
+        showOrder(dingDan, showDetails = true) {
+            assertVisible("文三路100号")
+            assertVisible("充电线")
+            assertVisible("×3")
+            SystemClock.sleep(400)
+            saveScreenshot("order-details.png")
+        }
+    }
+
+    @Test
+    fun tuPianShiBaiChongShiYuFangDa() {
+        val yiQi = InstrumentationRegistry.getInstrumentation()
+        val wenJian = File(yiQi.targetContext.cacheDir, "shangpin-" + System.nanoTime() + ".png")
+        val dingDan = fixtureOrder(null).copy(
+            status = OrderStatus.TO_SHIP, shipment = null,
+            items = listOf(OrderItem("无线蓝牙耳机", "白色", 2, android.net.Uri.fromFile(wenJian).toString())),
+        )
+        fun dianJi(mingCheng: String) {
+            assertVisible(mingCheng)
+            fun chaZhao(jieDian: AccessibilityNodeInfo): Boolean {
+                if (jieDian.isVisibleToUser && jieDian.contentDescription?.toString() == mingCheng) {
+                    var fu: AccessibilityNodeInfo? = jieDian
+                    while (fu != null) {
+                        if (fu.isClickable) return fu.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        fu = fu.parent
+                    }
+                }
+                return (0 until jieDian.childCount).any { jieDian.getChild(it)?.let(::chaZhao) == true }
+            }
+            repeat(80) {
+                if (yiQi.uiAutomation.rootInActiveWindow?.let(::chaZhao) == true) return
+                SystemClock.sleep(80)
+            }
+            error("找不到可点击的 $mingCheng")
+        }
+        try {
+            showOrder(dingDan, showDetails = true) {
+                assertVisible("重新加载商品图")
+                val tu = android.graphics.Bitmap.createBitmap(800, 600, android.graphics.Bitmap.Config.ARGB_8888)
+                tu.eraseColor(0xFF2976DA.toInt())
+                wenJian.outputStream().use { assertTrue(tu.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)) }
+                tu.recycle()
+                dianJi("重新加载商品图")
+                dianJi("无线蓝牙耳机")
+                assertVisible("商品大图")
+                SystemClock.sleep(500)
+                saveScreenshot("order-preview.png")
+                dianJi("关闭预览")
+                assertVisible("商品明细")
+                assertFalse(visibleNodes().any { "重新加载商品图" in it.text })
+            }
+        } finally {
+            wenJian.delete()
+        }
+    }
+
+    @Test
     fun collapsedOrderCardShowsPickupCodeAndAddress() {
         showOrder(fixtureOrder("12-3-4567")) {
             assertVisible("12-3-4567")

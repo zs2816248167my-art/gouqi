@@ -7,6 +7,14 @@ import org.junit.Test
 
 class SyncPolicyTest {
     @Test
+    fun zhiLeiJiMingQueDengLuTiShi() {
+        assertEquals(0, SyncPolicy.dengLuShiBaiCiShu(3, false, false, false))
+        assertEquals(0, SyncPolicy.dengLuShiBaiCiShu(3, true, true, true))
+        assertEquals(4, SyncPolicy.dengLuShiBaiCiShu(3, true, false, false))
+        assertEquals(4, SyncPolicy.dengLuShiBaiCiShu(3, false, true, false))
+    }
+
+    @Test
     fun isSyncDueRespectsConnectionExpiryAndInterval() {
         assertFalse(SyncPolicy.isSyncDue(isConnected = false, needsRelogin = false, lastSyncAt = 0L, nowMillis = 10_000L, intervalMs = 60_000L))
         assertFalse(SyncPolicy.isSyncDue(isConnected = true, needsRelogin = true, lastSyncAt = 0L, nowMillis = 10_000L, intervalMs = 60_000L))

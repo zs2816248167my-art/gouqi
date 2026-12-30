@@ -12,6 +12,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.window.Dialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -24,6 +27,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
+import com.example.shoppinghub.data.integration.WebOrderPageParser
 import com.example.shoppinghub.data.model.ShoppingPlatform
 import com.example.shoppinghub.ui.theme.LinearTheme
 import com.example.shoppinghub.ui.theme.platformColor
@@ -31,14 +35,15 @@ import java.io.File
 import java.net.*
 import java.security.MessageDigest
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 private object ThumbnailCache {
     private const val TAG = "ProductThumbnail"
     private const val MOBILE_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-    private val jfsPathRe = Regex("^(?:/)?(?:(?:[Nn]\\d+|pop|mobilecms)/)?(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE)
-    private val jfsPrefixRe = Regex("^(?:[Nn]\\d+|pop|mobilecms)/", RegexOption.IGNORE_CASE)
     private val jdSizeRe = Regex("(https?://[^/]*360buyimg\\.com/)[^/]+/(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE)
     private val formatStrippers = listOf(
         Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE) to ".$1",
@@ -64,6 +69,15 @@ private object ThumbnailCache {
     private val inFlightMutex = Mutex()
     private val inFlight = mutableMapOf<String, Deferred<ImageBitmap?>>()
 
+    private val yiJiaZai = MutableSharedFlow<String>()
+
+    // 同一商品可同时出现在标题和明细中，重试成功后通知仍在显示失败状态的视图。
+    suspend fun dengDaiHuanCun(rawUrl: String): ImageBitmap? {
+        val url = normalizeUrl(rawUrl) ?: return null
+        yiJiaZai.onSubscription { if (memory.get(url) != null) emit(url) }.first { it == url }
+        return memory.get(url)
+    }
+
     fun getFromMemory(url: String): ImageBitmap? = normalizeUrl(url)?.let(memory::get)
 
     suspend fun load(context: Context, rawUrl: String, platform: ShoppingPlatform): ImageBitmap? {
@@ -72,11 +86,17 @@ private object ThumbnailCache {
         val appContext = context.applicationContext
         val deferred = inFlightMutex.withLock {
             memory.get(url)?.let { return it }
-            inFlight.getOrPut(url) { cacheScope.async { loadFromDiskOrNetwork(appContext, url, platform) } }
+            inFlight.getOrPut(url) {
+                cacheScope.async {
+                    try {
+                        loadFromDiskOrNetwork(appContext, url, platform)?.also { yiJiaZai.emit(url) }
+                    } finally {
+                        inFlightMutex.withLock { inFlight.remove(url) }
+                    }
+                }
+            }
         }
-        return try { deferred.await() } finally {
-            inFlightMutex.withLock { if (inFlight[url] === deferred) inFlight.remove(url) }
-        }
+        return deferred.await()
     }
 
     private fun loadFromDiskOrNetwork(appContext: Context, url: String, platform: ShoppingPlatform): ImageBitmap? {
@@ -97,12 +117,19 @@ private object ThumbnailCache {
         }
 
         val attempts = mutableListOf<String>()
+        val jieZhi = android.os.SystemClock.elapsedRealtime() + 15_000L
         for ((idx, candidate) in buildCandidateUrls(url).withIndex()) {
             for (sendReferer in listOf(true, false)) {
+                if (android.os.SystemClock.elapsedRealtime() >= jieZhi) return null
                 val res = downloadBytes(candidate, sendReferer)
                 val summary = "candidate=$idx${if (sendReferer) "r" else "n"}:http=${res.statusCode ?: "io"}:type=${res.contentType ?: "unknown"}:bytes=${res.byteCount ?: res.bytes?.size ?: 0}"
                 val bytes = res.bytes
-                if (bytes == null) { attempts += "$summary:result=${res.failure ?: "request_failed"}"; continue }
+                if (bytes == null) {
+                    attempts += "$summary:result=${res.failure ?: "request_failed"}"
+                    if (res.statusCode == 429 || res.failure == "UnknownHostException") return null
+                    if (res.statusCode !in listOf(401, 403)) break
+                    continue
+                }
                 val bitmap = decodeSampledBitmap(bytes, platform)
                 if (bitmap == null) { attempts += "$summary:result=decode_failed"; continue }
                 if (attempts.isNotEmpty()) Log.d(TAG, "thumbnail_recovered platform=${platform.name} attempts=${(attempts + "$summary:result=decoded").joinToString(";")}")
@@ -123,17 +150,18 @@ private object ThumbnailCache {
 
     private fun normalizeUrl(raw: String): String? {
         val t = raw.trim()
-        if (t.isEmpty() || t.equals("done", true) || t.equals("null", true) || t.equals("undefined", true)) return null
-        return when {
-            t.startsWith("//") -> "https:$t"
-            t.startsWith("http://", true) -> "https://${t.substring(7)}"
-            t.startsWith("https://", true) || t.startsWith("file://", true) -> t
-            jfsPathRe.containsMatchIn(t) -> {
-                val clean = t.removePrefix("/")
-                if (jfsPrefixRe.containsMatchIn(clean)) "https://img10.360buyimg.com/$clean" else "https://img10.360buyimg.com/n1/$clean"
-            }
-            else -> null
-        }
+        if (t.startsWith("file://", true)) return t
+        return WebOrderPageParser.normalizeImageUrl(t).takeIf(String::isNotBlank)
+    }
+
+    suspend fun yuLan(context: Context, raw: String, platform: ShoppingPlatform): ImageBitmap? = withContext(Dispatchers.IO) {
+        val url = normalizeUrl(raw) ?: return@withContext null
+        val ziJie = if (url.startsWith("file://", true)) loadVerifiedLocalFileBytes(context.applicationContext, url)
+        else runCatching {
+            val wenJian = File(File(context.applicationContext.cacheDir, "product_thumbs"), sha256(url))
+            if (wenJian.length() in 32..2_000_000) wenJian.readBytes() else null
+        }.getOrNull()
+        ziJie?.let { decodeSampledBitmap(it, platform, 1440) }
     }
 
     private fun buildCandidateUrls(url: String): List<String> {
@@ -154,7 +182,7 @@ private object ThumbnailCache {
                 setRequestProperty("Accept", "image/jpeg,image/png,image/webp,*/*;q=0.8")
                 if (sendReferer) {
                     val host = runCatching { URL(urlString).host.lowercase() }.getOrNull()
-                    if (host != null) refererRules.firstOrNull { (keys, _) -> keys.any(host::contains) }?.second?.let { setRequestProperty("Referer", it) }
+                    if (host != null) refererRules.firstOrNull { (keys, _) -> keys.any { host == it || host.endsWith(".$it") } }?.second?.let { setRequestProperty("Referer", it) }
                 }
                 runCatching { CookieManager.getInstance().getCookie(urlString) }.getOrNull()?.takeIf(String::isNotBlank)?.let { setRequestProperty("Cookie", it) }
             }
@@ -162,20 +190,32 @@ private object ThumbnailCache {
             val contentType = conn.contentType?.substringBefore(';')?.trim()?.lowercase()?.take(48)?.takeIf(String::isNotBlank)
             if (status !in 200..299) DownloadResult(statusCode = status, contentType = contentType)
             else {
-                val bytes = conn.inputStream.use { it.readBytes() }
+                if (conn.contentLength > 2_000_000) return DownloadResult(statusCode = status, failure = "too_large")
+                val bytes = conn.inputStream.use { input ->
+                    val huanChong = ByteArray(8192)
+                    val shuChu = java.io.ByteArrayOutputStream()
+                    while (true) {
+                        val n = input.read(huanChong)
+                        if (n < 0) break
+                        if (shuChu.size() + n > 2_000_000) return DownloadResult(statusCode = status, failure = "too_large")
+                        shuChu.write(huanChong, 0, n)
+                    }
+                    shuChu.toByteArray()
+                }
                 if (bytes.size in 32..2_000_000) DownloadResult(bytes, status, contentType, bytes.size)
                 else DownloadResult(statusCode = status, contentType = contentType, byteCount = bytes.size, failure = "bytes_rejected")
             }
         } catch (e: Exception) { DownloadResult(failure = e.javaClass.simpleName) } finally { conn?.disconnect() }
     }
 
-    private fun decodeSampledBitmap(bytes: ByteArray, platform: ShoppingPlatform): ImageBitmap? {
+    private fun decodeSampledBitmap(bytes: ByteArray, platform: ShoppingPlatform, shangXian: Int = 384): ImageBitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         val decoded = runCatching {
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             var sample = 1
             val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-            while (maxDim / sample > 256) sample *= 2
+            if (bounds.outWidth < 2 || bounds.outHeight < 2) return null
+            while (maxDim / sample > shangXian) sample *= 2
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
         }.onFailure { Log.d(TAG, "thumbnail_decode_exception platform=${platform.name} type=${it.javaClass.simpleName} bytes=${bytes.size}") }.getOrNull()
         if (decoded == null) Log.d(TAG, "thumbnail_decode_failed platform=${platform.name} mime=${bounds.outMimeType ?: "unknown"} dimensions=${bounds.outWidth}x${bounds.outHeight} bytes=${bytes.size}")
@@ -199,13 +239,39 @@ private val CategoryIcons: List<Pair<List<String>, ImageVector>> = listOf(
 @Composable
 fun ProductThumbnail(
     imageUrl: String?, title: String, platform: ShoppingPlatform,
-    modifier: Modifier = Modifier, size: Dp = 76.dp, quantity: Int = 1,
+    modifier: Modifier = Modifier, size: Dp = 76.dp, quantity: Int = 1, keYuLan: Boolean = false,
 ) {
     val context = LocalContext.current
     val colors = LinearTheme.colors
     val normalized = remember(imageUrl) { imageUrl?.trim()?.takeIf(String::isNotEmpty) }
     var bitmap by remember(normalized) { mutableStateOf(normalized?.let(ThumbnailCache::getFromMemory)) }
-    LaunchedEffect(normalized) { if (normalized != null && bitmap == null) bitmap = ThumbnailCache.load(context, normalized, platform) }
+    var chongShi by remember(normalized) { mutableIntStateOf(0) }
+    var jiaZaiZhong by remember(normalized) { mutableStateOf(normalized != null && bitmap == null) }
+    var daTu by remember(normalized) { mutableStateOf(false) }
+    LaunchedEffect(normalized, chongShi) {
+        if (normalized != null && bitmap == null) {
+            jiaZaiZhong = true
+            bitmap = ThumbnailCache.load(context, normalized, platform)
+            jiaZaiZhong = false
+            if (bitmap == null) bitmap = ThumbnailCache.dengDaiHuanCun(normalized)
+        }
+    }
+    if (daTu && normalized != null) {
+        Dialog(onDismissRequest = { daTu = false }) {
+            var yuLanTu by remember(normalized) { mutableStateOf(bitmap) }
+            LaunchedEffect(normalized) {
+                ThumbnailCache.yuLan(context, normalized, platform)?.let { yuLanTu = it }
+            }
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(colors.sheetBg)) {
+                Row(Modifier.fillMaxWidth().padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, color = colors.ink, fontSize = 14.sp, maxLines = 2,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    IconButton(onClick = { daTu = false }) { Icon(Icons.Filled.Close, "关闭预览", tint = colors.ink) }
+                }
+                yuLanTu?.let { Image(it, "商品大图", Modifier.fillMaxWidth().aspectRatio(1f), contentScale = ContentScale.Fit) }
+            }
+        }
+    }
 
     val imageAlpha by animateFloatAsState(if (bitmap != null) 1f else 0f, tween(260), label = "thumbFade")
     val accent = platformColor(platform, colors.isDark)
@@ -214,12 +280,23 @@ fun ProductThumbnail(
         modifier = modifier
             .size(size)
             .clip(shape)
+            .then(when {
+                keYuLan && bitmap != null -> Modifier.clickable(onClickLabel = "放大商品图") { daTu = true }
+                normalized != null && !jiaZaiZhong && bitmap == null -> Modifier.clickable(onClickLabel = "重新加载商品图") { chongShi++ }
+                else -> Modifier
+            })
             .border(BorderStroke(1.dp, colors.border), shape)
             .background(Brush.linearGradient(listOf(accent.copy(alpha = if (colors.isDark) 0.16f else 0.12f), colors.surfaceSubtle))),
         contentAlignment = Alignment.Center,
     ) {
         val icon = CategoryIcons.firstOrNull { (keys, _) -> keys.any(title::contains) }?.second ?: Icons.Filled.Inventory2
-        Icon(icon, contentDescription = title, tint = accent.copy(alpha = 0.85f), modifier = Modifier.size(size * 0.42f))
+        if (bitmap == null) {
+            when {
+                jiaZaiZhong -> CircularProgressIndicator(Modifier.size(size * 0.32f), color = accent, strokeWidth = 2.dp)
+                normalized != null -> Icon(Icons.Filled.Refresh, "重新加载商品图", tint = accent, modifier = Modifier.size(size * 0.42f))
+                else -> Icon(icon, contentDescription = title, tint = accent.copy(alpha = 0.85f), modifier = Modifier.size(size * 0.42f))
+            }
+        }
         bitmap?.let { Image(it, contentDescription = title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().graphicsLayer { alpha = imageAlpha }) }
         if (quantity > 1) {
             Text(

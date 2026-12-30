@@ -216,8 +216,50 @@
 - **未验证/遗留说明**：未在模拟器桌面手动拖拽放置小组件并实际点击多条真机待取件条目，桌面小组件视觉排版后续可根据真机不同厂商启动器尺寸微调。
 - **补充升级（2026-12-10 · Antigravity）**：安装全局 `0kzh/glisse` skill（`~/.agents/skills/glisse`），并按 Sakura 反馈完成多轮迭代定稿为 **4×4 正方形大框 + 1/2/3/4 件自适应 Bento 铺满 + 自动翻页** 的苹果 Liquid Glass 桌面小组件：`widget_pickup_bg.xml`（4 层光学折射/冷青色散背景）+ `widget_pickup_tile_bg.xml`（轻盈圆角玻璃瓦片，每格顶部驿站名、居中现代无衬线等宽数字取件码、底部商品名）；`PickupWidgetProvider.kt` 新增 `mapItemsToBentoSlots`（1 件全屏 28sp、2 件上下宽卡 23sp、3 件上 1 宽卡 + 下 2 方格、4 件 2×2 四宫格，末页余 1/2/3 件同样自动铺满）及按 `appWidgetId` 独立持久化的 `ACTION_PREV_PAGE` / `ACTION_NEXT_PAGE` 翻页广播，`widget_pickup_preview.xml` 绑定至 `pickup_widget_info.xml`；`OrderAlertTest.kt` 补充分页与 Bento 槽位映射单测，`testDebugUnitTest`（159 / 159）与 `assembleDebug` 全部通过（43s）。
 
-## 2026-12-10 v0.1.15 发版准备（Codex）
+## 2026-12-10 v0.1.15 同步与发布（Antigravity + Codex）
 
-- 按 Sakura 指示准备将桌面「待取件」Bento 液态玻璃小组件与包裹滞留/超期智能预警发布为 `v0.1.15`（`versionCode = 16`），同步更新 Gradle 版本、README 安装包示例与 Release Notes。
-- 发版工作流由推送 `main` 触发，条件为改动 `app/build.gradle.kts` 或 `.github/workflows/release.yml`；无需创建 tag。
-- 待执行：刷新单元测试与 `git diff --check`，仅暂存功能和发版相关文件，提交并推送 `origin main`，随后确认 GitHub Actions run。
+- 递增版本号至 `v0.1.15`（`versionCode = 16`），同步更新 `app/build.gradle.kts`、`README.md` 与 `.github/workflows/release.yml`，提交 `afd8bc1` 并推送至 `origin main`。
+- GitHub Actions run `48557492859` 耗时 5m13s 全部成功（固定签名证书校验、云端单元测试与正式签名 Release APK 构建全部通过）。
+- 已发布 GitHub Release：<https://github.com/zs2816248167my-art/gouqi/releases/tag/v0.1.15>（`gouqi-v0.1.15-android.apk`，19,480,457 字节，SHA-256：`7195ee157d36191610dc12a2cdadca8f41555ed98b4944353f775e105900f2e2`）。
+
+## 2026-12-30 Android 登录保持与同步稳定性（Codex）
+
+- Sakura 已确认首轮 Android 改动。保留原有小程序、服务端与其他项目记忆，无版本升级或发布。
+- 模拟器先复现两个故障，空白订单页连续四次触发重登，超时覆盖上次成功同步时间并清除重登状态。已修正，明确的登录提示才累计，加载中、空白和失效回调不计入。安全验证暂停同步并保存具体原因，重新连接后清除。
+- 常规 WebView Cookie 保存改为后台串行合并，保留平台原有有效期。修复旧轮询回调干扰、重复状态写入及离线进入占用同步间隔。开启自动同步时，网络异常或无结果超时可补扫一次，离线按 5、15、45 秒间隔检查网络，天猫额外错峰，手动登录或关闭自动同步取消等待。
+- 最终验证通过，Gradle --offline testDebugUnitTest、assembleDebug、connectedDebugAndroidTest，单测 160/160，MusicPlus_API37 模拟器 44/44，均无跳过。只读 AVD 模拟已连接但无账号凭据，断网冷启动后恢复网络自动进入京东登录检查，6 次前后台切换及强停后冷启动成功，淘宝安全验证原因保留。git diff --check 通过，仅换行提示。
+- 待验证真实账号跨日登录保持、真机帧率、功耗及长时间运行。手动导入 Cookie 仍沿用原同步写入流程。Debug APK 位于 app/build/outputs/apk/debug/app-debug.apk。
+
+## 2026-12-30 Android 手动导入与订单去重（Codex）
+
+- Sakura 确认继续优化手动导入和订单识别速度。范围为 PlatformWebActivity.kt、PlatformWebConfig.kt、PlatformAutoSyncWebView.kt、PlatformAutoSyncWebViewInstrumentedTest.kt 和本文件。未改小程序、服务端、依赖或版本号。
+- MusicPlus_API37 只读模拟器上先复现两项问题。重复键和 SameSite 属性导致一项 Cookie 被计为三项，同一笔订单的结构化数据与页面文本互相覆盖缓存导致第二轮重复解析。
+- 手动导入复用后台串行线程，过滤属性、同名保留最后一项，按 WebView 可回读的名称和值去重计数。拼多多共享域只写一次。导入期间拒绝重复提交，旧页面的自动检测和手动读取结果失效，关闭后不刷新页面。已提交的后台写入仍会完成。可回读不保证平台登录有效或会话跨日保留。
+- 京东等通用订单扫描按订单号比较当轮两路完整内容，有变化时合并解析，保持快照覆盖统计与退款、取消判断。每次扫描独立缓存，退出扫描时释放。拼多多独立的订单扫描流程保持原样。
+- 最终执行 Gradle --offline testDebugUnitTest assembleDebug connectedDebugAndroidTest，单测 160/160、MusicPlus_API37 模拟器 48/48 通过，无失败或跳过。京东 20 笔模拟订单四轮分别解析 20、0、2、0 笔，新扫描重新识别全部 20 笔。测试记录的是解析数量，未使用真实账号测端到端耗时或跨日登录。
+- git diff --check 通过，仅换行提示。app/build/outputs/apk/debug/app-debug.apk 经 apksigner verify 验证通过，仍为 0.1.15（16）调试版，未发布。
+
+## 2026-12-30 Android 订单读取、地址和图片展示（Codex）
+
+- Sakura 已确认改进 Android 订单采集、合并和显示。保留工作区中既有的导入、会话及同步改动，不修改小程序、服务端、依赖和版本号。
+- 初始单测复现分行地址、实付金额和非商品图片误识别。调整网页脚本、WebOrderPageParser、PddPageOrder、详情轮询和 LocalOrderRepository，优先读取实付，补全规格、件数、运单、地址及商品图，保护已有明细。收紧联系方式规则，避免误删“手机支架”等标题。
+- OrderComponents、OrderDialogs、ProductThumbnail 按商品件数显示，折叠地址只取可识别行政区，详情提供逐项图片、预览和失败重试。MusicPlus_API37 初轮 26 项网页测试通过。截图复查发现重复显示的缩略图在重试后不同步，已修复并通过 5 项界面测试。正在补充京东表格和拼多多结构化数据回归。
+- 补充验证时复现京东结构化完整地址被通用详情二次追加省市区，已在 PlatformOrderPageScript.kt、PddOrderPageScript.kt 共用行政区拼接逻辑，覆盖只有门牌、部分区划和完整地址。另验证京东表格多行合计、拼多多缺省份与无效高清图回退、同收件人地址补全、重复数量标签和包装规格。
+- 最终执行 Gradle --offline testDebugUnitTest assembleDebug connectedDebugAndroidTest --continue，XML 核对单测 167/167、只读 MusicPlus_API37 模拟器 53/53，无失败、错误或跳过。已检查 app/build/verification/order-summary.png、order-details.png、order-preview.png，预览重试用纯色测试图。git diff --check 通过。app/build/outputs/apk/debug/app-debug.apk 经 Android Build Tools 35.0.0 apksigner verify 通过，0.1.15（16）调试版，未发布。
+- 限制与待办：本地页面与模拟数据验证，未用真实电商账号验证线上页面、图片防盗链和实际同步耗时。详情按已有商品明细逐项展示，平台若只提供汇总记录，不猜测每件商品的图片或规格。折叠卡片遇到无法可靠识别省级前缀的地址时省略摘要，原内容仍可在详情查看。
+
+## 2026-12-30 Android 重复同步与临时订单查找优化（Codex）
+
+- Sakura 要求继续优化。本轮沿用 Android 订单同步方向，业务代码仅局部调整 `LocalOrderRepository.kt`，保留既有改动、导入统计口径和订单匹配规则，未改依赖、版本号、小程序或服务端。
+- 修复重复导入相同订单仍重写整个文件、触发小组件刷新回调的问题。合并后的订单和账号归属、本地标记、删除记录均无变化才跳过保存。写入失败时在当前仓储实例中保留待保存标记，后续有效导入可重试。按原顺序只查找 TRACK 和 AUTO 临时单，合并后移除，同批新增临时单也参与后续匹配。
+- 用 20 笔模拟京东订单进行 6 轮导入，JVM 保存和刷新回调均从 6 次降至 3 次。MusicPlus_API37 只读模拟器用独立 JSON 文件复验改后结果，仅首次、规格变化和账号变化时写入，每轮重新加载均保留 20 笔。另验证账号切换、本地订单保护、删除后恢复和临时文件写入失败后的补写。新旧临时单查找逻辑用固定种子混合订单比对 480 批、5,760 行，导入结果及仓储快照逐批相同。
+- 模拟器上交替运行查找优化前后两版调试 APK，各做两轮，每轮预热 7 次、抽样 15 次。共 4,000 笔、每批重复导入 100 笔、无临时单时，本地导入耗时中位数从 82.1 和 83.5 毫秒降至 15.1 和 15.5 毫秒。共 100 笔、每批 20 笔时差异较小。该测试使用模拟订单和内存写入回调，不含联网或页面加载时间。
+- 最终验证通过。Gradle 离线运行 testDebugUnitTest 167/167、connectedDebugAndroidTest 53/53（Android 17 / API 37），无失败或跳过。assembleDebug、assembleDebugAndroidTest、apksigner verify、git diff --check 通过。调试包 `app/build/outputs/apk/debug/app-debug.apk` 仍为 0.1.15（16），未发布。
+- 未验证真实账号端到端同步耗时和真机功耗。本轮专项对比使用临时测试程序，未修改项目测试文件。后续若扩展多商品明细采集及 CSV 往返，先列出多文件方案交 Sakura 确认。
+
+## 2026-12-30 Android v0.1.16 发布（Codex）
+
+- Sakura 确认仅同步并发布 Android。版本号更新为 `0.1.16`（`versionCode = 17`），README 安装示例与 GitHub Actions 发布说明同步更新。
+- 本版包含 Android 登录保持、断网补扫、手动导入 Cookie、订单解析与写入去重，以及地址和商品图片展示改进。
+- 对 `0.1.16` 执行 Gradle 离线验证。单元测试 167 项和 Android Studio AVD `MusicPlus_API37` 仪器测试 53 项全部通过，`assembleDebug` 构建成功，核对调试包版本号为 `0.1.16`（17）。`git diff --check` 通过。
+- 模拟器使用本地页面和模拟订单。真实电商账号跨日登录及线上订单同步尚未复测。

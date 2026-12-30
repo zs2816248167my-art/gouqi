@@ -30,6 +30,7 @@ object PlatformSessionStore {
         prefs(context).edit()
             .putBoolean(connectedKey(platform), true)
             .putBoolean(reloginKey(platform), false)
+            .remove(yuanYinKey(platform))
             .putString(statusKey(platform), "已连接，进入软件时自动扫描")
             .apply()
     }
@@ -38,6 +39,7 @@ object PlatformSessionStore {
         prefs(context).edit()
             .putBoolean(connectedKey(platform), false)
             .remove(reloginKey(platform))
+            .remove(yuanYinKey(platform))
             .remove(lastSyncKey(platform))
             .remove(statusKey(platform))
             .apply()
@@ -45,7 +47,8 @@ object PlatformSessionStore {
 
     fun lastSyncAt(context: Context, platform: ShoppingPlatform): Long = prefs(context).getLong(lastSyncKey(platform), 0L)
     fun recordSync(context: Context, platform: ShoppingPlatform, timestamp: Long = System.currentTimeMillis()) {
-        prefs(context).edit().putLong(lastSyncKey(platform), timestamp).putBoolean(reloginKey(platform), false).apply()
+        prefs(context).edit().putLong(lastSyncKey(platform), timestamp).putBoolean(reloginKey(platform), false)
+            .remove(yuanYinKey(platform)).apply()
     }
 
     fun lastReconciledAt(context: Context, platform: ShoppingPlatform): Long =
@@ -99,13 +102,20 @@ object PlatformSessionStore {
     fun isDesktopUaPreferred(context: Context, platform: ShoppingPlatform): Boolean = prefs(context).getBoolean("$KEY_DESKTOP_UA_PREFIX${platform.name}", true)
     fun setDesktopUaPreferred(context: Context, platform: ShoppingPlatform, desktop: Boolean) = prefs(context).edit().putBoolean("$KEY_DESKTOP_UA_PREFIX${platform.name}", desktop).apply()
     fun needsRelogin(context: Context, platform: ShoppingPlatform): Boolean = prefs(context).getBoolean(reloginKey(platform), false)
-    fun setNeedsRelogin(context: Context, platform: ShoppingPlatform, needed: Boolean) = prefs(context).edit().putBoolean(reloginKey(platform), needed).apply()
+    fun setNeedsRelogin(context: Context, platform: ShoppingPlatform, needed: Boolean, yuanYin: String? = null) {
+        if (!needed && !needsRelogin(context, platform)) return
+        prefs(context).edit().putBoolean(reloginKey(platform), needed)
+            .putString(yuanYinKey(platform), if (needed) yuanYin else null).apply()
+    }
+    fun chongDengYuanYin(context: Context, platform: ShoppingPlatform): String =
+        prefs(context).getString(yuanYinKey(platform), null).orEmpty()
     fun lastStatus(context: Context, platform: ShoppingPlatform): String = prefs(context).getString(statusKey(platform), "").orEmpty()
     fun setLastStatus(context: Context, platform: ShoppingPlatform, status: String) = prefs(context).edit().putString(statusKey(platform), status).apply()
 
     private fun connectedKey(p: ShoppingPlatform) = if (p == ShoppingPlatform.PDD) "pdd_session_connected" else "platform_connected_${p.name}"
     private fun lastSyncKey(p: ShoppingPlatform) = if (p == ShoppingPlatform.PDD) "pdd_last_sync_at" else "platform_last_sync_${p.name}"
     private fun reloginKey(p: ShoppingPlatform) = "platform_needs_relogin_${p.name}"
+    private fun yuanYinKey(p: ShoppingPlatform) = "platform_relogin_reason_${p.name}"
     private fun statusKey(p: ShoppingPlatform) = "platform_last_status_${p.name}"
     private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
 }

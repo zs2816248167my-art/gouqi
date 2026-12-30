@@ -27,14 +27,7 @@ data class PddPageOrder(
         val instant = if (ts < MILLIS_THRESHOLD) Instant.ofEpochSecond(ts) else Instant.ofEpochMilli(ts)
         val date = DATE_FORMATTER.withZone(zoneId).format(instant)
         val amountText = BigDecimal.valueOf(amount, 2).setScale(2).toPlainString()
-        val img = imageUrl.trim().let { raw ->
-            when {
-                raw.startsWith("//") -> "https:$raw"
-                raw.startsWith("http://", true) -> "https://${raw.substring(7)}"
-                raw.startsWith("https://", true) -> raw
-                else -> ""
-            }
-        }
+        val img = WebOrderPageParser.normalizeImageUrl(imageUrl)
         val normVariant = variant.replace(WS_REGEX, " ").trim().take(60)
         return buildList {
             add("订单号: $id"); add("下单时间: $date"); add(normTitle)

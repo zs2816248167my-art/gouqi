@@ -19,7 +19,9 @@ object PlatformWebConfig {
         ShoppingPlatform.TMALL to listOf("https://buyertrade.taobao.com/trade/itemlist/list_bought_items.htm", "https://www.tmall.com/", "https://h5.m.taobao.com/", "https://www.taobao.com/"),
         ShoppingPlatform.DOUYIN to listOf("https://www.douyin.com/", "https://haohuo.jinritemai.com/"),
     )
-    private val ignoredCookieAttrs = setOf("path", "domain", "expires", "max-age")
+    private val ignoredCookieAttrs = setOf("path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "partitioned", "priority")
+    private val cookieMing = Regex("[a-zA-Z0-9!#$%&'*+.^_`|~-]+")
+    private val cookieQianZhui = Regex("^cookie:", RegexOption.IGNORE_CASE)
 
     @SuppressLint("SetJavaScriptEnabled")
     fun configure(webView: WebView, platform: ShoppingPlatform? = null, desktopMode: Boolean = true) {
@@ -63,26 +65,37 @@ object PlatformWebConfig {
         }
     }
 
-    /** 将外部浏览器复制的 Cookie 字符串注入到对应平台域名 */
-    fun importRawCookieString(platform: ShoppingPlatform, rawCookieInput: String): Int {
-        val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return 0
+    data class DaoRuJieGuo(val zongShu: Int, val keDu: Int, val wanZheng: Boolean)
+
+    /** 在后台线程写入，每个域名只回读一次，同名项以最后一次输入为准。 */
+    fun importRawCookieString(platform: ShoppingPlatform, rawCookieInput: String): DaoRuJieGuo {
+        val xiang = linkedMapOf<String, String>()
+        rawCookieInput.splitToSequence(';', '\n', '\r').forEach { duan ->
+            val wenBen = duan.trim().replaceFirst(cookieQianZhui, "").trim()
+            val ming = wenBen.substringBefore('=').trim()
+            val zhi = wenBen.substringAfter('=', "").trim()
+            if (cookieMing.matches(ming) && ming.lowercase() !in ignoredCookieAttrs &&
+                zhi.isNotEmpty() && zhi.none { it.isISOControl() }) xiang[ming] = zhi
+        }
+        val pinDuoDuo = platform == ShoppingPlatform.PDD
+        // 拼多多各子域共享同一个 Domain，重复写入没有额外作用。
+        val diZhi = if (pinDuoDuo) listOf("https://yangkeduo.com/") else platformCookieUrls[platform].orEmpty()
+        if (xiang.isEmpty() || diZhi.isEmpty()) return DaoRuJieGuo(xiang.size, 0, false)
+        val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
-        val cleaned = rawCookieInput.trim().removePrefix("Cookie:").removePrefix("cookie:").trim()
-        if (cleaned.isEmpty()) return 0
-        val pairs = cleaned.split(';', '\n', '\r').mapNotNull { seg ->
-            val trimmed = seg.trim()
-            val idx = trimmed.indexOf('=')
-            if (idx <= 0) return@mapNotNull null
-            val name = trimmed.substring(0, idx).trim()
-            val value = trimmed.substring(idx + 1).trim()
-            if (name.isEmpty() || name.lowercase() in ignoredCookieAttrs) null else name to value
+        val houZhui = if (pinDuoDuo) "; Domain=.yangkeduo.com; Path=/; Secure" else "; Path=/; Secure"
+        val keDu = mutableSetOf<String>()
+        var wanZheng = true
+        diZhi.forEach { url ->
+            xiang.forEach { (ming, zhi) ->
+                runCatching { cm.setCookie(url, "$ming=$zhi$houZhui") }.onFailure { wanZheng = false }
+            }
+            val huiDu = runCatching { cm.getCookie(url) }.getOrNull().orEmpty().split(';').map { it.trim() }.toSet()
+            xiang.forEach { (ming, zhi) ->
+                if ("$ming=$zhi" in huiDu) keDu.add(ming) else wanZheng = false
+            }
         }
-        if (pairs.isEmpty()) return 0
-        val suffix = if (platform == ShoppingPlatform.PDD) "; Domain=.yangkeduo.com; Path=/; Secure" else "; Path=/; Secure"
-        platformCookieUrls[platform].orEmpty().forEach { url ->
-            pairs.forEach { (k, v) -> runCatching { cm.setCookie(url, "$k=$v$suffix") } }
-        }
-        runCatching { cm.flush() }
-        return pairs.size
+        if (keDu.isNotEmpty()) runCatching { cm.flush() }.onFailure { wanZheng = false }
+        return DaoRuJieGuo(xiang.size, keDu.size, wanZheng)
     }
 }

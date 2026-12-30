@@ -64,7 +64,7 @@ fun OrderDetailDialog(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                ProductThumbnail(firstItem?.imageUrl, order.title, order.platform, size = 58.dp, quantity = firstItem?.quantity ?: 1)
+                ProductThumbnail(firstItem?.imageUrl, order.title, order.platform, size = 60.dp, keYuLan = true)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(order.platform.label, color = platformColor(order.platform, colors.isDark), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     Text(order.title, color = colors.ink, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -98,11 +98,19 @@ fun OrderDetailDialog(
 
                 if (order.items.isNotEmpty()) {
                     GroupedSheetCard(spacing = 8.dp) {
-                        Text("商品明细", color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text("商品明细  ·  ${order.shangPinShuLiang()}", color = colors.ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                         order.items.forEachIndexed { idx, item ->
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text(item.title, color = colors.secondaryInk, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                                Text("${item.variant ?: "默认"} × ${item.quantity}", color = colors.mutedInk, fontSize = 12.sp)
+                                ProductThumbnail(item.imageUrl, item.title, order.platform, size = 48.dp, keYuLan = true)
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(item.title, color = colors.ink, fontSize = 13.sp, lineHeight = 18.sp)
+                                    item.variant?.takeIf(String::isNotBlank)?.let {
+                                        Text(it, color = colors.secondaryInk, fontSize = 12.sp, lineHeight = 16.sp)
+                                    }
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text("×${item.quantity}", color = colors.secondaryInk, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                             }
                             if (idx < order.items.lastIndex) HorizontalDivider(color = colors.divider)
                         }

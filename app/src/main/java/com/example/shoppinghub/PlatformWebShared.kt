@@ -9,11 +9,24 @@ import java.time.format.DateTimeFormatter
 import org.json.JSONObject
 import android.webkit.*
 import java.time.*
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 /** 前台授权和后台扫描共用登录信号与 UA，页面流程由调用方控制。 */
 internal object PlatformWebShared {
     fun isPlatformPage(url: String, platform: ShoppingPlatform): Boolean { val host = Uri.parse(url).host.orEmpty().lowercase()
         return PlatformOrderPageScript.ORDER_DOMAINS[platform].orEmpty().any { host == it || host.endsWith(".$it") } }
-    fun flushCookies() = runCatching { CookieManager.getInstance().flush() }
+    private val cookieXieRuDuiLie = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "shoppinghub-cookie-io").apply { isDaemon = true }
+    }
+    private val daiXieRu = AtomicBoolean(false)
+    fun flushCookies() {
+        if (!daiXieRu.compareAndSet(false, true)) return
+        cookieXieRuDuiLie.execute {
+            // 只合并尚未开始的请求，写入期间的新 Cookie 仍需再保存一次。
+            daiXieRu.set(false)
+            runCatching { CookieManager.getInstance().flush() }
+        }
+    }
     fun setUserAgent(view: WebView, desktop: Boolean) {
         view.settings.userAgentString = if (desktop) PlatformWebConfig.DESKTOP_CHROME_UA else PlatformWebConfig.MOBILE_CHROME_UA }
     class Login(payload: JSONObject, platform: ShoppingPlatform) {

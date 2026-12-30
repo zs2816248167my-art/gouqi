@@ -30,6 +30,8 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
     private val localOnlyOrderIds = mutableSetOf<String>()
     private val deletedPlatformOrderIds = mutableSetOf<String>()
     private val deletedTrackingNumbers = mutableSetOf<String>()
+    // 账号归属和删除记录不在订单列表里。写入失败时保留标记，下一次导入仍需保存。
+    private var daiBaoCun = false
     init {
         if (asyncPreload) {
             ioScope.launch { ensureLoaded() }
@@ -49,6 +51,7 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
     fun importCsv( csv: String, fromWebSync: Boolean = false, syncAccountKey: String? = null, ): CsvImportResult = synchronized(lock) {
         ensureLoadedLocked()
         val result = OrderCsvImporter.parse(csv)
+        if (result.orders.isEmpty() && result.terminalOrders.isEmpty()) return@synchronized result
         val current = orders.value.associateByTo(linkedMapOf()) { it.id }
         var updatedCount = 0
         var terminalUpdated = false
@@ -70,42 +73,54 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
                 terminalUpdated = true
             }
         }
+        if (result.orders.isEmpty() && !terminalUpdated && !daiBaoCun) return@synchronized result
+        // 只在临时单中按原顺序匹配，每笔最多合并一次。同批导入的新临时单也要参与后续匹配。
+        fun shiLinShiDan(id: String) = "-TRACK-" in id || "-AUTO-" in id
+        val linShiDanHao = current.keys.filterTo(linkedSetOf(), ::shiLinShiDan)
+        fun quLinShiDan(piPei: (Order) -> Boolean): Order? {
+            val id = linShiDanHao.firstOrNull { piPei(current.getValue(it)) } ?: return null
+            linShiDanHao.remove(id)
+            return current.remove(id)
+        }
         result.orders.forEach { incoming ->
             // 用户主动导入或平台再次明确返回订单，允许恢复此前删除的记录。
-            deletedPlatformOrderIds.remove(incoming.id)
+            if (deletedPlatformOrderIds.remove(incoming.id)) daiBaoCun = true
             incoming.shipment?.trackingNo?.takeIf(String::isNotBlank)?.let {
-                deletedTrackingNumbers.remove(trackingIdentity(incoming.platform, it))
+                if (deletedTrackingNumbers.remove(trackingIdentity(incoming.platform, it))) daiBaoCun = true
             }
             if (fromWebSync) {
                 if (incoming.id !in localOnlyOrderIds) {
-                    val account = syncAccountKey?.takeIf(String::isNotBlank)
-                    if (account != null || incoming.id !in platformOrderAccounts) {
-                        platformOrderAccounts[incoming.id] = account.orEmpty()
+                    val account = syncAccountKey?.takeIf(String::isNotBlank) ?: platformOrderAccounts[incoming.id].orEmpty()
+                    if (platformOrderAccounts[incoming.id] != account) {
+                        platformOrderAccounts[incoming.id] = account
+                        daiBaoCun = true
                     }
                 }
             } else {
-                localOnlyOrderIds += incoming.id
-                platformOrderAccounts.remove(incoming.id)
+                if (localOnlyOrderIds.add(incoming.id)) daiBaoCun = true
+                if (platformOrderAccounts.remove(incoming.id) != null) daiBaoCun = true
             }
             val incomingTrackNo = incoming.shipment?.trackingNo?.trim().orEmpty()
-            val tempTrackOrder = if ( !incoming.id.contains("-TRACK-") && !incoming.id.contains("-PICKUP-") && incomingTrackNo.isNotEmpty() ) {
-                current.values.firstOrNull { candidate ->
+            val tempTrackOrder = if (linShiDanHao.isNotEmpty() && incomingTrackNo.isNotEmpty() && "-TRACK-" !in incoming.id && "-PICKUP-" !in incoming.id) {
+                quLinShiDan { candidate ->
                     candidate.id != incoming.id &&
                         candidate.id.startsWith("ORDER-") &&
                         candidate.id.contains("-TRACK-") &&
                         candidate.shipment?.trackingNo.equals(incomingTrackNo, ignoreCase = true)
-                }?.also { current.remove(it.id) }
+                }
             } else {
                 null
             }
-            val tempAutoOrder = if ( !incoming.id.contains("-AUTO-") && !incoming.id.contains("-TRACK-") && !incoming.id.contains("-PICKUP-") ) {
-                current.values.firstOrNull { candidate ->
+            val linShiDan = shiLinShiDan(incoming.id)
+            val tempAutoOrder = if (linShiDanHao.isNotEmpty() && !linShiDan && "-PICKUP-" !in incoming.id) {
+                val qianZhui = "ORDER-${incoming.platform.name}-AUTO-"
+                quLinShiDan { candidate ->
                     candidate.id != incoming.id &&
                         candidate.platform == incoming.platform &&
-                        candidate.id.startsWith("ORDER-${incoming.platform.name}-AUTO-") &&
+                        candidate.id.startsWith(qianZhui) &&
                         Duration.between(candidate.createdAt, incoming.createdAt).abs().toHours() <= 24 &&
                         ( (incoming.totalAmountFen > 0L && candidate.totalAmountFen == incoming.totalAmountFen) || isTitleRelated(candidate.title, incoming.title) )
-                }?.also { current.remove(it.id) }
+                }
             } else {
                 null
             }
@@ -115,12 +130,17 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
                 incoming
             } else {
                 if (existing != null) updatedCount++
-                val mergedItems = if (mergedPrev != null) {
+                val mergedItems = if (fromWebSync && mergedPrev != null && mergedPrev.items.size > incoming.items.size) {
+                    // 列表摘要只有一行，不能据此删除明细或将合并数量写入第一件商品。
+                    mergedPrev.items
+                } else if (mergedPrev != null) {
                     incoming.items.mapIndexed { idx, item ->
                         val prevItem = mergedPrev.items.getOrNull(idx)
                         val existingImg = prevItem?.imageUrl
                         val existingVariant = prevItem?.variant
                         val preferredImg = when {
+                            fromWebSync && !existingImg.isNullOrBlank() && !item.imageUrl.isNullOrBlank() &&
+                                WebOrderPageParser.normalizeImageUrl(item.imageUrl).isBlank() -> existingImg
                             item.imageUrl?.startsWith("https://", ignoreCase = true) == true &&
                                 !item.imageUrl.contains(".avif", ignoreCase = true) &&
                                 !item.imageUrl.contains(".dpg", ignoreCase = true) -> item.imageUrl
@@ -129,7 +149,12 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
                             item.imageUrl.isNullOrBlank() && !existingImg.isNullOrBlank() -> existingImg
                             else -> item.imageUrl ?: existingImg
                         }
-                        item.copy( imageUrl = preferredImg, variant = if (item.variant.isNullOrBlank() && !existingVariant.isNullOrBlank()) existingVariant else item.variant, )
+                        item.copy(
+                            imageUrl = preferredImg,
+                            variant = item.variant?.takeIf(String::isNotBlank) ?: existingVariant,
+                            quantity = if (fromWebSync && item.quantity == 1 && prevItem != null && prevItem.title == item.title)
+                                prevItem.quantity else item.quantity,
+                        )
                     }
                 } else {
                     incoming.items
@@ -151,8 +176,14 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
                 } else {
                     incoming.createdAt
                 }
-                incoming.copy( items = mergedItems, status = resolvedStatus, createdAt = resolvedCreatedAt, shipment = resolvedShipment, shippingAddress = incoming.shippingAddress ?: mergedPrev?.shippingAddress, isDemo = (mergedPrev?.isDemo ?: false) && incoming.isDemo, )
+                incoming.copy(
+                    items = mergedItems, status = resolvedStatus, createdAt = resolvedCreatedAt, shipment = resolvedShipment,
+                    shippingAddress = if (fromWebSync) WebOrderPageParser.heBingDiZhi(mergedPrev?.shippingAddress, incoming.shippingAddress)
+                        else incoming.shippingAddress ?: mergedPrev?.shippingAddress,
+                    isDemo = (mergedPrev?.isDemo ?: false) && incoming.isDemo,
+                )
             }
+            if (linShiDan) linShiDanHao.add(incoming.id)
         }
         if (fromWebSync) {
             val sharedJdImages = current.values.asSequence()
@@ -177,7 +208,7 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
             }
         }
         val updated = current.values.map(::resolveOrderShipment).sortedByDescending(Order::createdAt)
-        if (result.orders.isNotEmpty() || terminalUpdated) {
+        if (daiBaoCun || updated != orders.value) {
             orders.value = updated
             saveOrders(updated)
         }
@@ -353,7 +384,7 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
             captured.createdAt
         }
         val shipmentStatus = ParcelMessageParser.resolveShipmentStatus( resolvedStatus, mergedShipment?.events.orEmpty(), mergedShipment?.pickupCode, )
-        val resultOrder = Order( id = resolvedId, platform = captured.platform, title = resolvedTitle, items = mergedItems, totalAmountFen = resolvedAmountFen, status = shipmentStatus, createdAt = resolvedCreatedAt, shipment = mergedShipment?.copy( state = shipmentStatus.label, pickupCode = if (shipmentStatus == OrderStatus.DELIVERED) null else mergedShipment.pickupCode, ), isDemo = false, shippingAddress = captured.shippingAddress ?: baseOrder?.shippingAddress, )
+        val resultOrder = Order( id = resolvedId, platform = captured.platform, title = resolvedTitle, items = mergedItems, totalAmountFen = resolvedAmountFen, status = shipmentStatus, createdAt = resolvedCreatedAt, shipment = mergedShipment?.copy( state = shipmentStatus.label, pickupCode = if (shipmentStatus == OrderStatus.DELIVERED) null else mergedShipment.pickupCode, ), isDemo = false, shippingAddress = WebOrderPageParser.heBingDiZhi(baseOrder?.shippingAddress, captured.shippingAddress), )
         if (resultOrder.id in deletedPlatformOrderIds) return@synchronized resultOrder to false
         current[resultOrder.id] = resultOrder
         val updated = current.values.sortedByDescending(Order::createdAt)
@@ -496,7 +527,8 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
             order.platform == ShoppingPlatform.TAOBAO ||
             order.platform == ShoppingPlatform.TMALL
         val missingImage = canEnrichImage &&
-            (firstImg.isNullOrBlank() || firstImg.contains(".avif", ignoreCase = true) || firstImg.contains(".dpg", ignoreCase = true))
+            (firstImg.isNullOrBlank() || (!firstImg.startsWith("file://", true) && WebOrderPageParser.normalizeImageUrl(firstImg).isBlank()) ||
+                firstImg.contains(".avif", ignoreCase = true) || firstImg.contains(".dpg", ignoreCase = true))
         return OrderMissingInfo( needAddress = missingAddress, needTrackingNo = missingTrackingNo, needEvents = missingEvents, needImage = missingImage, )
     }
     /** 返回近期缺少收货地址、运单号/轨迹或主商品图的订单纯订单号列表 */
@@ -580,13 +612,7 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
                 existing.title.contains("包裹（")
             val patchTitle = patch.title?.trim()?.takeIf { it.length >= 2 }?.take(100)
             val newTitle = if (isPlaceholderTitle && patchTitle != null) patchTitle else existing.title
-            val patchAddress = patch.shippingAddress?.trim()?.takeIf(WebOrderPageParser::isValidShippingAddress)?.take(120)
-            val newAddress = when {
-                patchAddress == null -> existing.shippingAddress
-                existing.shippingAddress.isNullOrBlank() ||
-                    !WebOrderPageParser.isValidShippingAddress(existing.shippingAddress) -> patchAddress
-                else -> existing.shippingAddress
-            }
+            val newAddress = WebOrderPageParser.heBingDiZhi(existing.shippingAddress, patch.shippingAddress?.take(120))
             val patchTracking = patch.trackingNo?.trim()?.takeIf { it.isNotBlank() }
             val patchCarrier = patch.carrier?.trim()?.takeIf { it.isNotBlank() && it != PLACEHOLDER_CARRIER }
                 ?: patchTracking?.let { ExpressCarrierDetector.detect("", it)?.displayName }
@@ -643,25 +669,10 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
                 else -> null
             }
             val patchVariant = patch.variant?.trim()?.takeIf { it.isNotBlank() }?.take(60)
-            val patchImage = patch.imageUrl?.trim()?.let { raw ->
-                val withScheme = when {
-                    raw.startsWith("https://", ignoreCase = true) -> raw
-                    raw.startsWith("http://", ignoreCase = true) -> "https://${raw.substring(7)}"
-                    raw.startsWith("//") -> "https:$raw"
-                    Regex("^(?:/)?(?:s\\d+x\\d+_)?jfs/", RegexOption.IGNORE_CASE).containsMatchIn(raw) ->
-                        "https://img10.360buyimg.com/n1/${raw.removePrefix("/")}"
-                    else -> null
-                }
-                withScheme
-                    ?.replace(Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE), ".$1")
-                    ?.replace(Regex("\\.avif(?=$|[?#])", RegexOption.IGNORE_CASE), "")
-                    ?.replace(Regex("\\.(jpe?g|png|webp)(?:![^/?#]*)?\\.dpg(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE), ".$1")
-                    ?.replace(Regex("\\.dpg(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE), "")
-                    ?.replace(Regex("!q\\d+(?:\\.dpg)?(?:\\.webp)?(?=$|[?#])", RegexOption.IGNORE_CASE), "")
-            }
+            val patchImage = patch.imageUrl?.let(WebOrderPageParser::normalizeImageUrl)?.takeIf(String::isNotBlank)
             val newItems = if (existing.items.isNotEmpty() && (patchVariant != null || patchImage != null || newTitle != existing.title)) {
                 val first = existing.items.first()
-                val canReplaceImage = patchImage != null && ( first.imageUrl.isNullOrBlank() || first.imageUrl?.let(sharedJdImages::contains) == true || first.imageUrl.startsWith("file://", ignoreCase = true) || first.imageUrl.contains(".avif", ignoreCase = true) || first.imageUrl.contains(".dpg", ignoreCase = true) )
+                val canReplaceImage = patchImage != null && ( first.imageUrl.isNullOrBlank() || WebOrderPageParser.normalizeImageUrl(first.imageUrl).isBlank() || first.imageUrl?.let(sharedJdImages::contains) == true || first.imageUrl.startsWith("file://", ignoreCase = true) || first.imageUrl.contains(".avif", ignoreCase = true) || first.imageUrl.contains(".dpg", ignoreCase = true) )
                 val updatedFirst = first.copy( title = if (isPlaceholderTitle && patchTitle != null) patchTitle else first.title, variant = if (first.variant.isNullOrBlank() && patchVariant != null) patchVariant else first.variant, imageUrl = if (canReplaceImage) patchImage else first.imageUrl, )
                 if (updatedFirst != first) listOf(updatedFirst) + existing.items.drop(1) else existing.items
             } else {
@@ -739,11 +750,12 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
         return sampleOrders
     }
     private fun saveOrders(value: List<Order>) {
-        writeOrdersOverride?.let { writer ->
-            writer(value)
-            ioScope.launch { runCatching { onOrdersPersisted() } }
-            return
-        }
+        daiBaoCun = true
+        writeOrdersOverride?.invoke(value) ?: xieRuWenJian(value)
+        daiBaoCun = false
+        ioScope.launch { runCatching { onOrdersPersisted() } }
+    }
+    private fun xieRuWenJian(value: List<Order>) {
         val encoded = encodeOrders(value)
         storageFile.parentFile?.mkdirs()
         val tempFile = File(storageFile.parentFile, "${storageFile.name}.tmp")
@@ -752,7 +764,6 @@ class LocalOrderRepository internal constructor( private val storageFile: File, 
             storageFile.writeText(encoded)
             tempFile.delete()
         }
-        ioScope.launch { runCatching { onOrdersPersisted() } }
     }
     /** 仅清理有明确商品推荐特征的事件，保留城市轨迹、客服说明和人工摘要。 */
     private fun cleanRecommendationEvents(order: Order): Order {

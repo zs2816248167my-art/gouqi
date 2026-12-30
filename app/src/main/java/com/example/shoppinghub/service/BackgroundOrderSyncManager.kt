@@ -22,6 +22,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val syncWorkers = EnumMap<ShoppingPlatform, PlatformAutoSyncWebView>(ShoppingPlatform::class.java)
     private val pendingStaggerRunnables = EnumMap<ShoppingPlatform, Runnable>(ShoppingPlatform::class.java)
+    private val daiChongShi = EnumMap<ShoppingPlatform, Runnable>(ShoppingPlatform::class.java)
     private class DetailRequest(val order: Order, val refreshLogistics: Boolean, val callbacks: MutableList<(Boolean, Boolean, String, Boolean) -> Unit>)
     private class DetailWorkerSlot(val platform: ShoppingPlatform, val worker: PlatformAutoSyncWebView) {
         var request: DetailRequest? = null
@@ -51,6 +52,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         if (immediateFullSync) syncPlatformNow(platform, forceFull = true) }
     fun disconnectPlatform(platform: ShoppingPlatform) { PlatformSessionStore.disconnect(appContext, platform)
         runOnMain { cancelStagger(platform)
+            quXiaoChongShi(platform)
             syncWorkers.remove(platform)?.dispose()
             cancelDetailRequests(platform)
             detailWorkers.remove(platform)?.forEach { it.worker.dispose() }
@@ -70,11 +72,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     fun onAppResumed() = runOnMain { refreshFromStore()
         val snapshot = _state.value
         if (snapshot.connectedPlatforms.isNotEmpty() && snapshot.backgroundSyncEnabled && !interactiveLoginActive) { val now = System.currentTimeMillis()
-            if (now - lastAppResumeScanAtMs >= APP_RESUME_SCAN_DEBOUNCE_MS) { lastAppResumeScanAtMs = now
-                if (!isNetworkAvailable()) {
-                    snapshot.connectedPlatforms.forEach { updatePlatformStatus(it, "等待网络连接后自动同步") }
-                    return@runOnMain
-                }
+            if (now - lastAppResumeScanAtMs >= APP_RESUME_SCAN_DEBOUNCE_MS) {
                 val targets = snapshot.connectedPlatforms.filterNot { PlatformSessionStore.needsRelogin(appContext, it) }.map { platform ->
                     val mode = if (SyncPolicy.isFullReconciliationDue(
                             lastReconciledAt = PlatformSessionStore.lastReconciledAt(appContext, platform),
@@ -82,11 +80,16 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
                         )) SyncMode.FULL else SyncMode.INCREMENTAL
                     platform to mode
                 }
+                if (!isNetworkAvailable()) {
+                    targets.forEach { (platform, mode) -> dengDaiWangLuo(platform, mode) }
+                    return@runOnMain
+                }
+                lastAppResumeScanAtMs = now
                 launchParallelBatch(targets, prioritize = false) } } }
     fun syncPlatformNow(platform: ShoppingPlatform, forceFull: Boolean = true) = runOnMain {
         if (platform !in ShoppingPlatform.syncablePlatforms || !PlatformSessionStore.isConnected(appContext, platform) || interactiveLoginActive) return@runOnMain
-        if (!isNetworkAvailable()) return@runOnMain updatePlatformStatus(platform, "当前无网络，联网后自动同步")
         val mode = SyncPolicy.resolveSyncMode( lastSyncAt = PlatformSessionStore.lastSyncAt(appContext, platform), forceFull = forceFull, )
+        if (!isNetworkAvailable()) return@runOnMain dengDaiWangLuo(platform, mode)
         launchWorkerSync(platform, mode, prioritize = true, delayMs = 0L) }
     fun enrichOrderDetailsInBackground(order: Order, refreshLogistics: Boolean = false, onComplete: (Boolean, Boolean, String, Boolean) -> Unit): () -> Unit {
         val cancelled = AtomicBoolean(false)
@@ -184,26 +187,23 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     fun syncAllConnectedNow(forceFull: Boolean = false, prioritize: Boolean = true) = runOnMain { if (interactiveLoginActive) return@runOnMain
         val connected = PlatformSessionStore.connectedPlatforms(appContext)
         if (connected.isEmpty()) return@runOnMain
-        if (!isNetworkAvailable()) { connected.forEach { updatePlatformStatus(it, "当前无网络，联网后自动同步") }
-            return@runOnMain }
         val targets = connected .filter { !PlatformSessionStore.needsRelogin(appContext, it) } .map { platform -> val mode = SyncPolicy
             .resolveSyncMode(lastSyncAt = PlatformSessionStore.lastSyncAt(appContext, platform), forceFull = forceFull)
             platform to mode }
+        if (!isNetworkAvailable()) return@runOnMain targets.forEach { (platform, mode) -> dengDaiWangLuo(platform, mode) }
         launchParallelBatch(targets, prioritize = prioritize) }
     fun triggerDueSyncs(forceImmediate: Boolean = false) = runOnMain { if (interactiveLoginActive) return@runOnMain
         val snapshot = _state.value
         if (!snapshot.backgroundSyncEnabled && !forceImmediate) return@runOnMain
         val connected = PlatformSessionStore.connectedPlatforms(appContext)
         if (connected.isEmpty()) return@runOnMain
-        if (!isNetworkAvailable()) {
-            connected.forEach { platform -> if (!PlatformSessionStore.needsRelogin(appContext, platform)) { updatePlatformStatus(platform, "等待网络连接后自动同步") } }
-            return@runOnMain }
         val now = System.currentTimeMillis()
         val interval = PlatformSessionStore.syncIntervalMs(appContext)
         val targets = connected.mapNotNull { platform -> val needsRelogin = PlatformSessionStore.needsRelogin(appContext, platform)
             val lastSync = PlatformSessionStore.lastSyncAt(appContext, platform)
             val isDue = if (forceImmediate) { !needsRelogin } else { SyncPolicy.isSyncDue(isConnected = true, needsRelogin = needsRelogin, lastSyncAt = lastSync, nowMillis = now, intervalMs = interval) }
             if (isDue) { platform to SyncPolicy.resolveSyncMode(lastSync, forceFull = false) } else { null } }
+        if (!isNetworkAvailable()) return@runOnMain targets.forEach { (platform, mode) -> dengDaiWangLuo(platform, mode) }
         launchParallelBatch(targets) }
     fun onOrderNotificationCaptured(platform: ShoppingPlatform) { if (platform !in ShoppingPlatform.syncablePlatforms) return
         runOnMain { if (interactiveLoginActive || !PlatformSessionStore.isBackgroundSyncEnabled(appContext)) return@runOnMain
@@ -212,11 +212,11 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
             val now = System.currentTimeMillis()
             if (!SyncPolicy.isNotificationSyncDue(isConnected = connected, needsRelogin = needsRelogin,
                 lastNotificationSyncAt = lastNotificationSyncAt[platform] ?: 0L, nowMillis = now) ) { return@runOnMain }
-            if (!isNetworkAvailable()) return@runOnMain
             lastNotificationSyncAt[platform] = now
             if (syncWorkers[platform]?.isBusy() == true || platform in pendingStaggerRunnables) { pendingNotificationSyncPlatforms += platform
                 return@runOnMain }
             val mode = SyncPolicy.resolveSyncMode( lastSyncAt = PlatformSessionStore.lastSyncAt(appContext, platform), forceFull = false, )
+            if (!isNetworkAvailable()) return@runOnMain dengDaiWangLuo(platform, mode)
             launchWorkerSync(platform, mode, prioritize = false, delayMs = 0L) } }
     private fun launchParallelBatch(targets: List<Pair<ShoppingPlatform, SyncMode>>, prioritize: Boolean = false) { if (targets.isEmpty()) return
         val hasTaobao = targets.any { it.first == ShoppingPlatform.TAOBAO } || ShoppingPlatform.TAOBAO in _state.value.activePlatforms
@@ -226,17 +226,64 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
             launchWorkerSync(platform, mode, prioritize = prioritize, delayMs = delayMs) } }
     private fun launchWorkerSync(platform: ShoppingPlatform, mode: SyncMode, prioritize: Boolean, delayMs: Long) {
         if (!prioritize && (syncWorkers[platform]?.isBusy() == true || platform in pendingStaggerRunnables)) return
+        quXiaoChongShi(platform)
         cancelStagger(platform)
         _state.update { it.copy(activePlatforms = it.activePlatforms + platform) }
         if (delayMs <= 0L) { ensureWorker(platform).triggerSync(mode, prioritize = prioritize) } else {
             updatePlatformStatus(platform, "正在排队避峰同步${platform.label}…")
             val runnable = Runnable { pendingStaggerRunnables.remove(platform)
-                if (!interactiveLoginActive && PlatformSessionStore.isConnected(appContext, platform)) {
-                    ensureWorker(platform).triggerSync(mode, prioritize = prioritize) } else { _state.update { it.copy(activePlatforms = it.activePlatforms - platform) } } }
+                if (!interactiveLoginActive && PlatformSessionStore.isConnected(appContext, platform) &&
+                    !PlatformSessionStore.needsRelogin(appContext, platform)) {
+                    if (isNetworkAvailable()) {
+                        ensureWorker(platform).triggerSync(mode, prioritize = prioritize)
+                    } else { dengDaiWangLuo(platform, mode) }
+                }
+                refreshPlatformActivity(platform) }
             pendingStaggerRunnables[platform] = runnable
             mainHandler.postDelayed(runnable, delayMs) } }
     private fun cancelStagger(platform: ShoppingPlatform) { pendingStaggerRunnables.remove(platform)?.let { mainHandler.removeCallbacks(it) } }
+    private fun dengDaiWangLuo(platform: ShoppingPlatform, mode: SyncMode) {
+        if (PlatformSessionStore.needsRelogin(appContext, platform)) return
+        if (!PlatformSessionStore.isBackgroundSyncEnabled(appContext)) {
+            updatePlatformStatus(platform, "当前无网络，请联网后重试")
+            return
+        }
+        updatePlatformStatus(platform, "等待网络连接后自动同步")
+        anPaiChongShi(platform, mode)
+    }
+    private fun quXiaoChongShi(platform: ShoppingPlatform) {
+        daiChongShi.remove(platform)?.let { mainHandler.removeCallbacks(it) }
+    }
+    private fun anPaiChongShi(platform: ShoppingPlatform, mode: SyncMode) {
+        if (platform in daiChongShi || !PlatformSessionStore.isBackgroundSyncEnabled(appContext)) return
+        // 离线时只检查网络。恢复后最多补扫一次，新任务或手动登录会取消等待。
+        val jianGe = longArrayOf(5_000L, 15_000L, 45_000L)
+        var ciShu = 0
+        val renWu = object : Runnable {
+            fun dengDai() {
+                val cuoFeng = if (platform == ShoppingPlatform.TMALL) ALIBABA_STAGGER_DELAY_MS else 0L
+                daiChongShi[platform] = this
+                mainHandler.postDelayed(this, jianGe[ciShu++] + cuoFeng)
+            }
+            override fun run() {
+                daiChongShi.remove(platform)
+                if (interactiveLoginActive || !PlatformSessionStore.isBackgroundSyncEnabled(appContext) ||
+                    !PlatformSessionStore.isConnected(appContext, platform) || PlatformSessionStore.needsRelogin(appContext, platform) ||
+                    syncWorkers[platform]?.isBusy() == true || platform in pendingStaggerRunnables) return
+                if (!isNetworkAvailable()) {
+                    if (ciShu < jianGe.size) dengDai()
+                    else updatePlatformStatus(platform, "网络未恢复，下次进入时重试")
+                    return
+                }
+                ensureWorker(platform).triggerSync(mode, chongShi = true)
+                refreshPlatformActivity(platform)
+            }
+        }
+        renWu.dengDai()
+    }
     private fun pauseAllWorkersLocked() { pendingStaggerRunnables.values.forEach { mainHandler.removeCallbacks(it) }
+        daiChongShi.values.forEach { mainHandler.removeCallbacks(it) }
+        daiChongShi.clear()
         pendingStaggerRunnables.clear()
         pendingNotificationSyncPlatforms.clear()
         syncWorkers.values.forEach { it.pauseSync() }
@@ -244,23 +291,29 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
     private fun ensureWorker(platform: ShoppingPlatform): PlatformAutoSyncWebView { syncWorkers[platform]?.let { return it }
         return PlatformAutoSyncWebView( context = appContext, platform = platform, repository = repository, onStatusChanged = { target, status ->
                 updatePlatformStatus(target, status) }, onAuthExpired = { target -> _state.update { current -> current.copy(needsRelogin = current.needsRelogin + target) } },
-                     onSyncFinished = { target, _ -> val lastSync = PlatformSessionStore.lastSyncAt(appContext, target)
+            anPaiChongShi = ::anPaiChongShi,
+            onSyncFinished = { target, _ -> val lastSync = PlatformSessionStore.lastSyncAt(appContext, target)
                 val relogin = PlatformSessionStore.needsRelogin(appContext, target)
                 _state.update { current -> current.copy(lastSyncAt = current.lastSyncAt + (target to lastSync),
                     needsRelogin = if (relogin) current.needsRelogin + target else current.needsRelogin - target) }
                 refreshPlatformActivity(target) }, onIdle = { target -> refreshPlatformActivity(target)
                 launchPendingNotificationSync(target) },
             onDispatchDetailOrders = { target, orders -> enqueueBatchDetailEnrichment(target, orders) }, ).also { syncWorkers[platform] = it } }
-    private fun updatePlatformStatus(platform: ShoppingPlatform, status: String) { PlatformSessionStore.setLastStatus(appContext, platform, status)
+    private fun updatePlatformStatus(platform: ShoppingPlatform, status: String) {
+        if (PlatformSessionStore.lastStatus(appContext, platform) != status) PlatformSessionStore.setLastStatus(appContext, platform, status)
         val lastSync = PlatformSessionStore.lastSyncAt(appContext, platform)
         val relogin = PlatformSessionStore.needsRelogin(appContext, platform)
+        val snapshot = _state.value
+        if (snapshot.syncStatuses[platform] == status && snapshot.lastSyncAt[platform] == lastSync &&
+            (platform in snapshot.needsRelogin) == relogin) return
         _state.update { current -> current.copy(syncStatuses = current.syncStatuses + (platform to status),
                 lastSyncAt = current.lastSyncAt + (platform to lastSync),
                 needsRelogin = if (relogin) current.needsRelogin + platform else current.needsRelogin - platform) } }
     private fun launchPendingNotificationSync(platform: ShoppingPlatform) { if (!pendingNotificationSyncPlatforms.remove(platform)) return
         if (interactiveLoginActive || !PlatformSessionStore.isBackgroundSyncEnabled(appContext) || !PlatformSessionStore.isConnected(appContext, platform) ||
-        PlatformSessionStore.needsRelogin(appContext, platform) || !isNetworkAvailable() ) { return }
+        PlatformSessionStore.needsRelogin(appContext, platform)) { return }
         val mode = SyncPolicy.resolveSyncMode( lastSyncAt = PlatformSessionStore.lastSyncAt(appContext, platform), forceFull = false, )
+        if (!isNetworkAvailable()) return dengDaiWangLuo(platform, mode)
         launchWorkerSync(platform, mode, prioritize = false, delayMs = 0L) }
     private fun refreshFromStore() { val loaded = loadInitialState()
         _state.update { current -> loaded.copy(activePlatforms = current.activePlatforms, serviceRunning = false) } }
@@ -268,7 +321,7 @@ class BackgroundOrderSyncManager private constructor(context: Context) {
         val needsRelogin = connected.filterTo(linkedSetOf()) { PlatformSessionStore.needsRelogin(appContext, it) }
         val statuses = ShoppingPlatform.syncablePlatforms.associateWith { platform -> when {
                 platform !in connected -> "未连接"
-                platform in needsRelogin -> "登录态已过期，请重新登录一次"
+                platform in needsRelogin -> PlatformSessionStore.chongDengYuanYin(appContext, platform).ifBlank { "请重新登录一次" }
                 else -> PlatformSessionStore.lastStatus(appContext, platform) .ifBlank { "已连接，进入软件时自动扫描" } } }
         val lastSync = ShoppingPlatform.syncablePlatforms.associateWith { platform -> PlatformSessionStore.lastSyncAt(appContext, platform) }
         return BackgroundSyncState(connectedPlatforms = connected, syncStatuses = statuses, lastSyncAt = lastSync, needsRelogin = needsRelogin,
